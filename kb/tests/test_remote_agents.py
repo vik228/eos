@@ -12,6 +12,7 @@ import pytest
 from eos_kb.mcp_tools import McpToolError, dispatch_tool
 from eos_kb.remote_agents import (
     RemoteAgentError,
+    _mark_session_resumable_in_picker,
     followup_remote_agent,
     list_remote_agents,
     logs_remote_agent,
@@ -261,3 +262,18 @@ def test_default_cwd_name_resolution_and_auto_rollover(tmp_path: Path, monkeypat
         if st3["status"] != "running":
             break
         time.sleep(0.1)
+
+
+def test_mark_session_resumable_in_picker(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    cfg = tmp_path / ".claude-work"
+    proj = cfg / "projects" / "-tmp-work"
+    proj.mkdir(parents=True)
+    sid = "11111111-2222-3333-4444-555555555555"
+    jsonl = proj / f"{sid}.jsonl"
+    jsonl.write_text('{"type":"user","entrypoint":"sdk-cli","sessionId":"' + sid + '"}\n', encoding="utf-8")
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(cfg))
+
+    _mark_session_resumable_in_picker("work", sid)
+    text = jsonl.read_text(encoding="utf-8")
+    assert '"entrypoint":"cli"' in text
+    assert '"entrypoint":"sdk-cli"' not in text
