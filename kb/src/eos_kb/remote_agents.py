@@ -171,17 +171,49 @@ def _build_agent_command(
 
     if agent == "codex":
         script = root / "scripts" / "codex-personal"
-        return [str(script), "exec", prompt], extra_env, f"codex-personal"
+        if resume:
+            cmd = [str(script), "exec", "resume", session_id, "--json", prompt]
+        else:
+            cmd = [str(script), "exec", "--json", prompt]
+        return cmd, extra_env, f"codex-personal resume {session_id}"
     if agent == "gemini":
         script = root / "scripts" / "gemini-eos"
-        return [str(script), "-p", prompt], extra_env, "gemini-eos"
+        if resume:
+            cmd = [str(script), "--resume", session_id, "-p", prompt, "--output-format", "stream-json"]
+        else:
+            cmd = [str(script), "--session-id", session_id, "-p", prompt, "--output-format", "stream-json"]
+        return cmd, extra_env, f"gemini-eos --resume {session_id}"
     if agent == "opencode":
         script = root / "scripts" / "opencode-personal"
-        return [str(script), "run", prompt], extra_env, "opencode-personal"
+        if resume:
+            cmd = [str(script), "run", "--session", session_id, "--format", "json", prompt]
+        else:
+            cmd = [str(script), "run", "--title", name, "--format", "json", prompt]
+        return cmd, extra_env, f"opencode-personal -s {session_id}"
     raise RemoteAgentError(f"Unsupported agent: {agent}")
 
 
-def _parse_claude_stream_events(log_path: Path, max_entries: int | None = 40) -> tuple[list[str], str | None]:
+def _extract_native_session_id(agent: str, log_path: Path) -> str | None:
+    if not log_path.is_file():
+        return None
+    for raw in log_path.read_text(encoding="utf-8", errors="replace").splitlines():
+        raw_s = raw.strip()
+        if not raw_s.startswith("{"):
+            continue
+        try:
+            ev = json.loads(raw_s)
+        except json.JSONDecodeError:
+            continue
+        if agent == "codex" and ev.get("type") == "thread.started" and ev.get("thread_id"):
+            return str(ev["thread_id"])
+        if agent == "opencode" and ev.get("sessionID"):
+            return str(ev["sessionID"])
+    return None
+
+
+def _parse_agent_stream_events(
+    agent: str, log_path: Path, max_entries: int | None = 40
+) -> tuple[list[str], str | None]:
     if not log_path.is_file():
         return [], None
     lines = log_path.read_text(encoding="utf-8", errors="replace").splitlines()
@@ -200,31 +232,66 @@ def _parse_claude_stream_events(log_path: Path, max_entries: int | None = 40) ->
             entries.append(raw_s[:300])
             continue
         ev_type = ev.get("type")
-        if ev_type == "assistant":
-            msg = ev.get("message") or {}
-            for block in msg.get("content") or []:
-                if not isinstance(block, dict):
-                    continue
-                btype = block.get("type")
-                if btype == "text" and block.get("text"):
-                    text = " ".join(str(block["text"]).split())
-                    entries.append(f"[assistant] {text[:350]}")
-                elif btype == "tool_use":
-                    tname = block.get("name", "tool")
-                    tinput = block.get("input") or {}
-                    brief_in = json.dumps(tinput, ensure_ascii=False)[:140]
-                    entries.append(f"[tool:{tname}] {brief_in}")
-        elif ev_type == "result":
-            res_text = ev.get("result")
-            if isinstance(res_text, str) and res_text.strip():
-                final_result = res_text.strip()
-                entries.append(f"[result] {' '.join(final_result.split())[:400]}")
-        elif ev_type == "system" and ev.get("subtype") == "init":
-            model = ev.get("model") or ""
-            entries.append(f"[init] session={ev.get('session_id', '')} model={model}")
+        if agent == "claude":
+            if ev_type == "assistant":
+                msg = ev.get("message") or {}
+                for block in msg.get("content") or []:
+                    if not isinstance(block, dict):
+                        continue
+                    btype = block.get("type")
+                    if btype == "text" and block.get("text"):
+                        text = " ".join(str(block["text"]).split())
+                        entries.append(f"[assistant] {text[:350]}")
+                    elif btype == "tool_use":
+                        tname = block.get("name", "tool")
+                        tinput = block.get("input") or {}
+                        brief_in = json.dumps(tinput, ensure_ascii=False)[:140]
+                        entries.append(f"[tool:{tname}] {brief_in}")
+            elif ev_type == "result":
+                res_text = ev.get("result")
+                if isinstance(res_text, str) and res_text.strip():
+                    final_result = res_text.strip()
+                    entries.append(f"[result] {' '.join(final_result.split())[:400]}")
+            elif ev_type == "system" and ev.get("subtype") == "init":
+                model = ev.get("model") or ""
+                entries.append(f"[init] session={ev.get('session_id', '')} model={model}")
+        elif agent == "codex":
+            if ev_type == "thread.started" and ev.get("thread_id"):
+                entries.append(f"[init] thread={ev['thread_id']}")
+            elif ev_type == "item.completed":
+                item = ev.get("item") or {}
+                itype = item.get("type")
+                if itype == "agent_message" and item.get("text"):
+                    text = str(item["text"]).strip()
+                    final_result = text
+                    entries.append(f"[assistant] {' '.join(text.split())[:400]}")
+                elif itype in {"command_execution", "mcp_tool_call", "file_change"}:
+                    entries.append(f"[tool:{itype}] {json.dumps(item, ensure_ascii=False)[:160]}")
+        elif agent == "opencode":
+            part = ev.get("part") or {}
+            if ev_type == "step_start" and ev.get("sessionID"):
+                entries.append(f"[init] session={ev['sessionID']}")
+            elif ev_type == "text" and part.get("text"):
+                text = str(part["text"]).strip()
+                final_result = text
+                entries.append(f"[assistant] {' '.join(text.split())[:400]}")
+            elif ev_type == "tool_use" or part.get("type") == "tool":
+                entries.append(f"[tool] {json.dumps(part, ensure_ascii=False)[:160]}")
+        elif agent == "gemini":
+            if ev_type in {"message", "assistant", "result"}:
+                text = str(ev.get("content") or ev.get("result") or ev.get("text") or "").strip()
+                if text:
+                    final_result = text
+                    entries.append(f"[{ev_type}] {' '.join(text.split())[:400]}")
+            elif ev_type == "init" and ev.get("session_id"):
+                entries.append(f"[init] session={ev['session_id']}")
     if max_entries is None:
         return entries, final_result
     return entries[-max_entries:], final_result
+
+
+def _parse_claude_stream_events(log_path: Path, max_entries: int | None = 40) -> tuple[list[str], str | None]:
+    return _parse_agent_stream_events("claude", log_path, max_entries=max_entries)
 
 
 def _read_cursor(run_dir: Path) -> int:
@@ -257,15 +324,8 @@ def wait_remote_agent(
         meta = _sync_live_state(run_dir)
 
     log_path = run_dir / "output.log"
-    if meta.get("agent") == "claude":
-        all_events, final_result = _parse_claude_stream_events(log_path, max_entries=None)
-    else:
-        all_events = (
-            log_path.read_text(encoding="utf-8", errors="replace").splitlines()
-            if log_path.is_file()
-            else []
-        )
-        final_result = "\n".join(all_events[-20:]).strip() if all_events else None
+    agent = str(meta.get("agent") or "claude")
+    all_events, final_result = _parse_agent_stream_events(agent, log_path, max_entries=None)
 
     cursor = _read_cursor(run_dir)
     new_events = all_events[cursor:]
@@ -309,6 +369,16 @@ def _read_handoff(run_dir: Path) -> dict[str, Any] | None:
 
 def _sync_live_state(run_dir: Path) -> dict[str, Any]:
     meta = _read_meta(run_dir)
+    agent = str(meta.get("agent") or "claude")
+    native_sid = _extract_native_session_id(agent, run_dir / "output.log")
+    changed = False
+    if native_sid and meta.get("session_id") != native_sid:
+        meta["session_id"] = native_sid
+        if agent == "codex":
+            meta["resume_command"] = f"codex-personal resume {native_sid}"
+        elif agent == "opencode":
+            meta["resume_command"] = f"opencode-personal -s {native_sid}"
+        changed = True
     if meta.get("status") == "running":
         exit_file = run_dir / "exit_code"
         if exit_file.is_file():
@@ -325,11 +395,13 @@ def _sync_live_state(run_dir: Path) -> dict[str, Any]:
             else:
                 meta["status"] = "completed" if code == 0 else "failed"
             meta["ended_at"] = meta.get("ended_at") or _now_iso()
-            _write_meta(run_dir, meta)
+            changed = True
         elif not _pid_alive(meta.get("pid")):
             meta["status"] = "exited"
             meta["ended_at"] = meta.get("ended_at") or _now_iso()
-            _write_meta(run_dir, meta)
+            changed = True
+    if changed:
+        _write_meta(run_dir, meta)
     return meta
 
 
@@ -414,7 +486,7 @@ def _resolve_run_id(profile: str, selector: str | None) -> str:
     raise RemoteAgentError(f"Unknown session or run_id '{cleaned}' for profile '{profile}'.")
 
 
-def _find_reusable_run(profile: str, *, name: str, cwd: Path) -> str | None:
+def _find_reusable_run(profile: str, *, name: str, cwd: Path, agent: str = "claude") -> str | None:
     root = _runs_root(profile)
     base_name = _PART_SUFFIX_RE.sub("", name).strip().casefold()
     for entry in sorted(root.iterdir(), reverse=True):
@@ -423,7 +495,7 @@ def _find_reusable_run(profile: str, *, name: str, cwd: Path) -> str | None:
         meta = _sync_live_state(entry)
         if meta.get("status") == "stopped":
             continue
-        if meta.get("agent") != "claude":
+        if meta.get("agent") != agent:
             continue
         logical = _PART_SUFFIX_RE.sub("", str(meta.get("logical_name") or meta.get("name") or "")).strip().casefold()
         if logical == base_name and Path(str(meta.get("cwd") or "")).resolve() == cwd.resolve():
@@ -596,12 +668,12 @@ def start_remote_agent(
         raise RemoteAgentError("prompt must be non-empty.")
 
     # Continue an explicitly requested session or an existing logical session with the same name
-    if not force_new and agent_clean == "claude" and command_override is None:
+    if not force_new and command_override is None:
         if session and session.strip():
             return followup_remote_agent(profile, run_id=session.strip(), prompt=prompt_clean)
         if reuse_existing:
             resolved_cwd_check = _resolve_cwd(profile, cwd)
-            existing_id = _find_reusable_run(profile, name=name_clean, cwd=resolved_cwd_check)
+            existing_id = _find_reusable_run(profile, name=name_clean, cwd=resolved_cwd_check, agent=agent_clean)
             if existing_id:
                 return followup_remote_agent(profile, run_id=existing_id, prompt=prompt_clean)
 
@@ -766,8 +838,7 @@ def followup_remote_agent(
     resolved_id = _resolve_run_id(profile, run_id)
     run_dir = _runs_root(profile) / resolved_id
     meta = _sync_live_state(run_dir)
-    if meta.get("agent") != "claude":
-        raise RemoteAgentError("Follow-up resume is currently supported only for Claude Code sessions.")
+    agent = str(meta.get("agent") or "claude")
     if meta.get("status") == "running" and _pid_alive(meta.get("pid")):
         raise RemoteAgentError(f"Run '{resolved_id}' is still running; wait for it to finish or stop it first.")
 
@@ -782,7 +853,7 @@ def followup_remote_agent(
             name=next_name,
             prompt=rollover_prompt,
             cwd=meta["cwd"],
-            agent="claude",
+            agent=agent,
             tmux_profile=meta.get("tmux_session"),
             force_new=True,
             parent_run_id=resolved_id,
@@ -805,7 +876,7 @@ def followup_remote_agent(
     else:
         cmd, extra_env, _ = _build_agent_command(
             profile=profile,
-            agent="claude",
+            agent=agent,
             name=meta["name"],
             session_id=meta["session_id"],
             prompt=full_prompt,
@@ -847,12 +918,8 @@ def status_remote_agent(profile: str, *, run_id: str | None = None) -> dict[str,
     run_dir = _runs_root(profile) / resolved_id
     meta = _sync_live_state(run_dir)
     log_path = run_dir / "output.log"
-    if meta.get("agent") == "claude":
-        recent, final_result = _parse_claude_stream_events(log_path, max_entries=12)
-    else:
-        lines = log_path.read_text(encoding="utf-8", errors="replace").splitlines() if log_path.is_file() else []
-        recent = lines[-12:]
-        final_result = "\n".join(lines[-20:]).strip() if lines else None
+    agent = str(meta.get("agent") or "claude")
+    recent, final_result = _parse_agent_stream_events(agent, log_path, max_entries=12)
     handoff = _read_handoff(run_dir)
     return {**meta, "handoff": handoff, "recent_events": recent, "final_result": final_result}
 
@@ -863,13 +930,9 @@ def logs_remote_agent(profile: str, *, run_id: str | None = None, tail_lines: in
     meta = _sync_live_state(run_dir)
     log_path = run_dir / "output.log"
     tail_n = max(5, min(int(tail_lines), 200))
-    if meta.get("agent") == "claude":
-        entries, final_result = _parse_claude_stream_events(log_path, max_entries=tail_n)
-        text = "\n".join(entries) if entries else "(no output yet)"
-    else:
-        lines = log_path.read_text(encoding="utf-8", errors="replace").splitlines() if log_path.is_file() else []
-        text = "\n".join(lines[-tail_n:]) if lines else "(no output yet)"
-        final_result = None
+    agent = str(meta.get("agent") or "claude")
+    entries, final_result = _parse_agent_stream_events(agent, log_path, max_entries=tail_n)
+    text = "\n".join(entries) if entries else "(no output yet)"
     return {"run_id": resolved_id, "status": meta["status"], "name": meta["name"], "text": text, "final_result": final_result}
 
 
@@ -931,10 +994,18 @@ def _exec_run(run_dir: Path) -> int:
             meta["status"] = "completed" if code == 0 else "failed"
     meta["exit_code"] = code
     meta["ended_at"] = _now_iso()
+    agent = str(meta.get("agent") or "claude")
+    native_sid = _extract_native_session_id(agent, log_path)
+    if native_sid:
+        meta["session_id"] = native_sid
+        if agent == "codex":
+            meta["resume_command"] = f"codex-personal resume {native_sid}"
+        elif agent == "opencode":
+            meta["resume_command"] = f"opencode-personal -s {native_sid}"
     _write_meta(run_dir, meta)
-    if meta.get("agent") == "claude":
+    if agent == "claude":
         _mark_session_resumable_in_picker(str(meta.get("profile") or ""), str(meta.get("session_id") or ""))
-    if code == 0 and meta.get("agent") == "claude":
+    if code == 0 and agent == "claude":
         _trigger_kb_capture(str(meta.get("profile") or ""), str(meta.get("session_id") or ""))
     return code
 

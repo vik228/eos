@@ -12,7 +12,10 @@ import pytest
 from eos_kb.mcp_tools import McpToolError, dispatch_tool
 from eos_kb.remote_agents import (
     RemoteAgentError,
+    _build_agent_command,
+    _extract_native_session_id,
     _mark_session_resumable_in_picker,
+    _parse_agent_stream_events,
     followup_remote_agent,
     list_remote_agents,
     logs_remote_agent,
@@ -277,3 +280,50 @@ def test_mark_session_resumable_in_picker(tmp_path: Path, monkeypatch: pytest.Mo
     text = jsonl.read_text(encoding="utf-8")
     assert '"entrypoint":"cli"' in text
     assert '"entrypoint":"sdk-cli"' not in text
+
+
+def test_codex_opencode_gemini_command_and_event_parsing(tmp_path: Path) -> None:
+    codex_cmd, _, codex_res = _build_agent_command(
+        profile="personal", agent="codex", name="c1", session_id="s1", prompt="hi", resume=False
+    )
+    assert "exec" in codex_cmd and "--json" in codex_cmd
+    codex_res_cmd, _, _ = _build_agent_command(
+        profile="personal", agent="codex", name="c1", session_id="thr_123", prompt="next", resume=True
+    )
+    assert codex_res_cmd[-4:] == ["resume", "thr_123", "--json", "next"]
+
+    oc_cmd, _, _ = _build_agent_command(
+        profile="personal", agent="opencode", name="My OC", session_id="s1", prompt="hi", resume=False
+    )
+    assert "--title" in oc_cmd and "My OC" in oc_cmd and "--format" in oc_cmd
+    oc_res_cmd, _, _ = _build_agent_command(
+        profile="personal", agent="opencode", name="My OC", session_id="ses_abc", prompt="next", resume=True
+    )
+    assert "--session" in oc_res_cmd and "ses_abc" in oc_res_cmd
+
+    gem_cmd, _, gem_res = _build_agent_command(
+        profile="personal", agent="gemini", name="My Gem", session_id="g-uuid", prompt="hi", resume=False
+    )
+    assert "--session-id" in gem_cmd and "--output-format" in gem_cmd
+    assert "gemini-eos --resume g-uuid" == gem_res
+
+    # Native ID extraction & parsing for codex and opencode
+    codex_log = tmp_path / "codex.log"
+    codex_log.write_text(
+        '{"type":"thread.started","thread_id":"01a2-thread"}\n'
+        '{"type":"item.completed","item":{"type":"agent_message","text":"Codex answer"}}\n',
+        encoding="utf-8",
+    )
+    assert _extract_native_session_id("codex", codex_log) == "01a2-thread"
+    c_events, c_res = _parse_agent_stream_events("codex", codex_log)
+    assert c_res == "Codex answer" and any("Codex answer" in e for e in c_events)
+
+    oc_log = tmp_path / "oc.log"
+    oc_log.write_text(
+        '{"type":"step_start","sessionID":"ses_xyz999"}\n'
+        '{"type":"text","sessionID":"ses_xyz999","part":{"type":"text","text":"OpenCode answer"}}\n',
+        encoding="utf-8",
+    )
+    assert _extract_native_session_id("opencode", oc_log) == "ses_xyz999"
+    o_events, o_res = _parse_agent_stream_events("opencode", oc_log)
+    assert o_res == "OpenCode answer" and any("OpenCode answer" in e for e in o_events)
