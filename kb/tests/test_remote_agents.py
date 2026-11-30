@@ -202,3 +202,62 @@ def test_wait_and_incremental_cursor(tmp_path: Path) -> None:
     # MCP agent_wait works without run_id
     mcp_wait = dispatch_tool(kb, "work", "agent_wait", {"wait_seconds": 0})
     assert "All done" in mcp_wait["text"]
+
+
+def test_default_cwd_name_resolution_and_auto_rollover(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    backend_dir = tmp_path / "work" / "nova-agent"
+    backend_dir.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setenv("EOS_BACKEND_DIR", str(backend_dir))
+    monkeypatch.setenv("EOS_REMOTE_AGENT_MAX_TURNS", "2")
+    monkeypatch.setenv("EOS_REMOTE_AGENTS_SKIP_CAPTURE", "1")
+
+    meta = start_remote_agent(
+        "work",
+        name="Prod Health Logical",
+        prompt="Initial check",
+        cwd=None,
+        agent="claude",
+        command_override=[sys.executable, "-c", "print('ok')"],
+    )
+    assert Path(meta["cwd"]) == backend_dir.resolve()
+    run1_id = meta["run_id"]
+    for _ in range(30):
+        st = status_remote_agent("work", run_id="Prod Health Logical")
+        if st["status"] != "running":
+            break
+        time.sleep(0.1)
+    assert st["run_id"] == run1_id
+
+    # Follow-up by Claude session_id prefix works and hits turn 2
+    sid_prefix = meta["session_id"][:8]
+    meta_t2 = followup_remote_agent(
+        "work",
+        run_id=sid_prefix,
+        prompt="Turn 2",
+        command_override=[sys.executable, "-c", "print('t2')"],
+    )
+    assert meta_t2["run_id"] == run1_id
+    assert meta_t2["turns"] == 2
+    for _ in range(30):
+        st2 = status_remote_agent("work", run_id=run1_id)
+        if st2["status"] != "running":
+            break
+        time.sleep(0.1)
+
+    # Turn 3 triggers auto-rollover (max_turns=2) into part 2 with parent_run_id
+    meta_t3 = followup_remote_agent(
+        "work",
+        run_id="Prod Health Logical",
+        prompt="Turn 3 needs fresh context",
+        command_override=[sys.executable, "-c", "print('t3')"],
+    )
+    assert meta_t3["run_id"] != run1_id
+    assert meta_t3["parent_run_id"] == run1_id
+    assert meta_t3["part"] == 2
+    assert meta_t3["name"] == "Prod Health Logical (part 2)"
+    assert meta_t3["rolled_over_from"] == run1_id
+    for _ in range(30):
+        st3 = status_remote_agent("work", run_id=meta_t3["run_id"])
+        if st3["status"] != "running":
+            break
+        time.sleep(0.1)

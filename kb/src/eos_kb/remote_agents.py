@@ -22,7 +22,11 @@ ALLOWED_AGENTS_BY_PROFILE: dict[str, frozenset[str]] = {
     "personal": frozenset({"claude", "codex", "gemini", "opencode"}),
 }
 
+DEFAULT_MAX_TURNS = 8
+DEFAULT_MAX_TRANSCRIPT_BYTES = 900_000
+
 _SLUG_RE = re.compile(r"[^a-z0-9]+")
+_PART_SUFFIX_RE = re.compile(r"\s*\(part\s+(\d+)\)\s*$", re.IGNORECASE)
 
 
 class RemoteAgentError(ValueError):
@@ -52,11 +56,33 @@ def _runs_root(profile: str) -> Path:
     return path
 
 
-def _resolve_cwd(profile: str, cwd: str) -> Path:
-    if not cwd or not cwd.strip():
-        raise RemoteAgentError("cwd must be a non-empty directory inside the profile workspace.")
+def _default_cwd(profile: str) -> Path:
     ws_root = _profile_workspace_root(profile)
-    raw = Path(cwd.strip()).expanduser()
+    if profile == "work":
+        backend_dir = os.environ.get("EOS_BACKEND_DIR", "").strip()
+        if backend_dir:
+            cand = Path(backend_dir).expanduser().resolve()
+            if cand.is_dir() and (cand == ws_root or cand.is_relative_to(ws_root)):
+                return cand
+    elif profile == "personal":
+        for env_key in ("EOS_RESEARCH_DIR", "EOS_EOS_DIR"):
+            val = os.environ.get(env_key, "").strip()
+            if val:
+                cand = Path(val).expanduser().resolve()
+                if cand.is_dir() and (cand == ws_root or cand.is_relative_to(ws_root)):
+                    return cand
+        eos_dir = (ws_root / "eos").resolve()
+        if eos_dir.is_dir():
+            return eos_dir
+    return ws_root
+
+
+def _resolve_cwd(profile: str, cwd: str | None) -> Path:
+    ws_root = _profile_workspace_root(profile)
+    cleaned = (cwd or "").strip()
+    if not cleaned or cleaned in {".", profile}:
+        return _default_cwd(profile)
+    raw = Path(cleaned).expanduser()
     candidate = raw.resolve() if raw.is_absolute() else (ws_root / raw).resolve()
     if candidate != ws_root and not candidate.is_relative_to(ws_root):
         raise RemoteAgentError(f"cwd '{cwd}' is outside the '{profile}' workspace root ({ws_root}).")
@@ -344,16 +370,152 @@ def get_active_run(profile: str) -> str | None:
     return val or None
 
 
-def _resolve_run_id(profile: str, run_id: str | None) -> str:
-    cleaned = (run_id or "").strip()
-    if cleaned:
+def _resolve_run_id(profile: str, selector: str | None) -> str:
+    cleaned = (selector or "").strip()
+    root = _runs_root(profile)
+    if not cleaned:
+        active = get_active_run(profile)
+        if not active:
+            raise RemoteAgentError(
+                f"No active remote agent session for '{profile}'. Start one with agent_start or pass run_id."
+            )
+        return active
+
+    # 1. Exact run_id directory match
+    if (root / cleaned / "meta.json").is_file():
         return cleaned
-    active = get_active_run(profile)
-    if not active:
-        raise RemoteAgentError(
-            f"No active remote agent session for '{profile}'. Start one with agent_start or pass run_id."
-        )
-    return active
+
+    # 2. Match by Claude session_id (exact or prefix), logical_name, or display name
+    entries = [
+        entry
+        for entry in sorted(root.iterdir(), reverse=True)
+        if entry.is_dir() and (entry / "meta.json").is_file()
+    ]
+    cleaned_cf = cleaned.casefold()
+    # Exact session_id or exact name/logical_name match first
+    for entry in entries:
+        meta = _read_meta(entry)
+        sid = str(meta.get("session_id") or "")
+        name = str(meta.get("name") or "")
+        logical = str(meta.get("logical_name") or name)
+        if sid == cleaned or (len(cleaned) >= 6 and sid.startswith(cleaned)):
+            return entry.name
+        if name.casefold() == cleaned_cf or logical.casefold() == cleaned_cf:
+            return entry.name
+
+    # Substring match on name/logical_name/run_id
+    for entry in entries:
+        meta = _read_meta(entry)
+        name = str(meta.get("name") or "")
+        logical = str(meta.get("logical_name") or name)
+        if cleaned_cf in name.casefold() or cleaned_cf in logical.casefold() or cleaned_cf in entry.name.casefold():
+            return entry.name
+
+    raise RemoteAgentError(f"Unknown session or run_id '{cleaned}' for profile '{profile}'.")
+
+
+def _find_reusable_run(profile: str, *, name: str, cwd: Path) -> str | None:
+    root = _runs_root(profile)
+    base_name = _PART_SUFFIX_RE.sub("", name).strip().casefold()
+    for entry in sorted(root.iterdir(), reverse=True):
+        if not entry.is_dir() or not (entry / "meta.json").is_file():
+            continue
+        meta = _sync_live_state(entry)
+        if meta.get("status") == "stopped":
+            continue
+        if meta.get("agent") != "claude":
+            continue
+        logical = _PART_SUFFIX_RE.sub("", str(meta.get("logical_name") or meta.get("name") or "")).strip().casefold()
+        if logical == base_name and Path(str(meta.get("cwd") or "")).resolve() == cwd.resolve():
+            return entry.name
+    return None
+
+
+def _claude_config_dir(profile: str) -> Path:
+    if profile == "work":
+        return Path(os.environ.get("CLAUDE_CONFIG_DIR", str(Path.home() / ".claude-work"))).expanduser()
+    return Path(os.environ.get("CLAUDE_CONFIG_DIR", str(Path.home() / ".claude-personal"))).expanduser()
+
+
+def _claude_transcript_path(profile: str, session_id: str) -> Path | None:
+    cfg = _claude_config_dir(profile)
+    projects = cfg / "projects"
+    if not projects.is_dir():
+        return None
+    for candidate in projects.glob(f"*/{session_id}.jsonl"):
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+def _needs_rollover(profile: str, meta: dict[str, Any]) -> tuple[bool, str]:
+    max_turns = int(os.environ.get("EOS_REMOTE_AGENT_MAX_TURNS", str(DEFAULT_MAX_TURNS)))
+    max_bytes = int(os.environ.get("EOS_REMOTE_AGENT_MAX_BYTES", str(DEFAULT_MAX_TRANSCRIPT_BYTES)))
+    turns = int(meta.get("turns", 1))
+    if max_turns > 0 and turns >= max_turns:
+        return True, f"reached {turns} turns (limit {max_turns})"
+    transcript = _claude_transcript_path(profile, str(meta.get("session_id") or ""))
+    if transcript is not None and max_bytes > 0:
+        size = transcript.stat().st_size
+        if size >= max_bytes:
+            return True, f"transcript size {size // 1024} KB (limit {max_bytes // 1024} KB)"
+    return False, ""
+
+
+def _build_rollover_prompt(prev_run_dir: Path, prev_meta: dict[str, Any], new_prompt: str, reason: str) -> str:
+    handoff = _read_handoff(prev_run_dir) or {}
+    summary = str(handoff.get("summary") or "").strip()
+    questions = handoff.get("questions") or []
+    next_step = str(handoff.get("next_step") or "").strip()
+    _, last_result = _parse_claude_stream_events(prev_run_dir / "output.log", max_entries=15)
+
+    lines = [
+        f"[Context Rollover from Previous Session `{prev_meta['run_id']}` ({reason})]",
+        f"- Logical session: {prev_meta.get('logical_name') or prev_meta.get('name')}",
+        f"- Previous Claude session ID: {prev_meta.get('session_id')}",
+        f"- Original goal: {str(prev_meta.get('prompt') or '')[:400]}",
+    ]
+    if summary:
+        lines.append(f"- Progress summary so far: {summary[:800]}")
+    elif last_result:
+        lines.append(f"- Last result: {last_result[:800]}")
+    if questions:
+        lines.append("- Previous open questions: " + "; ".join(str(q) for q in questions))
+    if next_step:
+        lines.append(f"- Planned next step: {next_step}")
+    lines.extend(["", "[New User Instruction]", new_prompt])
+    return "\n".join(lines)
+
+
+def _trigger_kb_capture(profile: str, session_id: str) -> None:
+    if os.environ.get("EOS_REMOTE_AGENTS_SKIP_CAPTURE") == "1":
+        return
+    transcript = _claude_transcript_path(profile, session_id)
+    if transcript is None:
+        return
+    root = _eos_root()
+    capture_script = root / "scripts" / "eos-kb-capture"
+    if not (capture_script.is_file() and os.access(capture_script, os.X_OK)):
+        return
+    kb_root = (
+        os.environ.get("EOS_WORK_KNOWLEDGE_ROOT", str(Path.home() / "work/knowledge"))
+        if profile == "work"
+        else os.environ.get("EOS_PERSONAL_KNOWLEDGE_ROOT", str(Path.home() / "personal/knowledge"))
+    )
+    env = os.environ.copy()
+    env["EOS_CAPTURE_AGENT"] = "claude"
+    env["EOS_CAPTURE_PROFILE"] = profile
+    env["EOS_CAPTURE_KB_ROOT"] = str(Path(kb_root).expanduser())
+    env["EOS_CAPTURE_WORKSPACE_ROOT"] = str(_profile_workspace_root(profile))
+    subprocess.Popen(
+        [str(capture_script), "SessionEnd", str(transcript)],
+        env=env,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+        close_fds=True,
+    )
 
 
 def _ensure_tmux_profile_running(socket_name: str, session_name: str, cwd: Path) -> bool:
@@ -391,10 +553,16 @@ def start_remote_agent(
     *,
     name: str,
     prompt: str,
-    cwd: str,
+    cwd: str | None = None,
     agent: str = "claude",
     permission_mode: str | None = None,
     tmux_profile: str | None = None,
+    session: str | None = None,
+    reuse_existing: bool = True,
+    force_new: bool = False,
+    parent_run_id: str | None = None,
+    logical_name: str | None = None,
+    part: int = 1,
     command_override: list[str] | None = None,
 ) -> dict[str, Any]:
     agent_clean = (agent or "claude").strip().lower()
@@ -409,7 +577,19 @@ def start_remote_agent(
         raise RemoteAgentError("name must be non-empty so the session can be identified later.")
     if not prompt_clean:
         raise RemoteAgentError("prompt must be non-empty.")
+
+    # Continue an explicitly requested session or an existing logical session with the same name
+    if not force_new and agent_clean == "claude" and command_override is None:
+        if session and session.strip():
+            return followup_remote_agent(profile, run_id=session.strip(), prompt=prompt_clean)
+        if reuse_existing:
+            resolved_cwd_check = _resolve_cwd(profile, cwd)
+            existing_id = _find_reusable_run(profile, name=name_clean, cwd=resolved_cwd_check)
+            if existing_id:
+                return followup_remote_agent(profile, run_id=existing_id, prompt=prompt_clean)
+
     resolved_cwd = _resolve_cwd(profile, cwd)
+    base_logical = (logical_name or _PART_SUFFIX_RE.sub("", name_clean)).strip()
 
     session_id = str(uuid.uuid4())
     ts = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%d-%H%M%S")
@@ -447,6 +627,9 @@ def start_remote_agent(
         "profile": profile,
         "agent": agent_clean,
         "name": name_clean,
+        "logical_name": base_logical,
+        "part": part,
+        "parent_run_id": parent_run_id,
         "session_id": session_id,
         "cwd": str(resolved_cwd),
         "prompt": prompt_clean,
@@ -570,6 +753,29 @@ def followup_remote_agent(
         raise RemoteAgentError("Follow-up resume is currently supported only for Claude Code sessions.")
     if meta.get("status") == "running" and _pid_alive(meta.get("pid")):
         raise RemoteAgentError(f"Run '{resolved_id}' is still running; wait for it to finish or stop it first.")
+
+    should_rollover, rollover_reason = _needs_rollover(profile, meta)
+    if should_rollover:
+        base_logical = str(meta.get("logical_name") or _PART_SUFFIX_RE.sub("", str(meta.get("name") or ""))).strip()
+        next_part = int(meta.get("part", 1)) + 1
+        next_name = f"{base_logical} (part {next_part})"
+        rollover_prompt = _build_rollover_prompt(run_dir, meta, prompt_clean, rollover_reason)
+        new_meta = start_remote_agent(
+            profile,
+            name=next_name,
+            prompt=rollover_prompt,
+            cwd=meta["cwd"],
+            agent="claude",
+            tmux_profile=meta.get("tmux_session"),
+            force_new=True,
+            parent_run_id=resolved_id,
+            logical_name=base_logical,
+            part=next_part,
+            command_override=command_override,
+        )
+        new_meta["rolled_over_from"] = resolved_id
+        new_meta["rollover_reason"] = rollover_reason
+        return new_meta
 
     handoff_path = run_dir / "handoff.json"
     if handoff_path.is_file():
@@ -709,6 +915,8 @@ def _exec_run(run_dir: Path) -> int:
     meta["exit_code"] = code
     meta["ended_at"] = _now_iso()
     _write_meta(run_dir, meta)
+    if code == 0 and meta.get("agent") == "claude":
+        _trigger_kb_capture(str(meta.get("profile") or ""), str(meta.get("session_id") or ""))
     return code
 
 
