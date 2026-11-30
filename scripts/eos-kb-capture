@@ -169,7 +169,7 @@ case "$agent" in
     else
       : >"$resume_snapshot"
     fi
-    EOS_KB_CAPTURE_RUNNING=1 "$claude_bin" -p "$prompt" --allowedTools Read Write Edit --permission-mode acceptEdits >>"$debug" 2>&1 || log_debug "capture command failed"
+    EOS_KB_CAPTURE_RUNNING=1 "$claude_bin" -p "$prompt" --no-session-persistence --allowedTools Read Write Edit --permission-mode acceptEdits >>"$debug" 2>&1 || log_debug "capture command failed"
     if [[ -d "$claude_projects_dir" ]]; then
       junk_backup="$kb/logs/.capture-resume-backup"
       mkdir -p "$junk_backup"
