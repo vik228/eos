@@ -487,6 +487,23 @@ def _build_rollover_prompt(prev_run_dir: Path, prev_meta: dict[str, Any], new_pr
     return "\n".join(lines)
 
 
+def _mark_session_resumable_in_picker(profile: str, session_id: str) -> None:
+    """Rewrite sdk-cli entrypoint to cli so -p sessions appear in Claude's /resume picker."""
+    transcript = _claude_transcript_path(profile, session_id)
+    if transcript is None:
+        return
+    try:
+        raw = transcript.read_text(encoding="utf-8")
+    except OSError:
+        return
+    updated = raw.replace('"entrypoint":"sdk-cli"', '"entrypoint":"cli"').replace('"entrypoint": "sdk-cli"', '"entrypoint": "cli"')
+    if updated == raw:
+        return
+    tmp = transcript.with_suffix(".jsonl.tmp")
+    tmp.write_text(updated, encoding="utf-8")
+    os.replace(tmp, transcript)
+
+
 def _trigger_kb_capture(profile: str, session_id: str) -> None:
     if os.environ.get("EOS_REMOTE_AGENTS_SKIP_CAPTURE") == "1":
         return
@@ -915,6 +932,8 @@ def _exec_run(run_dir: Path) -> int:
     meta["exit_code"] = code
     meta["ended_at"] = _now_iso()
     _write_meta(run_dir, meta)
+    if meta.get("agent") == "claude":
+        _mark_session_resumable_in_picker(str(meta.get("profile") or ""), str(meta.get("session_id") or ""))
     if code == 0 and meta.get("agent") == "claude":
         _trigger_kb_capture(str(meta.get("profile") or ""), str(meta.get("session_id") or ""))
     return code
