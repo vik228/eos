@@ -441,6 +441,8 @@ def _format_agent_snapshot(st: dict[str, Any], *, events_key: str = "recent_even
         f"- Status: **{st['status']}** | Agent: `{st['agent']}` | Turns: {st.get('turns', 1)}",
         f"- CWD: `{st['cwd']}` | Resume locally: `{st['resume_command']}`",
     ]
+    if st.get("rolled_over_from"):
+        lines.append(f"- Auto-rolled over from `{st['rolled_over_from']}` ({st.get('rollover_reason', 'context limit')})")
     if tmux_line:
         lines.append(tmux_line)
     handoff = st.get("handoff") or {}
@@ -473,10 +475,12 @@ def tool_agent_start(
     *,
     name: str,
     prompt: str,
-    cwd: str,
+    cwd: str | None = None,
     agent: str = "claude",
     permission_mode: str | None = None,
     tmux_profile: str | None = None,
+    session: str | None = None,
+    force_new: bool = False,
     wait_seconds: int = 20,
 ) -> dict[str, Any]:
     try:
@@ -488,10 +492,15 @@ def tool_agent_start(
             agent=agent,
             permission_mode=permission_mode,
             tmux_profile=tmux_profile,
+            session=session,
+            force_new=force_new,
         )
         snapshot = wait_remote_agent(profile, run_id=meta["run_id"], wait_seconds=wait_seconds)
     except RemoteAgentError as exc:
         raise McpToolError(str(exc)) from exc
+    if meta.get("rolled_over_from"):
+        snapshot["rolled_over_from"] = meta["rolled_over_from"]
+        snapshot["rollover_reason"] = meta.get("rollover_reason")
     return {"text": _format_agent_snapshot(snapshot, events_key="new_events"), "run": snapshot}
 
 
@@ -561,6 +570,9 @@ def tool_agent_followup(
         snapshot = wait_remote_agent(profile, run_id=meta["run_id"], wait_seconds=wait_seconds)
     except RemoteAgentError as exc:
         raise McpToolError(str(exc)) from exc
+    if meta.get("rolled_over_from"):
+        snapshot["rolled_over_from"] = meta["rolled_over_from"]
+        snapshot["rollover_reason"] = meta.get("rollover_reason")
     return {"text": _format_agent_snapshot(snapshot, events_key="new_events"), "run": snapshot}
 
 
@@ -718,16 +730,19 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
     {
         "name": "agent_start",
         "description": (
-            "Launch a real, named coding agent session on the host machine under the active EOS profile "
+            "Start or continue a named coding agent session on the host machine under the active EOS profile "
             "(work: claude only; personal: claude, codex, gemini, opencode). "
-            "Claude sessions persist with the given display name so you can resume them locally later."
+            "Reuses an existing logical session with the same name (or specified `session` ID/name) unless `force_new=true`. "
+            "If `cwd` is omitted, defaults to the profile's primary workspace repo so `/resume` finds it immediately."
         ),
         "inputSchema": {
             "type": "object",
             "properties": {
-                "name": {"type": "string", "description": "Human-readable session name (shown in Claude /resume)."},
+                "name": {"type": "string", "description": "Logical session name (shown in Claude /resume)."},
                 "prompt": {"type": "string", "description": "Task or debugging prompt for the coding agent."},
-                "cwd": {"type": "string", "description": "Workspace directory (relative to profile root or absolute path inside it)."},
+                "cwd": {"type": "string", "description": "Optional workspace directory (defaults to profile's main repo, e.g. nova-agent for work)."},
+                "session": {"type": "string", "description": "Optional existing run_id, session name, or Claude session UUID to continue in."},
+                "force_new": {"type": "boolean", "description": "Set true to force a brand-new session even if a matching logical session exists.", "default": False},
                 "agent": {
                     "type": "string",
                     "enum": ["claude", "codex", "gemini", "opencode"],
@@ -738,7 +753,7 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                 "tmux_profile": {"type": "string", "description": "Optional EOS tmux workspace profile name (defaults to 'backend' for work, 'research' for personal)."},
                 "wait_seconds": {"type": "integer", "description": "Seconds to wait for immediate response/updates (0-45, default 20).", "default": 20},
             },
-            "required": ["name", "prompt", "cwd"],
+            "required": ["name", "prompt"],
         },
     },
     {
@@ -882,10 +897,12 @@ def dispatch_tool(kb_root: Path, profile: str, name: str, arguments: dict[str, A
             profile,
             name=str(args.get("name") or ""),
             prompt=str(args.get("prompt") or ""),
-            cwd=str(args.get("cwd") or ""),
+            cwd=args.get("cwd"),
             agent=str(args.get("agent") or "claude"),
             permission_mode=args.get("permission_mode"),
             tmux_profile=args.get("tmux_profile"),
+            session=args.get("session"),
+            force_new=bool(args.get("force_new", False)),
             wait_seconds=int(args.get("wait_seconds", 20)),
         )
     if name == "agent_list":
