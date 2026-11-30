@@ -732,7 +732,9 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
         "description": (
             "Start or continue a named coding agent session on the host machine under the active EOS profile "
             "(work: claude only; personal: claude, codex, gemini, opencode). "
-            "Reuses an existing logical session with the same name (or specified `session` ID/name) unless `force_new=true`. "
+            "IMPORTANT: Before starting a new session, call `agent_list` first to see existing logical sessions; "
+            "if a relevant session already exists for the topic/repo, pass its `session` (run_id/name/UUID) or exact `name` "
+            "to continue in it instead of creating a duplicate (unless the user explicitly asks for a new session with `force_new=true`). "
             "If `cwd` is omitted, defaults to the profile's primary workspace repo so `/resume` finds it immediately."
         ),
         "inputSchema": {
@@ -758,7 +760,10 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
     },
     {
         "name": "agent_list",
-        "description": "List recent remote coding agent sessions and their live states for this profile.",
+        "description": (
+            "List recent remote coding agent sessions (names, run_ids, topics, CWDs, and live states) for this profile. "
+            "Call this before `agent_start` to pick and continue the most relevant existing logical session."
+        ),
         "inputSchema": {
             "type": "object",
             "properties": {
