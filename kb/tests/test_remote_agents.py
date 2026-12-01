@@ -224,6 +224,7 @@ def test_default_cwd_name_resolution_and_auto_rollover(tmp_path: Path, monkeypat
         command_override=[sys.executable, "-c", "print('ok')"],
     )
     assert Path(meta["cwd"]) == backend_dir.resolve()
+    assert meta.get("tmux_window") is None
     run1_id = meta["run_id"]
     for _ in range(30):
         st = status_remote_agent("work", run_id="Prod Health Logical")
