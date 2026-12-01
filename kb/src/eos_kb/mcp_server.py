@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hmac
 import json
 import os
 import secrets
@@ -32,6 +33,7 @@ class McpServerConfig:
     google_client_secret: str
     allowed_emails: dict[str, frozenset[str]]
     oauth_db_path: Path
+    bridge_secret: str = ""
     host: str = "127.0.0.1"
     port: int = 8765
 
@@ -74,6 +76,7 @@ def load_config_from_env(environ: dict[str, str] | None = None) -> McpServerConf
         google_client_secret=client_secret,
         allowed_emails=allowed_emails,
         oauth_db_path=oauth_db,
+        bridge_secret=env.get("EOS_MCP_BRIDGE_SECRET", "").strip(),
         host=env.get("EOS_MCP_HOST", "127.0.0.1"),
         port=int(env.get("EOS_MCP_PORT", "8765")),
     )
@@ -300,8 +303,42 @@ def create_app(
 
         return JSONResponse(_jsonrpc_error(msg_id, -32601, f"Method not found: {method}"))
 
+    async def bridge_personal(request: Request) -> JSONResponse:
+        if not config.bridge_secret:
+            return JSONResponse({"ok": False, "error": "bridge_disabled"}, status_code=404)
+        supplied = request.headers.get("x-eos-bridge-secret", "").strip()
+        if not supplied:
+            auth = request.headers.get("authorization", "")
+            if auth.startswith("Bearer "):
+                supplied = auth.removeprefix("Bearer ").strip()
+        if not supplied or not hmac.compare_digest(supplied, config.bridge_secret):
+            return JSONResponse({"ok": False, "error": "unauthorized"}, status_code=401)
+        try:
+            body = await request.json()
+        except json.JSONDecodeError:
+            return JSONResponse({"ok": False, "error": "invalid_json"}, status_code=400)
+        action = str(body.get("action") or "").strip()
+        raw_args = body.get("arguments")
+        if raw_args is None:
+            raw_args = body.get("payload")
+        if isinstance(raw_args, str):
+            try:
+                raw_args = json.loads(raw_args) if raw_args.strip() else {}
+            except json.JSONDecodeError:
+                return JSONResponse({"ok": False, "error": "payload must be valid JSON"}, status_code=400)
+        if raw_args is not None and not isinstance(raw_args, dict):
+            return JSONResponse({"ok": False, "error": "arguments must be a JSON object"}, status_code=400)
+        try:
+            result = await anyio.to_thread.run_sync(
+                dispatch_tool, config.kb_roots["personal"], "personal", action, raw_args or {}
+            )
+        except McpToolError as exc:
+            return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
+        return JSONResponse({"ok": True, "text": result["text"], "result": result})
+
     routes = [
         Route("/health", health, methods=["GET"]),
+        Route("/bridge/personal", bridge_personal, methods=["POST"]),
         Route("/.well-known/oauth-protected-resource", well_known_protected_resource, methods=["GET"]),
         Route("/.well-known/oauth-protected-resource/mcp/{profile}", well_known_protected_resource, methods=["GET"]),
         Route("/.well-known/oauth-authorization-server", well_known_auth_server, methods=["GET"]),
