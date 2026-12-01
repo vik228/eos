@@ -701,11 +701,14 @@ def start_remote_agent(
             permission_mode=permission_mode,
         )
 
-    target_tmux = (tmux_profile or _default_tmux_profile(profile)).strip()
+    explicit_tmux = (tmux_profile or "").strip()
+    use_tmux_env = os.environ.get("EOS_REMOTE_AGENTS_USE_TMUX") == "1"
+    target_tmux = explicit_tmux or (_default_tmux_profile(profile) if use_tmux_env else "")
     tmux_socket = f"eos-{target_tmux}" if target_tmux else None
     use_tmux = (
         command_override is None
         and os.environ.get("EOS_REMOTE_AGENTS_NO_TMUX") != "1"
+        and (bool(explicit_tmux) or use_tmux_env)
         and bool(tmux_socket and target_tmux)
         and _ensure_tmux_profile_running(tmux_socket, target_tmux, resolved_cwd)
     )
