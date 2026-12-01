@@ -349,3 +349,36 @@ def test_mcp_tools_governance_and_capture(tmp_path: Path) -> None:
     ).json()["result"]
     assert "deduplicated" in prop2["content"][0]["text"]
     assert (personal_kb / "projects/eos/architecture.md").read_text(encoding="utf-8") == stable_before
+
+
+def test_personal_bridge_endpoint_auth_and_dispatch(tmp_path: Path) -> None:
+    # Disabled by default when bridge_secret is empty
+    client_off, _, _ = _make_client(tmp_path)
+    assert client_off.post("/bridge/personal", json={"action": "kb_list_projects"}).status_code == 404
+
+    personal_kb = tmp_path / "personal-kb-2"
+    work_kb = tmp_path / "work-kb-2"
+    _seed_kb(personal_kb, project="eos", title="EOS Bridge", body="Bridge test.")
+    _seed_kb(work_kb, project="nova", title="Nova", body="Work secret.")
+    cfg = McpServerConfig(
+        base_url="https://kb.example.com",
+        kb_roots={"personal": personal_kb, "work": work_kb},
+        google_client_id="id",
+        google_client_secret="sec",
+        allowed_emails={"personal": frozenset({"personal@example.com"}), "work": frozenset({"work@example.com"})},
+        oauth_db_path=tmp_path / "oauth2.sqlite3",
+        bridge_secret="super-secret-bridge-key",
+    )
+    client = TestClient(create_app(cfg))
+    assert client.post("/bridge/personal", json={"action": "kb_list_projects"}).status_code == 401
+    assert client.post("/bridge/work", json={"action": "kb_list_projects"}).status_code == 404
+
+    resp = client.post(
+        "/bridge/personal",
+        headers={"X-EOS-Bridge-Secret": "super-secret-bridge-key"},
+        json={"action": "kb_log", "payload": '{"kind":"thought","title":"Gym idea","body":"Test bridge"}'},
+    )
+    assert resp.status_code == 200
+    data = resp.json()
+    assert data["ok"] is True
+    assert "Gym idea" in data["text"] or "Logged thought entry" in data["text"]
