@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import Any
 
 ALLOWED_AGENTS_BY_PROFILE: dict[str, frozenset[str]] = {
-    "work": frozenset({"claude"}),
+    "work": frozenset({"claude", "codex"}),
     "personal": frozenset({"claude", "codex", "gemini", "opencode"}),
 }
 
@@ -26,6 +26,7 @@ DEFAULT_MAX_TURNS = 8
 DEFAULT_MAX_TRANSCRIPT_BYTES = 900_000
 
 _SLUG_RE = re.compile(r"[^a-z0-9]+")
+_RUN_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 _PART_SUFFIX_RE = re.compile(r"\s*\(part\s+(\d+)\)\s*$", re.IGNORECASE)
 
 
@@ -91,6 +92,37 @@ def _resolve_cwd(profile: str, cwd: str | None) -> Path:
     return candidate
 
 
+def _codex_home(profile: str) -> Path:
+    """Profile-pinned CODEX_HOME so a run never inherits the other profile's account."""
+    home = Path(os.environ.get("HOME", str(Path.home())))
+    if profile == "work":
+        return Path(os.environ.get("EOS_CODEX_WORK_HOME", str(home / ".codex-work"))).expanduser()
+    if profile == "personal":
+        return Path(os.environ.get("EOS_CODEX_PERSONAL_HOME", str(home / ".codex-personal"))).expanduser()
+    raise RemoteAgentError(f"Unsupported profile: {profile}")
+
+
+def _resume_command(profile: str, agent: str, session_id: str) -> str:
+    """Local command that resumes this session in the profile-specific harness."""
+    if agent == "claude":
+        return f"claude-{profile} --resume {session_id}"
+    if agent == "codex":
+        return f"codex-{profile} resume {session_id}"
+    if agent == "gemini":
+        return f"gemini-eos --resume {session_id}"
+    if agent == "opencode":
+        return f"opencode-personal -s {session_id}"
+    raise RemoteAgentError(f"Unsupported agent: {agent}")
+
+
+def _ensure_agent_allowed(profile: str, agent: str) -> None:
+    allowed = ALLOWED_AGENTS_BY_PROFILE.get(profile, frozenset())
+    if agent not in allowed:
+        raise RemoteAgentError(
+            f"Agent '{agent}' is not permitted on '{profile}' profile. Allowed: {', '.join(sorted(allowed))}."
+        )
+
+
 def _pid_alive(pid: int | None) -> bool:
     if not pid or pid <= 0:
         return False
@@ -132,7 +164,9 @@ def _build_agent_command(
     prompt: str,
     resume: bool = False,
     permission_mode: str | None = None,
+    cwd: Path | None = None,
 ) -> tuple[list[str], dict[str, str], str]:
+    _ensure_agent_allowed(profile, agent)
     root = _eos_root()
     extra_env: dict[str, str] = {}
     if agent == "claude":
@@ -163,33 +197,39 @@ def _build_agent_command(
                 "stream-json",
                 "--verbose",
             ]
-        resume_cmd = f"claude-{profile} --resume {session_id}"
-        return cmd, extra_env, resume_cmd
-
-    if profile != "personal":
-        raise RemoteAgentError(f"Agent '{agent}' is only allowed on the personal profile.")
+        return cmd, extra_env, _resume_command(profile, agent, session_id)
 
     if agent == "codex":
-        script = root / "scripts" / "codex-personal"
+        # Each profile runs its own harness (codex-work / codex-personal), and
+        # CODEX_HOME is pinned so the account, config, and session store
+        # (rollouts used by `exec resume`) never cross profiles.
+        script = root / "scripts" / f"codex-{profile}"
+        extra_env["CODEX_HOME"] = str(_codex_home(profile))
+        if cwd is not None:
+            extra_env[f"CODEX_{profile.upper()}_DIR"] = str(cwd)
         if resume:
             cmd = [str(script), "exec", "resume", session_id, "--json", prompt]
         else:
             cmd = [str(script), "exec", "--json", prompt]
-        return cmd, extra_env, f"codex-personal resume {session_id}"
+        return cmd, extra_env, _resume_command(profile, agent, session_id)
+
+    if profile != "personal":
+        raise RemoteAgentError(f"Agent '{agent}' is only allowed on the personal profile.")
+
     if agent == "gemini":
         script = root / "scripts" / "gemini-eos"
         if resume:
             cmd = [str(script), "--resume", session_id, "-p", prompt, "--output-format", "stream-json"]
         else:
             cmd = [str(script), "--session-id", session_id, "-p", prompt, "--output-format", "stream-json"]
-        return cmd, extra_env, f"gemini-eos --resume {session_id}"
+        return cmd, extra_env, _resume_command(profile, agent, session_id)
     if agent == "opencode":
         script = root / "scripts" / "opencode-personal"
         if resume:
             cmd = [str(script), "run", "--session", session_id, "--format", "json", prompt]
         else:
             cmd = [str(script), "run", "--title", name, "--format", "json", prompt]
-        return cmd, extra_env, f"opencode-personal -s {session_id}"
+        return cmd, extra_env, _resume_command(profile, agent, session_id)
     raise RemoteAgentError(f"Unsupported agent: {agent}")
 
 
@@ -374,10 +414,8 @@ def _sync_live_state(run_dir: Path) -> dict[str, Any]:
     changed = False
     if native_sid and meta.get("session_id") != native_sid:
         meta["session_id"] = native_sid
-        if agent == "codex":
-            meta["resume_command"] = f"codex-personal resume {native_sid}"
-        elif agent == "opencode":
-            meta["resume_command"] = f"opencode-personal -s {native_sid}"
+        if agent in {"codex", "opencode"}:
+            meta["resume_command"] = _resume_command(str(meta.get("profile") or ""), agent, native_sid)
         changed = True
     if meta.get("status") == "running":
         exit_file = run_dir / "exit_code"
@@ -439,7 +477,25 @@ def get_active_run(profile: str) -> str | None:
     if not path.is_file():
         return None
     val = path.read_text(encoding="utf-8").strip()
-    return val or None
+    if not val or not _RUN_ID_RE.match(val) or not _run_owned_by(profile, _runs_root(profile) / val):
+        return None
+    return val
+
+
+def _run_owned_by(profile: str, run_dir: Path) -> bool:
+    """True only for a run directory directly inside this profile's registry and recorded for it."""
+    root = _runs_root(profile).resolve()
+    try:
+        resolved = run_dir.resolve()
+    except OSError:
+        return False
+    if resolved.parent != root or not (resolved / "meta.json").is_file():
+        return False
+    try:
+        meta = json.loads((resolved / "meta.json").read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return False
+    return isinstance(meta, dict) and meta.get("profile", profile) == profile
 
 
 def _resolve_run_id(profile: str, selector: str | None) -> str:
@@ -453,15 +509,15 @@ def _resolve_run_id(profile: str, selector: str | None) -> str:
             )
         return active
 
-    # 1. Exact run_id directory match
-    if (root / cleaned / "meta.json").is_file():
+    # 1. Exact run_id directory match (plain names only: no path traversal into another profile)
+    if _RUN_ID_RE.match(cleaned) and _run_owned_by(profile, root / cleaned):
         return cleaned
 
-    # 2. Match by Claude session_id (exact or prefix), logical_name, or display name
+    # 2. Match by native session_id (exact or prefix), logical_name, or display name
     entries = [
         entry
         for entry in sorted(root.iterdir(), reverse=True)
-        if entry.is_dir() and (entry / "meta.json").is_file()
+        if entry.is_dir() and _run_owned_by(profile, entry)
     ]
     cleaned_cf = cleaned.casefold()
     # Exact session_id or exact name/logical_name match first
@@ -490,7 +546,7 @@ def _find_reusable_run(profile: str, *, name: str, cwd: Path, agent: str = "clau
     root = _runs_root(profile)
     base_name = _PART_SUFFIX_RE.sub("", name).strip().casefold()
     for entry in sorted(root.iterdir(), reverse=True):
-        if not entry.is_dir() or not (entry / "meta.json").is_file():
+        if not entry.is_dir() or not _run_owned_by(profile, entry):
             continue
         meta = _sync_live_state(entry)
         if meta.get("status") == "stopped":
@@ -539,12 +595,13 @@ def _build_rollover_prompt(prev_run_dir: Path, prev_meta: dict[str, Any], new_pr
     summary = str(handoff.get("summary") or "").strip()
     questions = handoff.get("questions") or []
     next_step = str(handoff.get("next_step") or "").strip()
-    _, last_result = _parse_claude_stream_events(prev_run_dir / "output.log", max_entries=15)
+    prev_agent = str(prev_meta.get("agent") or "claude")
+    _, last_result = _parse_agent_stream_events(prev_agent, prev_run_dir / "output.log", max_entries=15)
 
     lines = [
         f"[Context Rollover from Previous Session `{prev_meta['run_id']}` ({reason})]",
         f"- Logical session: {prev_meta.get('logical_name') or prev_meta.get('name')}",
-        f"- Previous Claude session ID: {prev_meta.get('session_id')}",
+        f"- Previous {prev_agent} session ID: {prev_meta.get('session_id')}",
         f"- Original goal: {str(prev_meta.get('prompt') or '')[:400]}",
     ]
     if summary:
@@ -655,11 +712,7 @@ def start_remote_agent(
     command_override: list[str] | None = None,
 ) -> dict[str, Any]:
     agent_clean = (agent or "claude").strip().lower()
-    allowed = ALLOWED_AGENTS_BY_PROFILE.get(profile, frozenset())
-    if agent_clean not in allowed:
-        raise RemoteAgentError(
-            f"Agent '{agent_clean}' is not permitted on '{profile}' profile. Allowed: {', '.join(sorted(allowed))}."
-        )
+    _ensure_agent_allowed(profile, agent_clean)
     name_clean = (name or "").strip()
     prompt_clean = (prompt or "").strip()
     if not name_clean:
@@ -699,6 +752,7 @@ def start_remote_agent(
             prompt=full_prompt,
             resume=False,
             permission_mode=permission_mode,
+            cwd=resolved_cwd,
         )
 
     explicit_tmux = (tmux_profile or "").strip()
@@ -844,6 +898,14 @@ def followup_remote_agent(
     agent = str(meta.get("agent") or "claude")
     if meta.get("status") == "running" and _pid_alive(meta.get("pid")):
         raise RemoteAgentError(f"Run '{resolved_id}' is still running; wait for it to finish or stop it first.")
+    _ensure_agent_allowed(profile, agent)
+    # Re-canonicalize the stored cwd: a directory swapped for a symlink after start must not
+    # move the resumed turn outside this profile's workspace.
+    run_cwd = _resolve_cwd(profile, str(meta.get("cwd") or ""))
+    if str(run_cwd) != str(meta.get("cwd")):
+        raise RemoteAgentError(
+            f"Run '{resolved_id}' cwd no longer canonicalizes to {meta.get('cwd')} (now {run_cwd}); start a new session."
+        )
 
     should_rollover, rollover_reason = _needs_rollover(profile, meta)
     if should_rollover:
@@ -884,6 +946,7 @@ def followup_remote_agent(
             session_id=meta["session_id"],
             prompt=full_prompt,
             resume=True,
+            cwd=run_cwd,
         )
 
     exit_file = run_dir / "exit_code"
@@ -908,7 +971,7 @@ def list_remote_agents(profile: str, *, limit: int = 10) -> list[dict[str, Any]]
     root = _runs_root(profile)
     runs: list[dict[str, Any]] = []
     for entry in sorted(root.iterdir(), reverse=True):
-        if not entry.is_dir() or not (entry / "meta.json").is_file():
+        if not entry.is_dir() or not _run_owned_by(profile, entry):
             continue
         runs.append(_sync_live_state(entry))
         if len(runs) >= max(1, min(limit, 50)):
@@ -1001,10 +1064,8 @@ def _exec_run(run_dir: Path) -> int:
     native_sid = _extract_native_session_id(agent, log_path)
     if native_sid:
         meta["session_id"] = native_sid
-        if agent == "codex":
-            meta["resume_command"] = f"codex-personal resume {native_sid}"
-        elif agent == "opencode":
-            meta["resume_command"] = f"opencode-personal -s {native_sid}"
+        if agent in {"codex", "opencode"}:
+            meta["resume_command"] = _resume_command(str(meta.get("profile") or ""), agent, native_sid)
     _write_meta(run_dir, meta)
     if agent == "claude":
         _mark_session_resumable_in_picker(str(meta.get("profile") or ""), str(meta.get("session_id") or ""))
