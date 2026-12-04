@@ -240,6 +240,8 @@ def test_mcp_tools_governance_and_capture(tmp_path: Path) -> None:
     tools = client.post("/mcp/personal", headers=headers, json={"jsonrpc": "2.0", "id": 2, "method": "tools/list"}).json()["result"]["tools"]
     names = {t["name"] for t in tools}
     assert {"kb_context", "kb_search", "kb_read", "kb_list_projects", "kb_log", "kb_propose", "kb_due_reviews"} <= names
+    agent_start = next(t for t in tools if t["name"] == "agent_start")
+    assert agent_start["inputSchema"]["properties"]["agent"]["enum"] == ["claude", "codex", "gemini", "opencode"]
 
     # kb_context & kb_search hit indexed personal KB
     ctx = client.post(

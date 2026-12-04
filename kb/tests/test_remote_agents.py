@@ -37,12 +37,14 @@ def _isolate_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("EOS_REMOTE_AGENTS_DIR", str(tmp_path / "remote-agents"))
 
 
-def test_work_profile_allows_only_claude_and_blocks_escape(tmp_path: Path) -> None:
-    with pytest.raises(RemoteAgentError, match="not permitted"):
-        start_remote_agent("work", name="debug-codex", prompt="check logs", cwd="backend", agent="codex")
+def test_work_profile_allows_claude_and_codex_only_and_blocks_escape(tmp_path: Path) -> None:
+    for agent in ("gemini", "opencode", "antigravity"):
+        with pytest.raises(RemoteAgentError, match="not permitted"):
+            start_remote_agent("work", name=f"debug-{agent}", prompt="check logs", cwd="backend", agent=agent)
 
-    with pytest.raises(RemoteAgentError, match="outside"):
-        start_remote_agent("work", name="escape", prompt="read", cwd="../personal/eos", agent="claude")
+    for agent in ("claude", "codex"):
+        with pytest.raises(RemoteAgentError, match="outside"):
+            start_remote_agent("work", name="escape", prompt="read", cwd="../personal/eos", agent=agent)
 
 
 def test_start_monitor_followup_and_stop_lifecycle(tmp_path: Path) -> None:
@@ -328,3 +330,235 @@ def test_codex_opencode_gemini_command_and_event_parsing(tmp_path: Path) -> None
     assert _extract_native_session_id("opencode", oc_log) == "ses_xyz999"
     o_events, o_res = _parse_agent_stream_events("opencode", oc_log)
     assert o_res == "OpenCode answer" and any("OpenCode answer" in e for e in o_events)
+
+
+# --- Codex on the work profile -------------------------------------------------------------
+
+_FAKE_CODEX = r"""#!/usr/bin/env python3
+import json, os, sys, pathlib
+harness = pathlib.Path(sys.argv[0]).name
+args = sys.argv[1:]
+rec = {
+    "harness": harness,
+    "args": args,
+    "cwd": os.getcwd(),
+    "codex_home": os.environ.get("CODEX_HOME"),
+    "work_dir": os.environ.get("CODEX_WORK_DIR"),
+    "personal_dir": os.environ.get("CODEX_PERSONAL_DIR"),
+}
+with open(os.environ["FAKE_CODEX_RECORD"], "a") as fh:
+    fh.write(json.dumps(rec) + "\n")
+if os.environ.get("FAKE_CODEX_SLEEP"):
+    import time; time.sleep(float(os.environ["FAKE_CODEX_SLEEP"]))
+thread = args[2] if args[:2] == ["exec", "resume"] else "019a-thread-" + harness
+print(json.dumps({"type": "thread.started", "thread_id": thread}))
+print(json.dumps({"type": "item.completed", "item": {"type": "agent_message", "text": f"{harness} turn ok"}}))
+print(json.dumps({"type": "turn.completed"}))
+"""
+
+
+@pytest.fixture()
+def fake_codex_root(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    root = tmp_path / "eos-root"
+    scripts = root / "scripts"
+    scripts.mkdir(parents=True)
+    for harness in ("codex-work", "codex-personal"):
+        script = scripts / harness
+        script.write_text(_FAKE_CODEX, encoding="utf-8")
+        script.chmod(0o755)
+    record = tmp_path / "codex-record.jsonl"
+    monkeypatch.setenv("EOS_ROOT", str(root))
+    monkeypatch.setenv("FAKE_CODEX_RECORD", str(record))
+    monkeypatch.setenv("EOS_CODEX_WORK_HOME", str(tmp_path / ".codex-work"))
+    monkeypatch.setenv("EOS_CODEX_PERSONAL_HOME", str(tmp_path / ".codex-personal"))
+    # A leaked parent CODEX_HOME must never decide which account a run uses.
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path / ".codex-personal"))
+    monkeypatch.setenv("EOS_REMOTE_AGENTS_SKIP_CAPTURE", "1")
+    return record
+
+
+def _records(path: Path) -> list[dict]:
+    return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
+
+
+def _wait_done(profile: str, run_id: str) -> dict:
+    for _ in range(100):
+        st = status_remote_agent(profile, run_id=run_id)
+        if st["status"] != "running":
+            return st
+        time.sleep(0.05)
+    return st
+
+
+def test_work_codex_command_uses_codex_work_harness(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("EOS_CODEX_WORK_HOME", str(tmp_path / ".codex-work"))
+    monkeypatch.setenv("EOS_CODEX_PERSONAL_HOME", str(tmp_path / ".codex-personal"))
+    cwd = (tmp_path / "work" / "backend").resolve()
+    cmd, env, resume = _build_agent_command(
+        profile="work", agent="codex", name="w", session_id="s1", prompt="hi", resume=False, cwd=cwd
+    )
+    assert Path(cmd[0]).name == "codex-work"
+    assert cmd[1:] == ["exec", "--json", "hi"]
+    assert env == {"CODEX_HOME": str(tmp_path / ".codex-work"), "CODEX_WORK_DIR": str(cwd)}
+    assert resume == "codex-work resume s1"
+
+    res_cmd, res_env, _ = _build_agent_command(
+        profile="work", agent="codex", name="w", session_id="019a-t", prompt="next", resume=True, cwd=cwd
+    )
+    assert Path(res_cmd[0]).name == "codex-work"
+    assert res_cmd[1:] == ["exec", "resume", "019a-t", "--json", "next"]
+    assert res_env["CODEX_HOME"] == str(tmp_path / ".codex-work")
+
+    p_cmd, p_env, p_resume = _build_agent_command(
+        profile="personal", agent="codex", name="p", session_id="s2", prompt="hi", resume=False
+    )
+    assert Path(p_cmd[0]).name == "codex-personal"
+    assert p_env == {"CODEX_HOME": str(tmp_path / ".codex-personal")}
+    assert p_resume == "codex-personal resume s2"
+
+    for agent in ("gemini", "opencode"):
+        with pytest.raises(RemoteAgentError, match="not permitted"):
+            _build_agent_command(profile="work", agent=agent, name="x", session_id="s", prompt="p")
+
+
+def test_work_codex_full_lifecycle_isolated_from_personal(tmp_path: Path, fake_codex_root: Path) -> None:
+    kb = tmp_path / "kb"
+    kb.mkdir()
+    started = dispatch_tool(
+        kb,
+        "work",
+        "agent_start",
+        {"name": "Codex Work Probe", "prompt": "say ok", "cwd": "backend", "agent": "codex", "wait_seconds": 5},
+    )
+    run = started["run"]
+    run_id = run["run_id"]
+    assert run["profile"] == "work" and run["agent"] == "codex"
+    assert run["status"] == "completed"
+    assert run["session_id"] == "019a-thread-codex-work"
+    assert run["resume_command"] == "codex-work resume 019a-thread-codex-work"
+    assert "codex-work turn ok" in started["text"]
+    assert (tmp_path / "remote-agents" / "work" / run_id / "meta.json").is_file()
+    assert not (tmp_path / "remote-agents" / "personal" / run_id).exists()
+
+    first = _records(fake_codex_root)[-1]
+    backend = str((tmp_path / "work" / "backend").resolve())
+    assert first["harness"] == "codex-work"
+    assert first["args"][:2] == ["exec", "--json"]
+    assert first["codex_home"] == str(tmp_path / ".codex-work")
+    assert first["work_dir"] == backend and first["cwd"] == backend
+    assert first["personal_dir"] is None
+
+    # list / status / logs / wait stay on work and expose the work resume command
+    assert [r["run_id"] for r in list_remote_agents("work")] == [run_id]
+    assert list_remote_agents("personal") == []
+    assert "codex-work resume 019a-thread-codex-work" in dispatch_tool(kb, "work", "agent_status", {})["text"]
+    assert "codex-work turn ok" in dispatch_tool(kb, "work", "agent_logs", {"run_id": run_id})["text"]
+    assert dispatch_tool(kb, "work", "agent_wait", {"wait_seconds": 0})["run"]["new_events"] == []
+
+    # follow-up resumes the native Codex thread through codex-work, by thread-ID selector
+    fu = dispatch_tool(kb, "work", "agent_followup", {"run_id": "019a-thread-codex-work", "prompt": "again", "wait_seconds": 5})
+    assert fu["run"]["run_id"] == run_id and fu["run"]["turns"] == 2
+    second = _records(fake_codex_root)[-1]
+    assert second["harness"] == "codex-work"
+    assert second["args"][:4] == ["exec", "resume", "019a-thread-codex-work", "--json"]
+    assert second["codex_home"] == str(tmp_path / ".codex-work")
+
+    # personal endpoint cannot address the work run by id, name, thread, or traversal
+    for selector in (run_id, "Codex Work Probe", "019a-thread-codex-work", f"../work/{run_id}"):
+        with pytest.raises(McpToolError):
+            dispatch_tool(kb, "personal", "agent_status", {"run_id": selector})
+        with pytest.raises(McpToolError):
+            dispatch_tool(kb, "personal", "agent_stop", {"run_id": selector})
+        with pytest.raises(McpToolError):
+            dispatch_tool(kb, "personal", "agent_followup", {"run_id": selector, "prompt": "x"})
+
+    # personal codex keeps its own harness and home
+    p = start_remote_agent("personal", name="Codex Personal Probe", prompt="hi", cwd="eos", agent="codex")
+    pst = _wait_done("personal", p["run_id"])
+    assert pst["resume_command"] == "codex-personal resume 019a-thread-codex-personal"
+    prec = _records(fake_codex_root)[-1]
+    assert prec["harness"] == "codex-personal"
+    assert prec["codex_home"] == str(tmp_path / ".codex-personal")
+    assert prec["work_dir"] is None
+    assert [r["run_id"] for r in list_remote_agents("work")] == [run_id]
+
+
+def test_work_codex_stop_running(tmp_path: Path, fake_codex_root: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("FAKE_CODEX_SLEEP", "30")
+    meta = start_remote_agent("work", name="Codex Long", prompt="sleep", cwd="backend", agent="codex")
+    assert status_remote_agent("work", run_id=meta["run_id"])["status"] == "running"
+    with pytest.raises(RemoteAgentError, match="still running"):
+        followup_remote_agent("work", run_id=meta["run_id"], prompt="x")
+    stopped = stop_remote_agent("work", run_id=meta["run_id"])
+    assert stopped["status"] == "stopped"
+    assert status_remote_agent("work", run_id=meta["run_id"])["status"] == "stopped"
+
+
+def test_run_id_traversal_and_active_run_tampering_rejected(tmp_path: Path) -> None:
+    meta = start_remote_agent(
+        "personal",
+        name="Personal Secret",
+        prompt="private",
+        cwd="eos",
+        agent="claude",
+        command_override=[sys.executable, "-c", "print('x')"],
+    )
+    _wait_done("personal", meta["run_id"])
+    for selector in (f"../personal/{meta['run_id']}", str(tmp_path / "remote-agents" / "personal" / meta["run_id"])):
+        with pytest.raises(RemoteAgentError, match="Unknown"):
+            status_remote_agent("work", run_id=selector)
+        with pytest.raises(RemoteAgentError, match="Unknown"):
+            stop_remote_agent("work", run_id=selector)
+    assert status_remote_agent("personal", run_id=meta["run_id"])["status"] == "completed"
+
+    # A forged active_run pointer or a copied meta.json from another profile is not honored.
+    work_runs = tmp_path / "remote-agents" / "work"
+    work_runs.mkdir(parents=True, exist_ok=True)
+    (work_runs / "active_run.txt").write_text(f"../personal/{meta['run_id']}\n", encoding="utf-8")
+    with pytest.raises(RemoteAgentError, match="No active"):
+        status_remote_agent("work")
+    forged = work_runs / "forged-run"
+    forged.mkdir()
+    (forged / "meta.json").write_text(
+        (tmp_path / "remote-agents" / "personal" / meta["run_id"] / "meta.json").read_text(encoding="utf-8"),
+        encoding="utf-8",
+    )
+    assert list_remote_agents("work") == []
+    with pytest.raises(RemoteAgentError, match="Unknown"):
+        status_remote_agent("work", run_id="forged-run")
+
+
+def test_cwd_symlinks_canonicalized_and_escapes_rejected(tmp_path: Path, fake_codex_root: Path) -> None:
+    work = tmp_path / "work"
+    (work / "link-to-personal").symlink_to(tmp_path / "personal" / "eos", target_is_directory=True)
+    (work / "link-to-backend").symlink_to(work / "backend", target_is_directory=True)
+    with pytest.raises(RemoteAgentError, match="outside"):
+        start_remote_agent("work", name="sym escape", prompt="p", cwd="link-to-personal", agent="codex")
+    with pytest.raises(RemoteAgentError, match="outside"):
+        start_remote_agent("work", name="abs escape", prompt="p", cwd=str(work / "link-to-personal"), agent="codex")
+
+    meta = start_remote_agent("work", name="sym ok", prompt="p", cwd="link-to-backend", agent="codex")
+    assert meta["cwd"] == str((work / "backend").resolve())
+    _wait_done("work", meta["run_id"])
+
+    # The stored cwd later swapped for a symlink into personal: follow-up must refuse.
+    run_dir = tmp_path / "remote-agents" / "work" / meta["run_id"]
+    m = json.loads((run_dir / "meta.json").read_text(encoding="utf-8"))
+    m["cwd"] = str(work / "link-to-personal")
+    (run_dir / "meta.json").write_text(json.dumps(m), encoding="utf-8")
+    with pytest.raises(RemoteAgentError, match="outside"):
+        followup_remote_agent("work", run_id=meta["run_id"], prompt="again")
+
+
+def test_tool_definitions_agent_enum_per_profile() -> None:
+    from eos_kb.mcp_tools import TOOL_DEFINITIONS, tool_definitions_for_profile
+
+    def agent_enum(tools: list[dict]) -> list[str]:
+        start = next(t for t in tools if t["name"] == "agent_start")
+        return start["inputSchema"]["properties"]["agent"]["enum"]
+
+    assert agent_enum(tool_definitions_for_profile("work")) == ["claude", "codex"]
+    assert agent_enum(tool_definitions_for_profile("personal")) == ["claude", "codex", "gemini", "opencode"]
+    # The shared definition is not mutated by per-profile narrowing.
+    assert agent_enum(TOOL_DEFINITIONS) == ["claude", "codex", "gemini", "opencode"]
+    assert [t["name"] for t in tool_definitions_for_profile("work")] == [t["name"] for t in TOOL_DEFINITIONS]
