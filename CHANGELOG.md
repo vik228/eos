@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- Fixed the Google Sheets bridge Apps Script so rows added through the Sheets
+  API are processed: `installTrigger()` now also installs a 1-minute
+  time-driven `processPendingRows` trigger, because `values.append` does not
+  fire `onChange`. Re-running `installTrigger()` replaces both triggers.
+  Existing installs need the new script pasted in and `installTrigger()` run
+  once. Rows stuck in `processing` are still not retried automatically (now
+  documented). Added `tests/test_sheets_bridge.sh` (mocked, needs node).
 - Enabled `codex` on the work MCP endpoint (`agent_start` and the full
   lifecycle) through the `codex-work` harness. Remote Codex runs now pin
   `CODEX_HOME` per profile and pass `CODEX_<PROFILE>_DIR`, follow-ups resume
