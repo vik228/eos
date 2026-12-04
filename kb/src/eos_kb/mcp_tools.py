@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import datetime as dt
 import os
 import re
@@ -15,6 +16,7 @@ from .brief import generate_brief
 from .digest import generate_digest
 from .jev_retrieval import jev_context
 from .remote_agents import (
+    ALLOWED_AGENTS_BY_PROFILE,
     RemoteAgentError,
     followup_remote_agent,
     list_remote_agents,
@@ -731,7 +733,7 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
         "name": "agent_start",
         "description": (
             "Start or continue a named coding agent session on the host machine under the active EOS profile "
-            "(work: claude only; personal: claude, codex, gemini, opencode). "
+            "(work: claude, codex via the codex-work harness and work account; personal: claude, codex, gemini, opencode). "
             "IMPORTANT: Before starting a new session, call `agent_list` first to see existing logical sessions; "
             "if a relevant session already exists for the topic/repo, pass its `session` (run_id/name/UUID) or exact `name` "
             "to continue in it instead of creating a duplicate (unless the user explicitly asks for a new session with `force_new=true`). "
@@ -743,15 +745,15 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                 "name": {"type": "string", "description": "Logical session name (shown in Claude /resume)."},
                 "prompt": {"type": "string", "description": "Task or debugging prompt for the coding agent."},
                 "cwd": {"type": "string", "description": "Optional workspace directory (defaults to profile's main repo, e.g. nova-agent for work)."},
-                "session": {"type": "string", "description": "Optional existing run_id, session name, or Claude session UUID to continue in."},
+                "session": {"type": "string", "description": "Optional existing run_id, session name, or native session ID (Claude UUID or Codex thread ID) to continue in."},
                 "force_new": {"type": "boolean", "description": "Set true to force a brand-new session even if a matching logical session exists.", "default": False},
                 "agent": {
                     "type": "string",
                     "enum": ["claude", "codex", "gemini", "opencode"],
-                    "description": "Agent to launch (default: claude; work profile allows claude only).",
+                    "description": "Agent to launch (default: claude). work allows claude and codex (codex-work); personal allows claude, codex, gemini, opencode.",
                     "default": "claude",
                 },
-                "permission_mode": {"type": "string", "description": "Optional Claude permission mode override (e.g. plan, auto)."},
+                "permission_mode": {"type": "string", "description": "Optional Claude permission mode override (e.g. plan, auto). Ignored for non-Claude agents."},
                 "tmux_profile": {"type": "string", "description": "Optional EOS tmux workspace profile name (defaults to 'backend' for work, 'research' for personal)."},
                 "wait_seconds": {"type": "integer", "description": "Seconds to wait for immediate response/updates (0-45, default 20).", "default": 20},
             },
@@ -827,6 +829,18 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
         },
     },
 ]
+
+
+def tool_definitions_for_profile(profile: str) -> list[dict[str, Any]]:
+    """TOOL_DEFINITIONS with the agent_start `agent` enum narrowed to what this profile allows."""
+    allowed = ALLOWED_AGENTS_BY_PROFILE.get(profile, frozenset())
+    tools = copy.deepcopy(TOOL_DEFINITIONS)
+    for tool in tools:
+        if tool["name"] != "agent_start":
+            continue
+        agent_schema = tool["inputSchema"]["properties"]["agent"]
+        agent_schema["enum"] = [a for a in agent_schema["enum"] if a in allowed]
+    return tools
 
 
 def dispatch_tool(kb_root: Path, profile: str, name: str, arguments: dict[str, Any] | None) -> dict[str, Any]:

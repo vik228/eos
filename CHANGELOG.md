@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+- Enabled `codex` on the work MCP endpoint (`agent_start` and the full
+  lifecycle) through the `codex-work` harness. Remote Codex runs now pin
+  `CODEX_HOME` per profile and pass `CODEX_<PROFILE>_DIR`, follow-ups resume
+  the native thread with `exec resume`, and resume commands are profile
+  specific. `tools/list` narrows the `agent` enum per endpoint (work: claude,
+  codex).
+- Fixed cross-profile run access: a `run_id` such as `../personal/<id>`, an
+  absolute path, a forged `active_run.txt`, or a `meta.json` copied from the
+  other profile is no longer resolved. Follow-ups re-canonicalize the stored
+  cwd and refuse when it no longer stays inside the profile workspace.
+
 - Added Colab GPU kernels to Neovim notebooks: Shift+Enter runs the cell on
   Colab when a session is available (single in-flight connect with queued
   waiters, late `--create` intent honored at drain), otherwise locally.

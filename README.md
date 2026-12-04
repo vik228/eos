@@ -142,6 +142,12 @@ scripts/eos setup --agent codex
   `agent_logs`, `agent_followup`, `agent_wait`, `agent_stop`) launching named
   sessions inside active EOS `tmux` workspaces with incremental progress
   streaming and a structured `handoff.json` (`needs_input` / `completed`) loop.
+  Agents are scoped per endpoint: `/mcp/work` allows `claude` (`claude-work`)
+  and `codex` (`codex-work`, pinned to the work `CODEX_HOME`); `/mcp/personal`
+  allows `claude`, `codex` (`codex-personal`), `gemini`, and `opencode`. Run
+  registries, active-run pointers, cwd roots (symlinks canonicalized), and
+  resume commands never cross profiles. Codex follow-ups resume the native
+  thread with `codex-<profile> exec resume <thread_id>`.
 
 See [Agent Knowledge System](docs/AGENT_KNOWLEDGE_SYSTEM.md) for the complete
 model.
