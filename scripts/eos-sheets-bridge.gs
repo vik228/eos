@@ -10,11 +10,19 @@
  *      EOS_BRIDGE_URL    = https://your-domain.example/bridge/personal
  *      EOS_BRIDGE_SECRET = <value of EOS_MCP_BRIDGE_SECRET from .eos.local>
  * 3. Run `setupBridgeSheet()` once to create headers on the `Requests` tab.
- * 4. Run `installTrigger()` once to register the installable `onChange` trigger
- *    (required so rows appended via Google Sheets API trigger execution).
+ * 4. Run `installTrigger()` once to register both the installable `onChange` trigger
+ *    (instant on UI edits) and a 1-minute time-driven trigger (required because
+ *    Google Sheets API `values.append` does not fire `onChange`).
  *
  * Sheet columns on `Requests`:
  *   A: id | B: action | C: payload (JSON) | D: status | E: response | F: updated_at
+ *
+ * Rows with an empty or `pending` status are processed. A row is marked
+ * `processing` before its request is sent. If an execution dies mid-request
+ * (for example the Apps Script time limit), the row stays `processing` and is
+ * not retried automatically, because the action may already have run on the
+ * server and actions such as `kb_log` or `agent_start` are not idempotent.
+ * Check the server side, then set the status back to `pending` to retry.
  */
 
 const SHEET_NAME = "Requests";
@@ -37,11 +45,13 @@ function installTrigger() {
   const ss = SpreadsheetApp.getActiveSpreadsheet();
   const triggers = ScriptApp.getProjectTriggers();
   for (const t of triggers) {
-    if (t.getHandlerFunction() === "onSheetChange") {
+    const fn = t.getHandlerFunction();
+    if (fn === "onSheetChange" || fn === "processPendingRows") {
       ScriptApp.deleteTrigger(t);
     }
   }
   ScriptApp.newTrigger("onSheetChange").forSpreadsheet(ss).onChange().create();
+  ScriptApp.newTrigger("processPendingRows").timeBased().everyMinutes(1).create();
 }
 
 function onSheetChange(e) {
