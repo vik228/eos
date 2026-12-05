@@ -443,6 +443,8 @@ def _format_agent_snapshot(st: dict[str, Any], *, events_key: str = "recent_even
         f"- Status: **{st['status']}** | Agent: `{st['agent']}` | Turns: {st.get('turns', 1)}",
         f"- CWD: `{st['cwd']}` | Resume locally: `{st['resume_command']}`",
     ]
+    if st.get("model"):
+        lines.append(f"- Model: `{st['model']}`")
     if st.get("rolled_over_from"):
         lines.append(f"- Auto-rolled over from `{st['rolled_over_from']}` ({st.get('rollover_reason', 'context limit')})")
     if tmux_line:
@@ -484,6 +486,7 @@ def tool_agent_start(
     session: str | None = None,
     force_new: bool = False,
     wait_seconds: int = 20,
+    model: str | None = None,
 ) -> dict[str, Any]:
     try:
         meta = start_remote_agent(
@@ -496,6 +499,7 @@ def tool_agent_start(
             tmux_profile=tmux_profile,
             session=session,
             force_new=force_new,
+            model=model,
         )
         snapshot = wait_remote_agent(profile, run_id=meta["run_id"], wait_seconds=wait_seconds)
     except RemoteAgentError as exc:
@@ -529,6 +533,8 @@ def tool_agent_status(kb_root: Path, profile: str, *, run_id: str | None = None)
         f"- CWD: `{st['cwd']}` | Started: {st['started_at']}",
         f"- Resume locally: `{st['resume_command']}`",
     ]
+    if st.get("model"):
+        lines.append(f"- Model: `{st['model']}`")
     handoff = st.get("handoff") or {}
     if handoff:
         if handoff.get("summary"):
@@ -737,7 +743,9 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
             "IMPORTANT: Before starting a new session, call `agent_list` first to see existing logical sessions; "
             "if a relevant session already exists for the topic/repo, pass its `session` (run_id/name/UUID) or exact `name` "
             "to continue in it instead of creating a duplicate (unless the user explicitly asks for a new session with `force_new=true`). "
-            "If `cwd` is omitted, defaults to the profile's primary workspace repo so `/resume` finds it immediately."
+            "If `cwd` is omitted, defaults to the profile's primary workspace repo so `/resume` finds it immediately. "
+            "Optional `model` (e.g. `claude-opus-5-5`) is passed as `--model` to Claude (new and resumed sessions) "
+            "and Codex (`exec` and `exec resume`); it is ignored for gemini and opencode."
         ),
         "inputSchema": {
             "type": "object",
@@ -754,6 +762,15 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                     "default": "claude",
                 },
                 "permission_mode": {"type": "string", "description": "Optional Claude permission mode override (e.g. plan, auto). Ignored for non-Claude agents."},
+                "model": {
+                    "type": "string",
+                    "description": (
+                        "Optional model ID passed as `--model` (e.g. `claude-opus-5-5`, `opus`, `sonnet` for Claude; "
+                        "a Codex model ID for codex). Applies to new and continued sessions and is remembered for later "
+                        "follow-ups on the same run; omit to keep the run's current model (or the CLI default). "
+                        "Ignored for gemini and opencode."
+                    ),
+                },
                 "tmux_profile": {"type": "string", "description": "Optional EOS tmux workspace profile name (defaults to 'backend' for work, 'research' for personal)."},
                 "wait_seconds": {"type": "integer", "description": "Seconds to wait for immediate response/updates (0-45, default 20).", "default": 20},
             },
@@ -923,6 +940,7 @@ def dispatch_tool(kb_root: Path, profile: str, name: str, arguments: dict[str, A
             session=args.get("session"),
             force_new=bool(args.get("force_new", False)),
             wait_seconds=int(args.get("wait_seconds", 20)),
+            model=args.get("model"),
         )
     if name == "agent_list":
         return tool_agent_list(kb_root, profile, limit=int(args.get("limit", 10)))
