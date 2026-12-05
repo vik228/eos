@@ -562,3 +562,176 @@ def test_tool_definitions_agent_enum_per_profile() -> None:
     # The shared definition is not mutated by per-profile narrowing.
     assert agent_enum(TOOL_DEFINITIONS) == ["claude", "codex", "gemini", "opencode"]
     assert [t["name"] for t in tool_definitions_for_profile("work")] == [t["name"] for t in TOOL_DEFINITIONS]
+
+
+# --- Optional model parameter -----------------------------------------------------------------
+
+
+def test_build_agent_command_forwards_model_for_claude_and_codex(tmp_path: Path) -> None:
+    for profile in ("work", "personal"):
+        new_cmd, _, _ = _build_agent_command(
+            profile=profile, agent="claude", name="n", session_id="s1", prompt="hi", model="claude-opus-5-5"
+        )
+        assert Path(new_cmd[0]).name == f"claude-{profile}"
+        assert new_cmd[1:7] == ["-n", "n", "--session-id", "s1", "--model", "claude-opus-5-5"]
+        assert new_cmd[7:9] == ["-p", "hi"]
+        res_cmd, _, _ = _build_agent_command(
+            profile=profile, agent="claude", name="n", session_id="s1", prompt="hi", resume=True, model="opus"
+        )
+        assert res_cmd[1:5] == ["--resume", "s1", "--model", "opus"]
+        assert res_cmd[5:7] == ["-p", "hi"]
+
+        cx_cmd, _, _ = _build_agent_command(
+            profile=profile, agent="codex", name="n", session_id="t1", prompt="hi", model="gpt-5.1-codex"
+        )
+        assert cx_cmd[1:] == ["exec", "--model", "gpt-5.1-codex", "--json", "hi"]
+        cx_res, _, _ = _build_agent_command(
+            profile=profile, agent="codex", name="n", session_id="t1", prompt="hi", resume=True, model="gpt-5.1-codex"
+        )
+        assert cx_res[1:] == ["exec", "resume", "t1", "--model", "gpt-5.1-codex", "--json", "hi"]
+
+    # No model (or blank) keeps the exact previous command lines.
+    for model in (None, "", "   "):
+        cmd, _, _ = _build_agent_command(profile="work", agent="claude", name="n", session_id="s", prompt="p", model=model)
+        assert "--model" not in cmd
+
+    # gemini/opencode ignore the model.
+    for agent in ("gemini", "opencode"):
+        cmd, _, _ = _build_agent_command(profile="personal", agent=agent, name="n", session_id="s", prompt="p", model="x")
+        assert "--model" not in cmd and "-m" not in cmd
+
+    # Values that could be parsed as another flag or split into extra args are rejected.
+    for bad in ("--dangerously-skip-permissions", "-p", "opus extra", "opus;rm", "a" * 200):
+        with pytest.raises(RemoteAgentError, match="Invalid model"):
+            _build_agent_command(profile="work", agent="claude", name="n", session_id="s", prompt="p", model=bad)
+
+
+_FAKE_CLAUDE = r"""#!/usr/bin/env python3
+import json, os, sys, pathlib
+harness = pathlib.Path(sys.argv[0]).name
+args = sys.argv[1:]
+with open(os.environ["FAKE_CLAUDE_RECORD"], "a") as fh:
+    fh.write(json.dumps({"harness": harness, "args": args, "cwd": os.getcwd()}) + "\n")
+print(json.dumps({"type": "result", "subtype": "success", "result": f"{harness} ok"}))
+"""
+
+
+@pytest.fixture()
+def fake_claude_root(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    root = tmp_path / "eos-root"
+    scripts = root / "scripts"
+    scripts.mkdir(parents=True, exist_ok=True)
+    for harness in ("claude-work", "claude-personal"):
+        script = scripts / harness
+        script.write_text(_FAKE_CLAUDE, encoding="utf-8")
+        script.chmod(0o755)
+    record = tmp_path / "claude-record.jsonl"
+    monkeypatch.setenv("EOS_ROOT", str(root))
+    monkeypatch.setenv("FAKE_CLAUDE_RECORD", str(record))
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path / ".claude-test"))
+    monkeypatch.setenv("EOS_REMOTE_AGENTS_SKIP_CAPTURE", "1")
+    return record
+
+
+def _model_of(args: list[str]) -> str | None:
+    return args[args.index("--model") + 1] if "--model" in args else None
+
+
+@pytest.mark.parametrize(("profile", "cwd"), [("work", "backend"), ("personal", "eos")])
+def test_agent_start_model_new_resume_and_switch(
+    tmp_path: Path, fake_claude_root: Path, profile: str, cwd: str
+) -> None:
+    kb = tmp_path / "kb"
+    kb.mkdir()
+    started = dispatch_tool(
+        kb,
+        profile,
+        "agent_start",
+        {"name": "Model Probe", "prompt": "say ok", "cwd": cwd, "model": "claude-opus-5-5", "wait_seconds": 5},
+    )
+    run = started["run"]
+    run_id = run["run_id"]
+    assert run["status"] == "completed" and run["model"] == "claude-opus-5-5"
+    assert "- Model: `claude-opus-5-5`" in started["text"]
+    first = _records(fake_claude_root)[-1]
+    assert first["harness"] == f"claude-{profile}"
+    assert first["args"][:2] == ["-n", "Model Probe"]
+    assert "--session-id" in first["args"] and _model_of(first["args"]) == "claude-opus-5-5"
+
+    # Same logical name -> agent_start resumes with --resume and keeps the run's model.
+    again = dispatch_tool(kb, profile, "agent_start", {"name": "Model Probe", "prompt": "next", "cwd": cwd, "wait_seconds": 5})
+    assert again["run"]["run_id"] == run_id and again["run"]["turns"] == 2
+    second = _records(fake_claude_root)[-1]
+    assert second["args"][:2] == ["--resume", run["session_id"]]
+    assert _model_of(second["args"]) == "claude-opus-5-5"
+
+    # Explicit session + new model switches the resumed session's model and persists it.
+    switched = dispatch_tool(
+        kb, profile, "agent_start", {"name": "x", "prompt": "third", "session": run_id, "model": "sonnet", "wait_seconds": 5}
+    )
+    assert switched["run"]["model"] == "sonnet"
+    third = _records(fake_claude_root)[-1]
+    assert third["args"][:2] == ["--resume", run["session_id"]] and _model_of(third["args"]) == "sonnet"
+    assert status_remote_agent(profile, run_id=run_id)["model"] == "sonnet"
+    fu = dispatch_tool(kb, profile, "agent_followup", {"run_id": run_id, "prompt": "fourth", "wait_seconds": 5})
+    assert fu["run"]["turns"] == 4 and _model_of(_records(fake_claude_root)[-1]["args"]) == "sonnet"
+
+    # The other profile never sees this run.
+    other = "personal" if profile == "work" else "work"
+    assert list_remote_agents(other) == []
+
+
+def test_agent_start_without_model_omits_flag_and_rejects_bad_model(tmp_path: Path, fake_claude_root: Path) -> None:
+    kb = tmp_path / "kb"
+    kb.mkdir()
+    started = dispatch_tool(kb, "work", "agent_start", {"name": "No Model", "prompt": "hi", "cwd": "backend", "wait_seconds": 5})
+    assert started["run"]["model"] is None and "- Model:" not in started["text"]
+    assert "--model" not in _records(fake_claude_root)[-1]["args"]
+    with pytest.raises(McpToolError, match="Invalid model"):
+        dispatch_tool(kb, "work", "agent_start", {"name": "Bad", "prompt": "hi", "cwd": "backend", "model": "--yolo"})
+    with pytest.raises(McpToolError, match="Invalid model"):
+        dispatch_tool(kb, "work", "agent_start", {"name": "No Model", "prompt": "hi", "cwd": "backend", "model": "a b"})
+
+
+def test_agent_start_model_rollover_keeps_model(
+    tmp_path: Path, fake_claude_root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("EOS_REMOTE_AGENT_MAX_TURNS", "1")
+    kb = tmp_path / "kb"
+    kb.mkdir()
+    first = dispatch_tool(
+        kb, "work", "agent_start", {"name": "Roll", "prompt": "a", "cwd": "backend", "model": "opus", "wait_seconds": 5}
+    )
+    rolled = dispatch_tool(kb, "work", "agent_start", {"name": "Roll", "prompt": "b", "cwd": "backend", "wait_seconds": 5})
+    assert rolled["run"]["rolled_over_from"] == first["run"]["run_id"]
+    assert rolled["run"]["model"] == "opus"
+    last = _records(fake_claude_root)[-1]["args"]
+    assert "--session-id" in last and _model_of(last) == "opus"
+
+
+def test_work_codex_agent_start_forwards_model(tmp_path: Path, fake_codex_root: Path) -> None:
+    kb = tmp_path / "kb"
+    kb.mkdir()
+    started = dispatch_tool(
+        kb,
+        "work",
+        "agent_start",
+        {"name": "Codex Model", "prompt": "hi", "cwd": "backend", "agent": "codex", "model": "gpt-5.1-codex", "wait_seconds": 5},
+    )
+    assert started["run"]["model"] == "gpt-5.1-codex"
+    assert _records(fake_codex_root)[-1]["args"][:4] == ["exec", "--model", "gpt-5.1-codex", "--json"]
+    dispatch_tool(kb, "work", "agent_start", {"name": "Codex Model", "prompt": "again", "cwd": "backend", "agent": "codex", "wait_seconds": 5})
+    assert _records(fake_codex_root)[-1]["args"][:6] == [
+        "exec", "resume", "019a-thread-codex-work", "--model", "gpt-5.1-codex", "--json"
+    ]
+
+
+def test_agent_start_schema_exposes_model_for_both_profiles() -> None:
+    from eos_kb.mcp_tools import tool_definitions_for_profile
+
+    for profile in ("work", "personal"):
+        start = next(t for t in tool_definitions_for_profile(profile) if t["name"] == "agent_start")
+        model = start["inputSchema"]["properties"]["model"]
+        assert model["type"] == "string" and "--model" in model["description"]
+        assert "model" not in start["inputSchema"]["required"]
+        assert "claude-opus-5-5" in start["description"]
