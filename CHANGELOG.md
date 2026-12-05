@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- Added an optional `model` parameter to the `agent_start` MCP tool. Claude
+  runs pass `--model <value>` on both new (`--session-id`) and resumed
+  (`--resume`) turns; Codex runs pass `--model <value>` to `exec` and
+  `exec resume` (verified against codex-cli 0.174). gemini and opencode
+  ignore it. The model is stored on the run, so later follow-ups, reuse by
+  name, and context rollovers keep it until a new `model` is passed. Values
+  are validated so they cannot be parsed as another CLI flag. Status and
+  snapshot output show the active model.
 - Fixed the Google Sheets bridge Apps Script so rows added through the Sheets
   API are processed: `installTrigger()` now also installs a 1-minute
   time-driven `processPendingRows` trigger, because `values.append` does not

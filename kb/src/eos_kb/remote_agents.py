@@ -28,10 +28,30 @@ DEFAULT_MAX_TRANSCRIPT_BYTES = 900_000
 _SLUG_RE = re.compile(r"[^a-z0-9]+")
 _RUN_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 _PART_SUFFIX_RE = re.compile(r"\s*\(part\s+(\d+)\)\s*$", re.IGNORECASE)
+# Model IDs such as `claude-opus-5-5`, `opus`, `claude-sonnet-5-5[1m]`, `gpt-5.1-codex`, `openai/o3`.
+# A leading dash or whitespace is rejected so the value can never be parsed as another CLI flag.
+_MODEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/@\[\]-]{0,127}$")
+# Agents whose remote launch forwards `--model`. Other agents ignore the parameter.
+MODEL_AGENTS: frozenset[str] = frozenset({"claude", "codex"})
 
 
 class RemoteAgentError(ValueError):
     """Validation, isolation, or lifecycle error for remote agent sessions."""
+
+
+def _normalize_model(model: str | None) -> str | None:
+    """Return a validated model ID, or None when no model was requested."""
+    if model is None:
+        return None
+    cleaned = str(model).strip()
+    if not cleaned:
+        return None
+    if not _MODEL_RE.match(cleaned):
+        raise RemoteAgentError(
+            f"Invalid model '{cleaned}': use a model ID like 'claude-opus-5-5' or 'opus' "
+            "(letters, digits, and . _ : / @ [ ] -; must not start with '-')."
+        )
+    return cleaned
 
 
 def _eos_root() -> Path:
@@ -165,10 +185,13 @@ def _build_agent_command(
     resume: bool = False,
     permission_mode: str | None = None,
     cwd: Path | None = None,
+    model: str | None = None,
 ) -> tuple[list[str], dict[str, str], str]:
     _ensure_agent_allowed(profile, agent)
     root = _eos_root()
     extra_env: dict[str, str] = {}
+    model_clean = _normalize_model(model)
+    model_args = ["--model", model_clean] if model_clean else []
     if agent == "claude":
         script = root / "scripts" / f"claude-{profile}"
         if permission_mode:
@@ -178,6 +201,7 @@ def _build_agent_command(
                 str(script),
                 "--resume",
                 session_id,
+                *model_args,
                 "-p",
                 prompt,
                 "--output-format",
@@ -191,6 +215,7 @@ def _build_agent_command(
                 name,
                 "--session-id",
                 session_id,
+                *model_args,
                 "-p",
                 prompt,
                 "--output-format",
@@ -208,9 +233,9 @@ def _build_agent_command(
         if cwd is not None:
             extra_env[f"CODEX_{profile.upper()}_DIR"] = str(cwd)
         if resume:
-            cmd = [str(script), "exec", "resume", session_id, "--json", prompt]
+            cmd = [str(script), "exec", "resume", session_id, *model_args, "--json", prompt]
         else:
-            cmd = [str(script), "exec", "--json", prompt]
+            cmd = [str(script), "exec", *model_args, "--json", prompt]
         return cmd, extra_env, _resume_command(profile, agent, session_id)
 
     if profile != "personal":
@@ -710,9 +735,11 @@ def start_remote_agent(
     logical_name: str | None = None,
     part: int = 1,
     command_override: list[str] | None = None,
+    model: str | None = None,
 ) -> dict[str, Any]:
     agent_clean = (agent or "claude").strip().lower()
     _ensure_agent_allowed(profile, agent_clean)
+    model_clean = _normalize_model(model)
     name_clean = (name or "").strip()
     prompt_clean = (prompt or "").strip()
     if not name_clean:
@@ -723,12 +750,12 @@ def start_remote_agent(
     # Continue an explicitly requested session or an existing logical session with the same name
     if not force_new and command_override is None:
         if session and session.strip():
-            return followup_remote_agent(profile, run_id=session.strip(), prompt=prompt_clean)
+            return followup_remote_agent(profile, run_id=session.strip(), prompt=prompt_clean, model=model_clean)
         if reuse_existing:
             resolved_cwd_check = _resolve_cwd(profile, cwd)
             existing_id = _find_reusable_run(profile, name=name_clean, cwd=resolved_cwd_check, agent=agent_clean)
             if existing_id:
-                return followup_remote_agent(profile, run_id=existing_id, prompt=prompt_clean)
+                return followup_remote_agent(profile, run_id=existing_id, prompt=prompt_clean, model=model_clean)
 
     resolved_cwd = _resolve_cwd(profile, cwd)
     base_logical = (logical_name or _PART_SUFFIX_RE.sub("", name_clean)).strip()
@@ -753,6 +780,7 @@ def start_remote_agent(
             resume=False,
             permission_mode=permission_mode,
             cwd=resolved_cwd,
+            model=model_clean,
         )
 
     explicit_tmux = (tmux_profile or "").strip()
@@ -779,6 +807,7 @@ def start_remote_agent(
         "session_id": session_id,
         "cwd": str(resolved_cwd),
         "prompt": prompt_clean,
+        "model": model_clean if agent_clean in MODEL_AGENTS else None,
         "status": "running",
         "pid": None,
         "started_at": _now_iso(),
@@ -888,10 +917,12 @@ def followup_remote_agent(
     run_id: str | None = None,
     prompt: str,
     command_override: list[str] | None = None,
+    model: str | None = None,
 ) -> dict[str, Any]:
     prompt_clean = (prompt or "").strip()
     if not prompt_clean:
         raise RemoteAgentError("prompt must be non-empty.")
+    model_clean = _normalize_model(model)
     resolved_id = _resolve_run_id(profile, run_id)
     run_dir = _runs_root(profile) / resolved_id
     meta = _sync_live_state(run_dir)
@@ -899,6 +930,8 @@ def followup_remote_agent(
     if meta.get("status") == "running" and _pid_alive(meta.get("pid")):
         raise RemoteAgentError(f"Run '{resolved_id}' is still running; wait for it to finish or stop it first.")
     _ensure_agent_allowed(profile, agent)
+    # An explicit model switches this and later turns; otherwise keep the model the run started with.
+    effective_model = (model_clean or _normalize_model(meta.get("model"))) if agent in MODEL_AGENTS else None
     # Re-canonicalize the stored cwd: a directory swapped for a symlink after start must not
     # move the resumed turn outside this profile's workspace.
     run_cwd = _resolve_cwd(profile, str(meta.get("cwd") or ""))
@@ -925,6 +958,7 @@ def followup_remote_agent(
             logical_name=base_logical,
             part=next_part,
             command_override=command_override,
+            model=effective_model,
         )
         new_meta["rolled_over_from"] = resolved_id
         new_meta["rollover_reason"] = rollover_reason
@@ -947,12 +981,14 @@ def followup_remote_agent(
             prompt=full_prompt,
             resume=True,
             cwd=run_cwd,
+            model=effective_model,
         )
 
     exit_file = run_dir / "exit_code"
     exit_file.unlink(missing_ok=True)
     meta["cmd"] = cmd
     meta["extra_env"] = extra_env
+    meta["model"] = effective_model
     meta["status"] = "running"
     meta["ended_at"] = None
     meta["exit_code"] = None
