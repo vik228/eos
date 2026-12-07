@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import json
+import os
+import sqlite3
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -14,6 +17,7 @@ from eos_kb.remote_agents import (
     RemoteAgentError,
     _build_agent_command,
     _extract_native_session_id,
+    _mark_codex_session_resumable_in_picker,
     _mark_session_resumable_in_picker,
     _parse_agent_stream_events,
     followup_remote_agent,
@@ -735,3 +739,162 @@ def test_agent_start_schema_exposes_model_for_both_profiles() -> None:
         assert model["type"] == "string" and "--model" in model["description"]
         assert "model" not in start["inputSchema"]["required"]
         assert "claude-opus-5-5" in start["description"]
+
+
+def test_claude_command_sets_print_bg_wait_ceiling_zero_by_default(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS", raising=False)
+    for profile, sub in (("work", "backend"), ("personal", "eos")):
+        cwd = (tmp_path / profile / sub).resolve()
+        for resume in (False, True):
+            _, extra_env, _ = _build_agent_command(
+                profile=profile,
+                agent="claude",
+                name="bg-check",
+                session_id="11111111-2222-3333-4444-555555555555",
+                prompt="hi",
+                resume=resume,
+                cwd=cwd,
+            )
+            assert extra_env["CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS"] == "0"
+
+    monkeypatch.setenv("CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS", "3600000")
+    _, override_env, _ = _build_agent_command(
+        profile="work",
+        agent="claude",
+        name="bg-check",
+        session_id="11111111-2222-3333-4444-555555555555",
+        prompt="hi",
+        resume=False,
+    )
+    assert override_env["CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS"] == "3600000"
+
+
+def test_claude_wrappers_export_print_bg_wait_ceiling() -> None:
+    repo_root = Path(__file__).resolve().parents[2]
+    for script_name in ("claude-work", "claude-personal"):
+        env = os.environ.copy()
+        env.pop("CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS", None)
+        res = subprocess.run(
+            ["bash", str(repo_root / "scripts" / script_name), "--dry-run"],
+            capture_output=True,
+            text=True,
+            env=env,
+            check=True,
+        )
+        assert "CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS=0" in res.stdout
+
+        env["CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS"] = "900000"
+        res_override = subprocess.run(
+            ["bash", str(repo_root / "scripts" / script_name), "--dry-run"],
+            capture_output=True,
+            text=True,
+            env=env,
+            check=True,
+        )
+        assert "CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS=900000" in res_override.stdout
+
+
+def _seed_codex_state(codex_home: Path, sid: str, *, extra_sid: str | None = None) -> Path:
+    rollout_dir = codex_home / "sessions" / "2026" / "12" / "07"
+    rollout_dir.mkdir(parents=True, exist_ok=True)
+    rollout_file = rollout_dir / f"rollout-2026-12-07T00-00-00-{sid}.jsonl"
+    rollout_file.write_text(
+        json.dumps(
+            {
+                "timestamp": "2026-12-07T00:00:00Z",
+                "type": "session_meta",
+                "payload": {"id": sid, "source": "exec", "originator": "codex_exec"},
+            }
+        )
+        + "\n"
+        + json.dumps({"timestamp": "2026-12-07T00:00:01Z", "type": "event_msg", "payload": {"type": "task_started"}})
+        + "\n",
+        encoding="utf-8",
+    )
+    db_path = codex_home / "state_5.sqlite"
+    with sqlite3.connect(str(db_path)) as conn:
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS threads (
+                id TEXT PRIMARY KEY,
+                rollout_path TEXT NOT NULL,
+                source TEXT NOT NULL,
+                originator TEXT,
+                name TEXT,
+                cwd TEXT NOT NULL,
+                archived INTEGER NOT NULL DEFAULT 0
+            )
+            """
+        )
+        conn.execute(
+            "INSERT INTO threads (id, rollout_path, source, originator, name, cwd, archived) VALUES (?, ?, 'exec', 'codex_exec', NULL, '/tmp/backend', 0)",
+            (sid, str(rollout_file)),
+        )
+        if extra_sid:
+            conn.execute(
+                "INSERT INTO threads (id, rollout_path, source, originator, name, cwd, archived) VALUES (?, ?, 'exec', 'codex_exec', NULL, '/tmp/backend', 0)",
+                (extra_sid, str(rollout_dir / f"rollout-2026-12-07T00-00-00-{extra_sid}.jsonl")),
+            )
+        conn.commit()
+    return rollout_file
+
+
+def test_mark_codex_session_resumable_in_picker(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    codex_home = tmp_path / ".codex-work"
+    monkeypatch.setenv("EOS_CODEX_WORK_HOME", str(codex_home))
+    sid = "01a24954-e90a-7bb0-8b03-986c4d4dbea7"
+    other_sid = "01a24954-0000-0000-0000-000000000000"
+    rollout_file = _seed_codex_state(codex_home, sid, extra_sid=other_sid)
+
+    _mark_codex_session_resumable_in_picker("work", sid, name="Nova Verify")
+    # Calling twice must be idempotent (no duplicate session_index entry).
+    _mark_codex_session_resumable_in_picker("work", sid, name="Nova Verify")
+
+    with sqlite3.connect(str(codex_home / "state_5.sqlite")) as conn:
+        target = conn.execute("SELECT source, originator, name FROM threads WHERE id = ?", (sid,)).fetchone()
+        unrelated = conn.execute("SELECT source, originator, name FROM threads WHERE id = ?", (other_sid,)).fetchone()
+    assert target == ("cli", "codex-tui", "Nova Verify")
+    assert unrelated == ("exec", "codex_exec", None)
+
+    rollout_lines = rollout_file.read_text(encoding="utf-8").splitlines()
+    assert len(rollout_lines) == 2
+    first_meta = json.loads(rollout_lines[0])
+    assert first_meta["payload"]["source"] == "cli"
+    assert first_meta["payload"]["originator"] == "codex-tui"
+    assert json.loads(rollout_lines[1])["type"] == "event_msg"
+
+    index_lines = [
+        json.loads(line)
+        for line in (codex_home / "session_index.jsonl").read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    assert len(index_lines) == 1
+    assert index_lines[0]["id"] == sid and index_lines[0]["thread_name"] == "Nova Verify"
+
+
+def test_codex_exec_run_promotes_session_for_resume_picker(tmp_path: Path, fake_codex_root: Path) -> None:
+    codex_home = tmp_path / ".codex-work"
+    sid = "019a-thread-codex-work"
+    rollout_file = _seed_codex_state(codex_home, sid)
+
+    kb = tmp_path / "kb"
+    kb.mkdir()
+    started = dispatch_tool(
+        kb,
+        "work",
+        "agent_start",
+        {"name": "Codex Picker E2E", "prompt": "hi", "cwd": "backend", "agent": "codex", "wait_seconds": 5},
+    )
+    run_id = started["run"]["run_id"]
+    st = _wait_done("work", run_id)
+    assert st["status"] == "completed"
+
+    with sqlite3.connect(str(codex_home / "state_5.sqlite")) as conn:
+        row = conn.execute("SELECT source, originator, name FROM threads WHERE id = ?", (sid,)).fetchone()
+    assert row == ("cli", "codex-tui", "Codex Picker E2E")
+
+    first_meta = json.loads(rollout_file.read_text(encoding="utf-8").splitlines()[0])
+    assert first_meta["payload"]["source"] == "cli"
+    assert first_meta["payload"]["originator"] == "codex-tui"
