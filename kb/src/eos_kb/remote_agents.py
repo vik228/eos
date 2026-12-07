@@ -9,6 +9,7 @@ import re
 import shlex
 import shutil
 import signal
+import sqlite3
 import subprocess
 import sys
 import threading
@@ -170,7 +171,7 @@ def _read_meta(run_dir: Path) -> dict[str, Any]:
 
 def _write_meta(run_dir: Path, meta: dict[str, Any]) -> None:
     meta_path = run_dir / "meta.json"
-    tmp = meta_path.with_suffix(".json.tmp")
+    tmp = meta_path.with_name(f".{meta_path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
     tmp.write_text(json.dumps(meta, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     os.replace(tmp, meta_path)
 
@@ -194,6 +195,9 @@ def _build_agent_command(
     model_args = ["--model", model_clean] if model_clean else []
     if agent == "claude":
         script = root / "scripts" / f"claude-{profile}"
+        extra_env["CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS"] = os.environ.get(
+            "CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS", "0"
+        )
         if permission_mode:
             extra_env["CLAUDE_PERMISSION_MODE"] = permission_mode
         if resume:
@@ -658,6 +662,156 @@ def _mark_session_resumable_in_picker(profile: str, session_id: str) -> None:
     os.replace(tmp, transcript)
 
 
+def _promote_codex_sqlite(
+    codex_home: Path, session_id: str, clean_name: str
+) -> Path | None:
+    """Promote a remote `codex exec` thread row to `cli` in `state_*.sqlite`."""
+    rollout_from_db: Path | None = None
+    for db_path in sorted(codex_home.glob("state_*.sqlite")):
+        conn: sqlite3.Connection | None = None
+        try:
+            conn = sqlite3.connect(str(db_path), timeout=5.0)
+            cols = {row[1] for row in conn.execute("PRAGMA table_info(threads)").fetchall()}
+            if "id" not in cols or "source" not in cols:
+                continue
+            select_cols = ["source"]
+            for opt in ("rollout_path", "originator", "name"):
+                if opt in cols:
+                    select_cols.append(opt)
+            row = conn.execute(
+                f"SELECT {', '.join(select_cols)} FROM threads WHERE id = ?",
+                (session_id,),
+            ).fetchone()
+            if row is None:
+                continue
+            existing = dict(zip(select_cols, row))
+            raw_rollout = str(existing.get("rollout_path") or "").strip()
+            if raw_rollout:
+                rollout_from_db = Path(raw_rollout)
+
+            updates: list[str] = []
+            params: list[Any] = []
+            if existing.get("source") != "cli":
+                updates.append("source = ?")
+                params.append("cli")
+            if "originator" in cols and existing.get("originator") in (None, "", "codex_exec"):
+                updates.append("originator = ?")
+                params.append("codex-tui")
+            if "name" in cols and clean_name and not str(existing.get("name") or "").strip():
+                updates.append("name = ?")
+                params.append(clean_name)
+            if updates:
+                params.append(session_id)
+                conn.execute(f"UPDATE threads SET {', '.join(updates)} WHERE id = ?", params)
+                conn.commit()
+        except sqlite3.Error:
+            continue
+        finally:
+            if conn is not None:
+                conn.close()
+    return rollout_from_db
+
+
+def _resolve_codex_rollout(codex_home: Path, session_id: str, db_candidate: Path | None) -> Path | None:
+    if db_candidate is not None:
+        try:
+            resolved = db_candidate.expanduser().resolve()
+            if resolved.is_file() and resolved.is_relative_to(codex_home):
+                return resolved
+        except OSError:
+            pass
+    sessions_dir = codex_home / "sessions"
+    if not sessions_dir.is_dir():
+        return None
+    for match in sorted(sessions_dir.glob(f"**/rollout-*-{session_id}.jsonl")):
+        if match.is_file():
+            return match
+    return None
+
+
+def _promote_codex_rollout(rollout: Path) -> None:
+    try:
+        raw = rollout.read_text(encoding="utf-8")
+    except OSError:
+        return
+    lines = raw.splitlines(keepends=True)
+    if not lines:
+        return
+    first = lines[0]
+    eol = "\r\n" if first.endswith("\r\n") else ("\n" if first.endswith("\n") else "")
+    body = first[: len(first) - len(eol)] if eol else first
+    try:
+        obj = json.loads(body)
+    except json.JSONDecodeError:
+        return
+    if not isinstance(obj, dict) or obj.get("type") != "session_meta":
+        return
+    payload = obj.get("payload")
+    if not isinstance(payload, dict):
+        return
+    changed = False
+    if payload.get("source") == "exec":
+        payload["source"] = "cli"
+        changed = True
+    if payload.get("originator") == "codex_exec":
+        payload["originator"] = "codex-tui"
+        changed = True
+    if not changed:
+        return
+    lines[0] = json.dumps(obj, ensure_ascii=False, separators=(",", ":")) + eol
+    tmp = rollout.with_suffix(".jsonl.tmp")
+    tmp.write_text("".join(lines), encoding="utf-8")
+    os.replace(tmp, rollout)
+
+
+def _register_codex_session_name(codex_home: Path, session_id: str, clean_name: str) -> None:
+    if not clean_name:
+        return
+    index_path = codex_home / "session_index.jsonl"
+    last_name: str | None = None
+    if index_path.is_file():
+        try:
+            for raw in index_path.read_text(encoding="utf-8").splitlines():
+                s = raw.strip()
+                if not s:
+                    continue
+                try:
+                    entry = json.loads(s)
+                except json.JSONDecodeError:
+                    continue
+                if isinstance(entry, dict) and entry.get("id") == session_id:
+                    last_name = str(entry.get("thread_name") or "")
+        except OSError:
+            return
+    if last_name == clean_name:
+        return
+    record = json.dumps(
+        {"id": session_id, "thread_name": clean_name, "updated_at": _now_iso()},
+        ensure_ascii=False,
+        separators=(",", ":"),
+    )
+    with index_path.open("a", encoding="utf-8") as fh:
+        fh.write(record + "\n")
+
+
+def _mark_codex_session_resumable_in_picker(
+    profile: str, session_id: str, *, name: str | None = None
+) -> None:
+    """Promote this remote `codex exec` thread so it appears in Codex's `/resume` picker."""
+    sid = (session_id or "").strip()
+    if not sid:
+        return
+    codex_home = _codex_home(profile).resolve()
+    if not codex_home.is_dir():
+        return
+    clean_name = (name or "").strip()
+    rollout_candidate = _promote_codex_sqlite(codex_home, sid, clean_name)
+    rollout = _resolve_codex_rollout(codex_home, sid, rollout_candidate)
+    if rollout is not None:
+        _promote_codex_rollout(rollout)
+    _register_codex_session_name(codex_home, sid, clean_name)
+
+
 def _trigger_kb_capture(profile: str, session_id: str) -> None:
     if os.environ.get("EOS_REMOTE_AGENTS_SKIP_CAPTURE") == "1":
         return
@@ -1084,7 +1238,6 @@ def _exec_run(run_dir: Path) -> int:
             stderr=subprocess.STDOUT,
         )
         code = proc.wait()
-    (run_dir / "exit_code").write_text(f"{code}\n", encoding="utf-8")
     meta = _read_meta(run_dir)
     if meta.get("status") != "stopped":
         handoff = _read_handoff(run_dir)
@@ -1102,9 +1255,17 @@ def _exec_run(run_dir: Path) -> int:
         meta["session_id"] = native_sid
         if agent in {"codex", "opencode"}:
             meta["resume_command"] = _resume_command(str(meta.get("profile") or ""), agent, native_sid)
-    _write_meta(run_dir, meta)
     if agent == "claude":
         _mark_session_resumable_in_picker(str(meta.get("profile") or ""), str(meta.get("session_id") or ""))
+    elif agent == "codex":
+        _mark_codex_session_resumable_in_picker(
+            str(meta.get("profile") or ""),
+            str(meta.get("session_id") or ""),
+            name=str(meta.get("name") or ""),
+        )
+    _write_meta(run_dir, meta)
+    # Write exit_code last so pollers never observe completion before meta.json and picker promotion land.
+    (run_dir / "exit_code").write_text(f"{code}\n", encoding="utf-8")
     if code == 0 and agent == "claude":
         _trigger_kb_capture(str(meta.get("profile") or ""), str(meta.get("session_id") or ""))
     return code
