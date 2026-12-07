@@ -384,3 +384,50 @@ def test_personal_bridge_endpoint_auth_and_dispatch(tmp_path: Path) -> None:
     data = resp.json()
     assert data["ok"] is True
     assert "Gym idea" in data["text"] or "Logged thought entry" in data["text"]
+
+
+def test_tools_list_exposes_read_only_and_mutation_annotations(tmp_path: Path) -> None:
+    expected_read_only = {
+        "kb_context",
+        "kb_search",
+        "kb_read",
+        "kb_list_projects",
+        "kb_due_reviews",
+        "kb_digest",
+        "kb_brief",
+        "agent_list",
+        "agent_status",
+        "agent_logs",
+        "agent_wait",
+    }
+    expected_mutable = {
+        "kb_log",
+        "kb_propose",
+        "agent_start",
+        "agent_followup",
+        "agent_stop",
+    }
+
+    for profile, email in (("personal", "personal@example.com"), ("work", "work@example.com")):
+        sub_dir = tmp_path / profile
+        client, _, _ = _make_client(sub_dir, google_email=email)
+        _, tokens = _authorize_and_get_tokens(client, profile=profile)
+        resp = client.post(
+            f"/mcp/{profile}",
+            headers={"Authorization": f"Bearer {tokens['access_token']}"},
+            json={"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}},
+        )
+        assert resp.status_code == 200
+        tools = resp.json()["result"]["tools"]
+        by_name = {tool["name"]: tool for tool in tools}
+        assert set(by_name) == expected_read_only | expected_mutable
+
+        for name, tool in by_name.items():
+            ann = tool.get("annotations")
+            assert isinstance(ann, dict), f"{name} missing annotations"
+            for key in ("readOnlyHint", "destructiveHint", "idempotentHint", "openWorldHint"):
+                assert isinstance(ann.get(key), bool), f"{name} annotation {key} must be bool"
+
+        assert {n for n, t in by_name.items() if t["annotations"]["readOnlyHint"]} == expected_read_only
+        assert {n for n, t in by_name.items() if not t["annotations"]["readOnlyHint"]} == expected_mutable
+        assert {n for n, t in by_name.items() if t["annotations"]["destructiveHint"]} == {"agent_stop"}
