@@ -606,9 +606,42 @@ def tool_agent_stop(kb_root: Path, profile: str, *, run_id: str | None = None) -
     return {"text": f"Stopped **{meta['name']}** (`{meta['run_id']}`).", "run": meta}
 
 
+_READ_ONLY_IDEMPOTENT: dict[str, bool] = {
+    "readOnlyHint": True,
+    "destructiveHint": False,
+    "idempotentHint": True,
+    "openWorldHint": False,
+}
+_READ_ONLY_POLL: dict[str, bool] = {
+    "readOnlyHint": True,
+    "destructiveHint": False,
+    "idempotentHint": False,
+    "openWorldHint": False,
+}
+_WRITE_LOCAL: dict[str, bool] = {
+    "readOnlyHint": False,
+    "destructiveHint": False,
+    "idempotentHint": False,
+    "openWorldHint": False,
+}
+_AGENT_ACTION: dict[str, bool] = {
+    "readOnlyHint": False,
+    "destructiveHint": False,
+    "idempotentHint": False,
+    "openWorldHint": True,
+}
+_AGENT_DESTRUCTIVE: dict[str, bool] = {
+    "readOnlyHint": False,
+    "destructiveHint": True,
+    "idempotentHint": True,
+    "openWorldHint": False,
+}
+
+
 TOOL_DEFINITIONS: list[dict[str, Any]] = [
     {
         "name": "kb_context",
+        "annotations": _READ_ONLY_IDEMPOTENT,
         "description": (
             "Retrieve budgeted, ranked context cards from the EOS knowledge base for a topic or question. "
             "Use this first when grounding a discussion in existing KB knowledge."
@@ -626,6 +659,7 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
     },
     {
         "name": "kb_search",
+        "annotations": _READ_ONLY_IDEMPOTENT,
         "description": "Search the EOS knowledge base for exact identifiers, decisions, or specific terms.",
         "inputSchema": {
             "type": "object",
@@ -639,6 +673,7 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
     },
     {
         "name": "kb_read",
+        "annotations": _READ_ONLY_IDEMPOTENT,
         "description": "Read a specific Markdown file from the KB by its relative path (e.g. '00-index.md' or 'projects/eos/00-index.md').",
         "inputSchema": {
             "type": "object",
@@ -651,11 +686,13 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
     },
     {
         "name": "kb_list_projects",
+        "annotations": _READ_ONLY_IDEMPOTENT,
         "description": "List registered projects, areas, and the root 00-index.md router for this KB.",
         "inputSchema": {"type": "object", "properties": {}},
     },
     {
         "name": "kb_log",
+        "annotations": _WRITE_LOCAL,
         "description": (
             "Write a dated entry directly to logs/ (allowed working register). "
             "Use for quick thoughts, offline meeting notes, chat summaries, or decisions with an optional revisit_after date."
@@ -679,6 +716,7 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
     },
     {
         "name": "kb_propose",
+        "annotations": _WRITE_LOCAL,
         "description": (
             "Queue a proposed update to a stable KB document in its matching _pending-kb-updates.md queue. "
             "Never edits stable KB Markdown directly; changes are reviewed and promoted later."
@@ -696,6 +734,7 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
     },
     {
         "name": "kb_due_reviews",
+        "annotations": _READ_ONLY_IDEMPOTENT,
         "description": "List decisions or log entries whose revisit_after date is due on or before today.",
         "inputSchema": {
             "type": "object",
@@ -706,6 +745,7 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
     },
     {
         "name": "kb_digest",
+        "annotations": _READ_ONLY_IDEMPOTENT,
         "description": (
             "Generate a synthesis and triage digest covering recent logs (clustered by project), "
             "open pending proposals (highlighting consolidation candidates), due decision revisits, and freshness alerts."
@@ -720,6 +760,7 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
     },
     {
         "name": "kb_brief",
+        "annotations": _READ_ONLY_IDEMPOTENT,
         "description": (
             "Generate a one-shot pre-meeting or topic context brief combining curated KB cards, "
             "recent meeting notes/logs, open and due decisions, and pending proposals for that topic or project."
@@ -737,6 +778,7 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
     },
     {
         "name": "agent_start",
+        "annotations": _AGENT_ACTION,
         "description": (
             "Start or continue a named coding agent session on the host machine under the active EOS profile "
             "(work: claude, codex via the codex-work harness and work account; personal: claude, codex, gemini, opencode). "
@@ -779,6 +821,7 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
     },
     {
         "name": "agent_list",
+        "annotations": _READ_ONLY_IDEMPOTENT,
         "description": (
             "List recent remote coding agent sessions (names, run_ids, topics, CWDs, and live states) for this profile. "
             "Call this before `agent_start` to pick and continue the most relevant existing logical session."
@@ -792,6 +835,7 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
     },
     {
         "name": "agent_status",
+        "annotations": _READ_ONLY_IDEMPOTENT,
         "description": "Check live status, questions/doubts, final result, and local resume command. Defaults to the profile's active session if run_id is omitted.",
         "inputSchema": {
             "type": "object",
@@ -802,6 +846,7 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
     },
     {
         "name": "agent_logs",
+        "annotations": _READ_ONLY_IDEMPOTENT,
         "description": "Read formatted recent progress logs from a remote coding agent session. Defaults to the active session if run_id is omitted.",
         "inputSchema": {
             "type": "object",
@@ -813,6 +858,7 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
     },
     {
         "name": "agent_followup",
+        "annotations": _AGENT_ACTION,
         "description": "Send a follow-up prompt or answer a doubt to resume the active (or specified) remote Claude Code session, waiting up to wait_seconds for immediate output.",
         "inputSchema": {
             "type": "object",
@@ -826,6 +872,7 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
     },
     {
         "name": "agent_wait",
+        "annotations": _READ_ONLY_POLL,
         "description": "Wait up to wait_seconds (max 45) for the active (or specified) remote agent session and stream back ONLY new updates since the last check (plus final result or questions if done).",
         "inputSchema": {
             "type": "object",
@@ -837,6 +884,7 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
     },
     {
         "name": "agent_stop",
+        "annotations": _AGENT_DESTRUCTIVE,
         "description": "Stop the active (or specified) running remote coding agent session.",
         "inputSchema": {
             "type": "object",
