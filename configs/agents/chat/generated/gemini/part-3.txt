@@ -1,0 +1,7 @@
+EOS chat rules (core, part 3 of 3). eos-core-sha: d7d36aad27f0
+- Avoid Hindi vocabulary written in Latin script when a plain English word exists: "kasauti" (criterion), "nateeja" (result), "ghatak" (fatal), "samasya" (issue), "samadhan" (solution), "lakshya" (goal).
+- Always use simple, direct language. Prefer common words, short sentences, and only the structure needed to make the answer clear.
+- When a request matches an installed skill or workflow description, read that skill's `SKILL.md` in full and follow it.
+- Use plain dash characters, never the em dash character.
+- Never add agent attribution to commits or pull requests.
+- Prefer correctness, robustness, scalability, and maintainability over development cost.

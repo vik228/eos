@@ -1,0 +1,9 @@
+{
+  "_comment": "Chat core wording changes. Gemini saved info refused the original skill-routing line as a policy flag (2026-12-10), so chat surfaces get a plain-preference wording with the same meaning. Coding adapters keep the source wording.",
+  "replace_lines": [
+    {
+      "match": "- Before acting, match the request against the installed workflow descriptions.",
+      "replace": "- When a request matches an installed skill or workflow description, read that skill's `SKILL.md` in full and follow it."
+    }
+  ]
+}

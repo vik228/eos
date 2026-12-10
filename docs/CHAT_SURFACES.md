@@ -42,7 +42,7 @@ changed. The chat will also tell you.
 - ChatGPT: paste `CORE.md` into Personalization > Custom instructions. On
   Business, Enterprise or Edu, upload each skill under Plugins > Skills. On
   Plus, skills come through `eos_skill`.
-- Gemini app: paste `CORE.md` into Instructions for Gemini. On a personal
+- Gemini app: add each `gemini/part-N.txt` as its own entry in Instructions for Gemini (one long entry is refused). On a personal
   account, create each skill from its file on the web app or the Mac app.
   Work Google accounts cannot add custom MCP apps, so they get the core only.
 
