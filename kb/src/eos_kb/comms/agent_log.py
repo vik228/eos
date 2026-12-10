@@ -52,6 +52,7 @@ class AgentLog:
     rate_limited: bool = False
     init_tools: tuple[str, ...] = ()  # tools listed at start (Claude `init`); empty for Codex
     mcp_servers: tuple[str, ...] = ()  # MCP server names listed at start, whatever their status
+    found_tools: tuple[str, ...] = ()  # tools a ToolSearch call returned (Claude `tool_reference`)
 
 
 def _int(value: Any) -> int:
@@ -75,6 +76,8 @@ class _Collector:
         self.rate_limited = False
         self.init_tools: list[str] = []
         self.mcp_servers: list[str] = []
+        self.found_tools: list[str] = []
+        self.search_ids: set[str] = set()
 
     def claude_init(self, event: dict[str, Any]) -> None:
         if self.init_tools or self.mcp_servers:
@@ -85,14 +88,25 @@ class _Collector:
     def claude_assistant(self, event: dict[str, Any]) -> None:
         for block in _dict(event.get("message")).get("content") or []:
             if isinstance(block, dict) and block.get("type") == "tool_use":
+                if block.get("name") == "ToolSearch" and block.get("id"):
+                    self.search_ids.add(str(block["id"]))
                 self.calls.append(ToolCall(str(block.get("name", "")), _dict(block.get("input")),
                                            str(block.get("id") or "")))
 
     def claude_user(self, event: dict[str, Any]) -> None:
         content = _dict(event.get("message")).get("content")
         for block in content if isinstance(content, list) else []:
-            if isinstance(block, dict) and block.get("type") == "tool_result" and block.get("is_error") is True:
+            if not isinstance(block, dict) or block.get("type") != "tool_result":
+                continue
+            if block.get("is_error") is True:
                 self.failed_ids.add(str(block.get("tool_use_id") or ""))
+                continue
+            if str(block.get("tool_use_id") or "") not in self.search_ids:
+                continue  # only a ToolSearch result says which tools are connected
+            inner = block.get("content")
+            for ref in inner if isinstance(inner, list) else []:
+                if isinstance(ref, dict) and ref.get("type") == "tool_reference" and ref.get("tool_name"):
+                    self.found_tools.append(str(ref["tool_name"]))
 
     def claude_result(self, event: dict[str, Any]) -> None:
         usage = _dict(event.get("usage"))
@@ -180,7 +194,7 @@ def parse_log(path: Path) -> AgentLog:
     calls = tuple(replace(c, failed=True) if c.call_id and c.call_id in collector.failed_ids else c
                   for c in collector.calls)
     return AgentLog(calls, tokens_in, tokens_out, collector.rate_limited, tuple(collector.init_tools),
-                    tuple(collector.mcp_servers))
+                    tuple(collector.mcp_servers), tuple(collector.found_tools))
 
 
 def _words(name: str) -> list[str]:
