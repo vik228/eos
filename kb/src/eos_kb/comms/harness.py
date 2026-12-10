@@ -72,7 +72,9 @@ def _short(name: str) -> str:
 
 
 def missing_tools(log: AgentLog, required: Sequence[str]) -> list[str]:
-    """Required tools the run never had: not in the init tool list and never called without failing."""
-    have = {_short(t) for t in log.init_tools}
+    """Required tools the run never had: not listed at start, not returned by a ToolSearch call, and
+    never called without failing. A tool listed or returned counts as had even if the agent never
+    called it or its calls failed; a run with failing calls is judged by its own status."""
+    have = {_short(t) for t in (*log.init_tools, *log.found_tools)}
     have |= {_short(c.name) for c in log.tool_calls if not c.failed}
     return [tool for tool in required if tool not in have]

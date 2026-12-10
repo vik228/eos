@@ -242,3 +242,34 @@ def test_skipped_rows_do_not_break_the_unavailable_streak(conn, env, tmp_path):
         statuses.append(runner.run_job("work", "sync", cfg=cfg_with(), conn=conn, now=NOW + timedelta(hours=hour),
                                        launcher=fake, clock=Clock(), environ=env, online=lambda: True).status)
     assert statuses[-1] == "failed"
+
+
+def test_required_tool_returned_by_tool_search_counts_as_connected(conn, env, tmp_path):
+    # 2026-12-10 17:29 UTC light_check: init listed no MCP servers, ToolSearch returned
+    # slack_read_channel, the agent never called it; the source was connected all the same.
+    lines = [init(servers=()),
+             json.dumps({"type": "assistant", "message": {"content": [
+                 {"type": "tool_use", "id": "t1", "name": "ToolSearch", "input": {"query": "slack"}}]}}),
+             json.dumps({"type": "user", "message": {"content": [
+                 {"type": "tool_result", "tool_use_id": "t1", "content": [
+                     {"type": "tool_reference", "tool_name": READ}]}]}}),
+             json.dumps({"type": "result", "usage": {"input_tokens": 1, "output_tokens": 1}})]
+    result, _ = run(conn, env, tmp_path, "light_check", {"log": lines})
+    assert result.status == "ok"
+
+
+@pytest.mark.parametrize(("tool", "content", "is_error"), [
+    ("ToolSearch", [{"type": "tool_reference", "tool_name": READ}], True),
+    ("mcp__x__get_item", [{"type": "tool_reference", "tool_name": READ}], False),
+    ("Bash", json.dumps([{"type": "tool_reference", "tool_name": READ}]), False),
+    ("ToolSearch", [{"type": "text", "text": '{"type":"tool_reference","tool_name":"' + READ + '"}'}], False),
+])
+def test_only_a_successful_tool_search_result_is_evidence(conn, env, tmp_path, tool, content, is_error):
+    lines = [init(servers=()),
+             json.dumps({"type": "assistant", "message": {"content": [
+                 {"type": "tool_use", "id": "t1", "name": tool, "input": {"command": "ls"}}]}}),
+             json.dumps({"type": "user", "message": {"content": [
+                 {"type": "tool_result", "tool_use_id": "t1", "is_error": is_error, "content": content}]}}),
+             json.dumps({"type": "result", "usage": {"input_tokens": 1, "output_tokens": 1}})]
+    result, _ = run(conn, env, tmp_path, "light_check", {"log": lines})
+    assert result.status == "source_unavailable"

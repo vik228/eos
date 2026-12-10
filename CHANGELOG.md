@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Comms: a required tool returned by ToolSearch counts as connected, so a run
+  that found it but did not call it is no longer `source_unavailable`.
 - Comms connectors (#55): URL text in `kb comms` arguments no longer marks a
   run `violated` (real network writes still do, and `kb comms ... <(curl ...)`
   is now caught); jobs declare `requires`, and a clean run whose required tool
