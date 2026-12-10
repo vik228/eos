@@ -14,6 +14,9 @@ import yaml
 
 from .brief import generate_brief
 from .chat_rules import ChatRulesError, eos_rules as eos_rules_fn, eos_skill as eos_skill_fn
+from .comms.errors import CommsError
+from .comms.mcp_defs import COMMS_TOOL_DEFINITIONS
+from .comms.tools import dispatch as comms_dispatch
 from .digest import generate_digest
 from .jev_retrieval import jev_context
 from .remote_agents import (
@@ -916,6 +919,7 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
             },
         },
     },
+    *COMMS_TOOL_DEFINITIONS,
 ]
 
 
@@ -933,6 +937,11 @@ def tool_definitions_for_profile(profile: str) -> list[dict[str, Any]]:
 
 def dispatch_tool(kb_root: Path, profile: str, name: str, arguments: dict[str, Any] | None) -> dict[str, Any]:
     args = arguments or {}
+    if name.startswith("comms_"):
+        try:
+            return comms_dispatch(profile, name, args)
+        except CommsError as exc:
+            raise McpToolError(str(exc)) from exc
     if name in ("eos_rules", "eos_skill"):
         try:
             if name == "eos_rules":

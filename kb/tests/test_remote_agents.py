@@ -898,3 +898,42 @@ def test_codex_exec_run_promotes_session_for_resume_picker(tmp_path: Path, fake_
     first_meta = json.loads(rollout_file.read_text(encoding="utf-8").splitlines()[0])
     assert first_meta["payload"]["source"] == "cli"
     assert first_meta["payload"]["originator"] == "codex-tui"
+
+
+# --- skip_git_repo_check -------------------------------------------------------------------------
+
+
+def test_build_agent_command_skip_git_repo_check_codex_only() -> None:
+    new_cmd, _, _ = _build_agent_command(
+        profile="work", agent="codex", name="n", session_id="t1", prompt="hi", skip_git_repo_check=True
+    )
+    assert new_cmd[1:] == ["exec", "--skip-git-repo-check", "--json", "hi"]
+    res_cmd, _, _ = _build_agent_command(
+        profile="work", agent="codex", name="n", session_id="t1", prompt="hi", resume=True,
+        model="gpt-5.1-codex", skip_git_repo_check=True,
+    )
+    assert res_cmd[1:] == ["exec", "--skip-git-repo-check", "resume", "t1", "--model", "gpt-5.1-codex", "--json", "hi"]
+    default_cmd, _, _ = _build_agent_command(profile="work", agent="codex", name="n", session_id="t1", prompt="hi")
+    assert "--skip-git-repo-check" not in default_cmd
+    claude_cmd, _, _ = _build_agent_command(
+        profile="work", agent="claude", name="n", session_id="s", prompt="hi", skip_git_repo_check=True
+    )
+    assert "--skip-git-repo-check" not in claude_cmd
+
+
+def test_skip_git_repo_check_persists_and_follows_up(tmp_path: Path, fake_codex_root: Path) -> None:
+    meta = start_remote_agent(
+        "work", name="Comms Probe", prompt="go", cwd="backend", agent="codex", force_new=True,
+        skip_git_repo_check=True,
+    )
+    assert meta["skip_git_repo_check"] is True
+    _wait_done("work", meta["run_id"])
+    assert _records(fake_codex_root)[-1]["args"][:2] == ["exec", "--skip-git-repo-check"]
+    followup_remote_agent("work", run_id=meta["run_id"], prompt="again")
+    _wait_done("work", meta["run_id"])
+    assert _records(fake_codex_root)[-1]["args"][:4] == ["exec", "--skip-git-repo-check", "resume", "019a-thread-codex-work"]
+
+    plain = start_remote_agent("work", name="Plain Probe", prompt="go", cwd="backend", agent="codex", force_new=True)
+    assert plain["skip_git_repo_check"] is False
+    _wait_done("work", plain["run_id"])
+    assert "--skip-git-repo-check" not in _records(fake_codex_root)[-1]["args"]

@@ -19,7 +19,8 @@ SERVER_INSTRUCTIONS = (
     "EOS rules bootstrap: at the start of every chat, before your first reply, call `eos_rules` once "
     "and follow what it returns for the whole chat. It holds the user's current global rules and the "
     "list of chat skills with their shas. When a request matches a listed skill and no installed copy "
-    "exists, or the installed copy's eos-sha differs, call `eos_skill` and follow the returned text."
+    "exists, or the installed copy's eos-sha differs, call `eos_skill` and follow the returned text. "
+    "When the user says \"pending\" or \"sitting\", call `comms_pending` or `comms_sitting`."
 )
 
 _PROFILE_NOTES = {

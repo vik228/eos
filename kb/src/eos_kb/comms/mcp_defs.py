@@ -1,0 +1,82 @@
+"""MCP tool definitions for the comms tools. No tool here sends a message to anyone."""
+
+from __future__ import annotations
+
+from typing import Any
+
+# Mirrors _READ_ONLY_IDEMPOTENT and _WRITE_LOCAL in eos_kb.mcp_tools (a test keeps them equal).
+_READ = {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False}
+_WRITE = {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False, "openWorldHint": False}
+_NOTE = " Never sends a message."
+_S = {"type": "string"}
+_I = {"type": "integer"}
+_B = {"type": "boolean"}
+_LANE = {"type": "string", "enum": ["asks", "decisions", "waiting"]}
+_STATE = {"type": "string", "enum": ["open_ask", "answered", "waiting_on_other", "closed", "info"]}
+_PARTS = {
+    "type": "array",
+    "description": "Message split into parts. Each part: text, category (a never_store category or null), unsure (bool).",
+    "items": {"type": "object", "properties": {"text": _S, "category": {"type": ["string", "null"]},
+                                               "unsure": _B}, "required": ["text"]},
+}
+
+
+def _tool(name: str, description: str, props: dict[str, Any] | None = None,
+          required: tuple[str, ...] = (), write: bool = False) -> dict[str, Any]:
+    schema: dict[str, Any] = {"type": "object", "properties": props or {}}
+    if required:
+        schema["required"] = list(required)
+    return {"name": name, "annotations": dict(_WRITE if write else _READ),
+            "description": description + _NOTE, "inputSchema": schema}
+
+
+COMMS_TOOL_DEFINITIONS: list[dict[str, Any]] = [
+    _tool("comms_pending", "List open comms cards per lane (asks, decisions, waiting), each lane ranked on its own.",
+          {"lane": _LANE, "limit": {**_I, "default": 20}}),
+    _tool("comms_card", "Return one full card with the run id that researched it.", {"id": _I}, ("id",)),
+    _tool("comms_sitting", "List the current sitting queue, ordered."),
+    _tool("comms_status", "Show the last run per job and the harness caps used today."),
+    _tool("comms_threads", "List stored threads with their filtered text. Use untriaged to find threads that need triage and needs_card to find triaged open threads without an open card.",
+          {"state": _STATE, "lane": _LANE, "untriaged": _B, "needs_card": _B, "limit": {**_I, "default": 50}}),
+    _tool("comms_conversations", "List known conversations with their sync cursors."),
+    _tool("comms_labels", "List the newest labels first.", {"last": {**_I, "default": 10}}),
+    _tool("comms_batch_preview", "Build the batch message text and card ids from open cards. Writes nothing."),
+    _tool("comms_urgent_preview", "List urgent threads not yet announced, as one short message each with the "
+          "thread id. Writes nothing."),
+    _tool("comms_conversation_upsert", "Save a conversation. Call it before saving threads of that conversation. "
+          "The self channel is stored as excluded and never read.",
+          {"id": _S, "source": _S, "name": _S, "kind": _S, "watch_state": _S},
+          ("id", "source", "name", "kind"), write=True),
+    _tool("comms_cursor_put", "Save the sync cursor of one conversation.",
+          {"conversation_id": _S, "cursor": _S}, ("conversation_id", "cursor"), write=True),
+    _tool("comms_thread_upsert", "Save a thread from tagged message parts. The sensitivity filter runs here; "
+          "raw text is never stored. user_reply (optional) only updates the ask state and is not stored.",
+          {"id": _S, "conversation_id": _S, "root_ts": _S, "permalink": _S, "parts": _PARTS, "state": _STATE,
+           "author": _S, "title": _S, "last_activity_at": _S, "user_reply": _S},
+          ("id", "conversation_id", "root_ts", "permalink", "parts"), write=True),
+    _tool("comms_triage_put", "Set lane and rank inputs for a thread. When lane is omitted only the given urgent, stakes, "
+          "blocked, owner and author_rank fields change: lane, state and triage time stay (use this to flag "
+          "urgent). Pass lane null when the thread needs nothing (info, triaged).",
+          {"thread_id": _S, "lane": {"type": ["string", "null"], "enum": ["asks", "decisions", "waiting", None]}, "stakes_level": {"type": "string", "enum": ["low", "medium", "high"]},
+           "stakes_reason": _S, "urgent": _B, "blocked": _B, "owner": _S, "author_rank": _I},
+          ("thread_id",), write=True),
+    _tool("comms_card_put", "Store the researched card for a thread.",
+          {"thread_id": _S, "run_id": {"type": ["integer", "string"]}, "body_md": _S,
+           "pointers": {"type": ["array", "object"]}}, ("thread_id", "run_id", "body_md"), write=True),
+    _tool("comms_guess_put", "Store a labelled guess for a thread. A guess never enters a draft.",
+          {"thread_id": _S, "predicted_call": _S, "backing_cases": {"type": "array", "items": _S},
+           "confidence": {"type": "number"}}, ("thread_id", "predicted_call", "confidence"), write=True),
+    _tool("comms_label", "Store an explicit label from the user.",
+          {"subject_kind": _S, "subject_id": _S, "kind": _S, "value": _S},
+          ("subject_kind", "subject_id", "kind", "value"), write=True),
+    _tool("comms_draft_record", "Store a reply draft and what the user approved. An edit becomes a draft_edit "
+          "label. Refused when the draft contains a stored guess.",
+          {"thread_id": _S, "draft": _S, "approved_text": _S}, ("thread_id", "draft", "approved_text"), write=True),
+    _tool("comms_resolve", "Mark a card cleared by the user.",
+          {"card_id": _I, "outcome": {"type": "string", "enum": ["replied", "done", "dismissed", "not_mine"]}},
+          ("card_id", "outcome"), write=True),
+    _tool("comms_notification_record", "Record a batch or urgent message already posted to the self channel. "
+          "Refuses any other channel.",
+          {"kind": {"type": "string", "enum": ["batch", "urgent"]}, "item_ids": {"type": "array", "items": _S},
+           "channel": _S, "body": _S}, ("kind", "item_ids", "channel", "body"), write=True),
+]

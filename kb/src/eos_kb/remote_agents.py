@@ -187,6 +187,7 @@ def _build_agent_command(
     permission_mode: str | None = None,
     cwd: Path | None = None,
     model: str | None = None,
+    skip_git_repo_check: bool = False,
 ) -> tuple[list[str], dict[str, str], str]:
     _ensure_agent_allowed(profile, agent)
     root = _eos_root()
@@ -236,10 +237,11 @@ def _build_agent_command(
         extra_env["CODEX_HOME"] = str(_codex_home(profile))
         if cwd is not None:
             extra_env[f"CODEX_{profile.upper()}_DIR"] = str(cwd)
+        skip_args = ["--skip-git-repo-check"] if skip_git_repo_check else []
         if resume:
-            cmd = [str(script), "exec", "resume", session_id, *model_args, "--json", prompt]
+            cmd = [str(script), "exec", *skip_args, "resume", session_id, *model_args, "--json", prompt]
         else:
-            cmd = [str(script), "exec", *model_args, "--json", prompt]
+            cmd = [str(script), "exec", *skip_args, *model_args, "--json", prompt]
         return cmd, extra_env, _resume_command(profile, agent, session_id)
 
     if profile != "personal":
@@ -890,6 +892,7 @@ def start_remote_agent(
     part: int = 1,
     command_override: list[str] | None = None,
     model: str | None = None,
+    skip_git_repo_check: bool = False,
 ) -> dict[str, Any]:
     agent_clean = (agent or "claude").strip().lower()
     _ensure_agent_allowed(profile, agent_clean)
@@ -935,6 +938,7 @@ def start_remote_agent(
             permission_mode=permission_mode,
             cwd=resolved_cwd,
             model=model_clean,
+            skip_git_repo_check=skip_git_repo_check,
         )
 
     explicit_tmux = (tmux_profile or "").strip()
@@ -962,6 +966,7 @@ def start_remote_agent(
         "cwd": str(resolved_cwd),
         "prompt": prompt_clean,
         "model": model_clean if agent_clean in MODEL_AGENTS else None,
+        "skip_git_repo_check": bool(skip_git_repo_check),
         "status": "running",
         "pid": None,
         "started_at": _now_iso(),
@@ -1088,6 +1093,7 @@ def followup_remote_agent(
     effective_model = (model_clean or _normalize_model(meta.get("model"))) if agent in MODEL_AGENTS else None
     # Re-canonicalize the stored cwd: a directory swapped for a symlink after start must not
     # move the resumed turn outside this profile's workspace.
+    skip_git = bool(meta.get("skip_git_repo_check", False))
     run_cwd = _resolve_cwd(profile, str(meta.get("cwd") or ""))
     if str(run_cwd) != str(meta.get("cwd")):
         raise RemoteAgentError(
@@ -1113,6 +1119,7 @@ def followup_remote_agent(
             part=next_part,
             command_override=command_override,
             model=effective_model,
+            skip_git_repo_check=skip_git,
         )
         new_meta["rolled_over_from"] = resolved_id
         new_meta["rollover_reason"] = rollover_reason
@@ -1136,6 +1143,7 @@ def followup_remote_agent(
             resume=True,
             cwd=run_cwd,
             model=effective_model,
+            skip_git_repo_check=skip_git,
         )
 
     exit_file = run_dir / "exit_code"

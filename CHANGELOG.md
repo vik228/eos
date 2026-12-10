@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+- Added the Comms KB, slice 1 (`docs/COMMS.md`): `comms.yaml` loader and
+  validation, a per-profile SQLite store with forward-only migrations and
+  backup, the `comms_*` MCP tools and `kb comms <verb>`, the `eos-comms`
+  runner with launchd and systemd schedule templates, a run ledger with
+  daily caps, one fallback retry and a post-violation check, the jobs
+  `sync`, `light_check`, `triage` (asks, waiting), `card_research`,
+  `batch_notify` and `text_expiry`, and their skills. Jev for comms uses
+  only the profile's own key. `scripts/eos-comms-guard` (run by
+  `tests/test_open_source_config.sh`) fails on Slack-style ids and workspace
+  permalinks in comms files. `start_remote_agent` takes
+  `skip_git_repo_check` for Codex runs outside a git checkout.
 - Added an optional `model` parameter to the `agent_start` MCP tool. Claude
   runs pass `--model <value>` on both new (`--session-id`) and resumed
   (`--resume`) turns; Codex runs pass `--model <value>` to `exec` and

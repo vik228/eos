@@ -13,6 +13,8 @@ from enum import IntEnum, StrEnum
 from pathlib import Path
 from typing import Any, Final, Iterable, Sequence, TextIO
 
+from .comms.errors import CommsError
+from .comms.kbcli import VERBS as COMMS_VERBS, configure as configure_comms, run as run_comms
 from .config import InitializationError, RegistryError, WorkspaceRoute, initialize_bundle, resolve_workspace
 from .freshness import audit_freshness, load_freshness
 from .governance import GovernanceError, capture_proposal, deprecate_proposal, promote_proposal, review_direct_change, review_proposal
@@ -58,6 +60,7 @@ class ResultStatus(StrEnum):
     SESSION = "session"
     INVESTIGATION = "investigation"
     MIGRATED = "migrated"
+    COMMS = "comms"
 
 
 @dataclass(frozen=True)
@@ -91,12 +94,14 @@ COMMAND_OWNERSHIP: Final[dict[str, str]] = {
     "session": "Task 8",
     "bug": "Task 9",
     "migrate": "Task 13",
+    "comms": "Comms",
 }
 
 NESTED_COMMANDS: Final[dict[str, tuple[str, ...]]] = {
     "session": ("start", "resume", "checkpoint", "end", "recover"),
     "bug": ("start", "record", "status", "block", "resume", "complete"),
     "migrate": ("inventory", "plan", "verify-plan", "approve", "apply", "rollback"),
+    "comms": tuple(COMMS_VERBS),
 }
 
 
@@ -714,6 +719,15 @@ def _migrate_command(args: argparse.Namespace) -> CommandResult:
     return CommandResult(args.command_path, ResultStatus.MIGRATED, message, ExitCode.SUCCESS, data=data)
 
 
+def _comms_command(args: argparse.Namespace) -> CommandResult:
+    try:
+        data = run_comms(args)
+    except CommsError as exc:
+        code = "comms.profile_required" if exc.key == "profile" else "comms.error"
+        return CommandResult(args.command_path, ResultStatus.VALIDATION_FAILURE, str(exc), ExitCode.VALIDATION, True, code, f"$.{exc.key or 'comms'}")
+    return CommandResult(args.command_path, ResultStatus.COMMS, str(data.get("text", "ok")), ExitCode.SUCCESS, data=data)
+
+
 def _configure_leaf(
     parser: argparse.ArgumentParser,
     *,
@@ -725,6 +739,8 @@ def _configure_leaf(
         handler = _session_command
     if handler is None and command_path.startswith("bug "):
         handler = _bug_command
+    if handler is None and command_path.startswith("comms "):
+        handler = _comms_command
     if handler is None and command_path.startswith("migrate "):
         handler = _migrate_command
     if handler is None:
@@ -967,6 +983,8 @@ def _configure_nested_grammar(
         _configure_bug_grammar(command, parser)
     elif family == "migrate":
         _configure_migrate_grammar(command, parser)
+    elif family == "comms":
+        configure_comms(command, parser)
 
 
 def build_parser() -> KbArgumentParser:

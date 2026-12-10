@@ -33,4 +33,6 @@ env -i HOME="$tmp/home" PATH="$PATH" EOS_ROOT="$ROOT" EOS_CONFIG_FILE="$tmp/miss
   EOS_WORK_RELATED_PROJECTS="platform data-layer" "$ROOT/scripts/render-local-config" >/dev/null
 grep -qx '    related_projects: \["platform","data-layer"\]' "$tmp/related/kb/workspaces.yaml"
 
+"$ROOT/scripts/eos-comms-guard" "$ROOT"
+
 echo "open source config ok"

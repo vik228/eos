@@ -11,6 +11,7 @@ import os
 import urllib.error
 import urllib.request
 from dataclasses import dataclass
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
@@ -49,6 +50,22 @@ def _api_key(profile: str) -> str | None:
     }
     var = env_map.get(profile, "TYPESAFE_API_KEY_PERSONAL")
     return os.environ.get(var) or os.environ.get("TYPESAFE_API_KEY")
+
+
+def profile_api_key(profile: str, environ: Mapping[str, str] | None = None) -> str | None:
+    """Return only the profile's own key, never the generic TYPESAFE_API_KEY.
+
+    Used by comms so one profile's content never leaves on another account.
+    Profiles other than work and personal have no key.
+    """
+    env = os.environ if environ is None else environ
+    var = {
+        "work": "TYPESAFE_API_KEY_WORK",
+        "personal": "TYPESAFE_API_KEY_PERSONAL",
+    }.get(profile)
+    if var is None:
+        return None
+    return env.get(var) or None
 
 
 def derive_jev_profile(kb: Path | str) -> str:
@@ -129,12 +146,13 @@ def evaluate(
     profile: str = "personal",
     model: str = "jev-latest",
     timeout: float = 10.0,
+    strict_key: bool = False,
 ) -> JevResponse:
     """Evaluate state against typed questions using the Jev API.
 
     Raises JevError on failure. Caller should catch and fall back.
     """
-    api_key = _api_key(profile)
+    api_key = profile_api_key(profile) if strict_key else _api_key(profile)
     if not api_key:
         raise JevError(
             "jev.no_api_key",
@@ -171,6 +189,6 @@ def evaluate(
         raise JevError("jev.bad_response", f"Jev API returned a malformed response: {exc}") from exc
 
 
-def is_available(profile: str = "personal") -> bool:
+def is_available(profile: str = "personal", *, strict_key: bool = False) -> bool:
     """Check if Jev API is configured (has a non-empty API key)."""
-    return bool(_api_key(profile))
+    return bool(profile_api_key(profile) if strict_key else _api_key(profile))

@@ -1,0 +1,95 @@
+from __future__ import annotations
+
+import json
+from datetime import timedelta
+
+import pytest
+from comms_support import CHANNEL, NOW, call, conn, env, seed_thread  # noqa: F401
+
+from eos_kb.comms.config import load_config
+from eos_kb.comms.errors import CommsError
+from eos_kb.comms.notify import batch_message, record_notification, urgent_messages
+
+
+def triaged(env, conn, tid, lane, *, age_hours, card=True, **triage):
+    stamp = (NOW - timedelta(hours=age_hours)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    seed_thread(env, conn, tid, last_activity_at=stamp, author="Asha", title=f"Title {tid}")
+    call(env, conn, "comms_triage_put", thread_id=tid, lane=lane, **triage)
+    if card:
+        call(env, conn, "comms_card_put", thread_id=tid, run_id=1, body_md="body")
+
+
+def cfg(env):
+    return load_config("work", environ=env)
+
+
+def test_empty_batch_gives_no_message(env, conn):
+    assert batch_message(conn, cfg(env), now=NOW) == (None, [])
+    out = call(env, conn, "comms_batch_preview")
+    assert out["message"] is None and out["card_ids"] == [] and "Post nothing" in out["text"]
+
+
+def test_batch_message_counts_lines_and_order(env, conn):
+    triaged(env, conn, "A1", "asks", age_hours=3)
+    triaged(env, conn, "A2", "asks", age_hours=50)
+    triaged(env, conn, "A3", "asks", age_hours=1, blocked=True)
+    triaged(env, conn, "W1", "waiting", age_hours=5)
+    triaged(env, conn, "NOCARD", "asks", age_hours=9, card=False)
+    text, ids = batch_message(conn, cfg(env), now=NOW)
+    assert text.splitlines() == [
+        "4 pending. Asks: 3. Decisions: 0. Waiting on others: 1.",
+        "- [asks] Title A3 (Asha, 1h)",
+        "- [asks] Title A2 (Asha, 2d)",
+        "- [asks] Title A1 (Asha, 3h)",
+        "- [waiting] Title W1 (Asha, 5h)",
+    ]
+    assert len(ids) == 4
+    out = call(env, conn, "comms_batch_preview")
+    assert out["message"] == text and out["card_ids"] == ids and text in out["text"]
+    assert conn.execute("SELECT COUNT(*) FROM notifications").fetchone()[0] == 0  # preview writes nothing
+
+
+def test_resolved_and_closed_items_leave_the_batch(env, conn):
+    triaged(env, conn, "A1", "asks", age_hours=3)
+    triaged(env, conn, "A2", "asks", age_hours=4)
+    call(env, conn, "comms_thread_upsert", id="A1", conversation_id=CHANNEL, root_ts="1", permalink="https://example.slack.com/x",
+         parts=[{"text": "ok"}], user_reply="done")
+    text, ids = batch_message(conn, cfg(env), now=NOW)
+    assert text.startswith("1 pending.") and "A2" in text
+
+
+def test_urgent_messages_skip_announced(env, conn):
+    triaged(env, conn, "U1", "asks", age_hours=1, urgent=True, card=False)
+    triaged(env, conn, "U2", "asks", age_hours=1, urgent=True, card=False)
+    triaged(env, conn, "N1", "asks", age_hours=1, card=False)
+    got = urgent_messages(conn, cfg(env), now=NOW)
+    assert [t for t, _ in got] == ["U1", "U2"]
+    assert got[0][1] == "Urgent: Title U1 (Asha) https://example.slack.com/archives/C0TEST0001/p1U1"
+    record_notification(conn, "urgent", ["U1"], "self-dm", got[0][1], now=NOW)
+    assert [t for t, _ in urgent_messages(conn, cfg(env), now=NOW)] == ["U2"]
+
+
+def test_record_notification_row(env, conn):
+    nid = record_notification(conn, "batch", ["1", "2"], "self-dm", "body", now=NOW)
+    row = conn.execute("SELECT * FROM notifications WHERE id = ?", (nid,)).fetchone()
+    assert (row["kind"], row["channel"], row["body"], row["sent_at"]) == ("batch", "self-dm", "body", "2026-12-10T12:00:00Z")
+    assert json.loads(row["item_ids_json"]) == ["1", "2"]
+
+
+def test_notification_record_refuses_other_channels(env, conn):
+    with pytest.raises(CommsError) as exc:
+        call(env, conn, "comms_notification_record", kind="batch", item_ids=["1"], channel="C0TEST0001", body="x")
+    assert exc.value.key == "channel"
+    assert conn.execute("SELECT COUNT(*) FROM notifications").fetchone()[0] == 0
+    out = call(env, conn, "comms_notification_record", kind="urgent", item_ids=["T1"], channel="self-dm", body="x")
+    assert conn.execute("SELECT id FROM notifications").fetchone()[0] == out["notification_id"]
+
+
+@pytest.mark.parametrize("bad", [
+    dict(kind="reply", item_ids=["1"], channel="self-dm", body="x"),
+    dict(kind="batch", item_ids=[], channel="self-dm", body="x"),
+    dict(kind="batch", item_ids=["1"], channel="self-dm", body=""),
+])
+def test_notification_record_validates(env, conn, bad):
+    with pytest.raises(CommsError):
+        call(env, conn, "comms_notification_record", **bad)
