@@ -1,0 +1,10 @@
+{
+  "core_sha": "fcee2b3cb8c3",
+  "rules_sha": "8307614a9c63",
+  "skills": {
+    "branching-discussion": {
+      "description": "Mandatory for any open-ended discussion, planning, design, roadmap, evaluation strategy, requirements exploration, tradeoff analysis, or conversation likely to need more than one question. Trigger before the first question without waiting for the user to name this skill.",
+      "sha": "3f669a4e4d71"
+    }
+  }
+}

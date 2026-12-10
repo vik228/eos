@@ -225,6 +225,7 @@ not the boundary of the platform.
 
 - Knowledge platform: [Agent Knowledge System](docs/AGENT_KNOWLEDGE_SYSTEM.md)
   and [Agent Profiles and Knowledge Paths](docs/AGENT_KNOWLEDGE.md)
+- Chat surfaces: [EOS Rules on Chat Surfaces](docs/CHAT_SURFACES.md)
 - Product boundaries: [Architecture](ARCHITECTURE.md) and
   [Roadmap](ROADMAP.md)
 - Current installation: [Installation](INSTALL.md), [Bootstrap](BOOTSTRAP.md),

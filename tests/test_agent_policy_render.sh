@@ -40,4 +40,28 @@ grep -q 'Always use simple, direct language' "$critical"
 grep -q 'reading its `SKILL.md` completely and following it is mandatory' "$critical"
 ! LC_ALL=C grep -q "$(printf '\342\200\224')" "$ROOT/configs/agents"/*.md "$ROOT/configs/agents"/fragments/*.md
 ! rg -n '[\x{0900}-\x{097F}]' "$ROOT/configs/agents" --glob '*.md'
+# Chat surfaces: generated targets are current, carry shas, and fail loudly
+# when a skill overlay no longer matches its source.
+chat="$ROOT/configs/agents/chat/generated"
+"$ROOT/scripts/render-chat-targets" --check
+grep -q '^eos-core-sha: ' "$chat/CORE.md"
+grep -q '^eos-rules-sha: ' "$chat/RULES.md"
+[[ "$(wc -c < "$chat/CORE.md")" -le 4500 ]]
+grep -q 'Use plain dash characters' "$chat/CORE.md"
+! grep -q 'kb propose' "$chat/CORE.md"
+grep -q 'kb propose' "$chat/RULES.md"
+while IFS= read -r skill_name; do
+  grep -q '^eos-sha: ' "$chat/skills/$skill_name/SKILL.md"
+done < <(grep -v '^#' "$ROOT/configs/agents/chat/skills.txt" | sed '/^$/d')
+overlay_tmp="$(mktemp -d)"
+trap 'rm -rf "$overlay_tmp"' EXIT
+mkdir -p "$overlay_tmp/configs"
+cp -R "$ROOT/configs/agents" "$overlay_tmp/configs/agents"
+sed -i.bak 's/^1\. Open a session doc in a durable location/1. Start a session doc in a durable location/' \
+  "$overlay_tmp/configs/agents/skills/branching-discussion/SKILL.md"
+if EOS_ROOT="$overlay_tmp" EOS_CHAT_RENDER_OUTPUT_DIR="$overlay_tmp/out" "$ROOT/scripts/render-chat-targets" 2>"$overlay_tmp/err"; then
+  echo "render-chat-targets accepted a skill whose overlay no longer matches" >&2
+  exit 1
+fi
+grep -q "matched 0 lines" "$overlay_tmp/err"
 echo "agent policy render ok"
