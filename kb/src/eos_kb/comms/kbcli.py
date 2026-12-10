@@ -39,6 +39,9 @@ VERBS: Final[dict[str, str]] = {
     "observation-put": "comms_observation_put",
     "guess-score": "comms_guess_score",
     "sitting-answer": "comms_sitting_answer",
+    "seed-record": "comms_seed_record",
+    "seed-claims": "comms_seed_claims",
+    "claim-evidence": "comms_claim_evidence",
 }
 
 
@@ -68,6 +71,17 @@ def configure(verb: str, parser: argparse.ArgumentParser) -> None:
         parser.add_argument("--id", dest="card_id", type=_positive)
     if verb == "labels":
         parser.add_argument("--last", type=_positive)
+    if verb in ("seed-record", "seed-claims"):
+        parser.add_argument("--category")
+    if verb == "seed-record":
+        parser.add_argument("--question")
+        parser.add_argument("--statement")
+        parser.add_argument("--scope")
+    if verb == "claim-evidence":
+        parser.add_argument("--claim-id", dest="claim_id", type=_positive)
+        parser.add_argument("--relation", choices=("observed", "contradicts"))
+        parser.add_argument("--case-ref", dest="case_ref")
+        parser.add_argument("--note")
 
 
 def _tool_args(args: argparse.Namespace) -> dict[str, Any]:
@@ -83,7 +97,9 @@ def _tool_args(args: argparse.Namespace) -> dict[str, Any]:
             raise CommsError("--args-json must be a JSON object", "args_json")
         values.update(loaded)
     for flag, key in (("lane", "lane"), ("limit", "limit"), ("state", "state"), ("untriaged", "untriaged"), ("needs_card", "needs_card"),
-                      ("card_id", "id"), ("last", "last")):
+                      ("card_id", "id"), ("last", "last"), ("category", "category"), ("question", "question"),
+                      ("statement", "statement"), ("scope", "scope"), ("claim_id", "claim_id"),
+                      ("relation", "relation"), ("case_ref", "case_ref"), ("note", "note")):
         value = getattr(args, flag, None)
         if value is not None:
             values[key] = value

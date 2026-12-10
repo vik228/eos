@@ -61,6 +61,7 @@ class ResultStatus(StrEnum):
     INVESTIGATION = "investigation"
     MIGRATED = "migrated"
     COMMS = "comms"
+    SHARED = "shared"
 
 
 @dataclass(frozen=True)
@@ -95,6 +96,7 @@ COMMAND_OWNERSHIP: Final[dict[str, str]] = {
     "bug": "Task 9",
     "migrate": "Task 13",
     "comms": "Comms",
+    "shared": "Shared",
 }
 
 NESTED_COMMANDS: Final[dict[str, tuple[str, ...]]] = {
@@ -102,6 +104,7 @@ NESTED_COMMANDS: Final[dict[str, tuple[str, ...]]] = {
     "bug": ("start", "record", "status", "block", "resume", "complete"),
     "migrate": ("inventory", "plan", "verify-plan", "approve", "apply", "rollback"),
     "comms": tuple(COMMS_VERBS),
+    "shared": ("match",),
 }
 
 
@@ -728,6 +731,16 @@ def _comms_command(args: argparse.Namespace) -> CommandResult:
     return CommandResult(args.command_path, ResultStatus.COMMS, str(data.get("text", "ok")), ExitCode.SUCCESS, data=data)
 
 
+def _shared_command(args: argparse.Namespace) -> CommandResult:
+    from .comms.shared_match import run_match  # lazy: nothing the MCP server imports may reach this module
+
+    try:
+        data = run_match(args.profile_a, args.profile_b, args.pair or ())
+    except CommsError as exc:
+        return CommandResult(args.command_path, ResultStatus.VALIDATION_FAILURE, str(exc), ExitCode.VALIDATION, True, "shared.error", f"$.{exc.key or 'shared'}")
+    return CommandResult(args.command_path, ResultStatus.SHARED, str(data["text"]), ExitCode.SUCCESS, data=data)
+
+
 def _configure_leaf(
     parser: argparse.ArgumentParser,
     *,
@@ -741,6 +754,8 @@ def _configure_leaf(
         handler = _bug_command
     if handler is None and command_path.startswith("comms "):
         handler = _comms_command
+    if handler is None and command_path.startswith("shared "):
+        handler = _shared_command
     if handler is None and command_path.startswith("migrate "):
         handler = _migrate_command
     if handler is None:
@@ -985,6 +1000,10 @@ def _configure_nested_grammar(
         _configure_migrate_grammar(command, parser)
     elif family == "comms":
         configure_comms(command, parser)
+    elif family == "shared":
+        parser.add_argument("profile_a")
+        parser.add_argument("profile_b")
+        parser.add_argument("--pair", action="append", help="matched pair such as A3:B1; repeatable")
 
 
 def build_parser() -> KbArgumentParser:

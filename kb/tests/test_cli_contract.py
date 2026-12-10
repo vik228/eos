@@ -25,7 +25,7 @@ from eos_kb.freshness import audit_freshness
 
 FIXTURE_DIR = Path(__file__).parent / "fixtures" / "cli"
 CASE_NAMES = {"success", "validation_failure", "recovery", "output_shape"}
-LIVE_CONTRACT_OWNERS = {"Task 7", "Task 8", "Task 9", "Task 13", "Comms"}
+LIVE_CONTRACT_OWNERS = {"Task 7", "Task 8", "Task 9", "Task 13", "Comms", "Shared"}
 GOLDEN_FIELDS = {"argv", "exit_code", "stdout", "stderr"}
 TOP_LEVEL_FIELDS = {
     "schema_version",

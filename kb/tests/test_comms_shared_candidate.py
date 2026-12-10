@@ -1,0 +1,140 @@
+"""shared_candidate validation and the propose step. Synthetic data only."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import pytest
+
+from comms_shared_support import (candidate, make_root, make_session, seed_cases, seed_claim, seed_match,
+                                  set_env, shared_files, write_profile, write_proposal)
+from eos_kb.comms.shared_candidate import validate_candidate
+from eos_kb.comms.shared_entry import SharedError
+from eos_kb.governance import GovernanceError, capture_proposal, load_proposal
+
+
+@pytest.fixture
+def env(tmp_path, monkeypatch):
+    write_profile(tmp_path, "work", ["reasoning_style", "communication_style"])
+    values = set_env(monkeypatch, tmp_path)
+    seed_cases(values, "work", {"CASE-1": "confirmed", "CASE-2": "confirmed", "CASE-3": "unconfirmed",
+                                "CASE-4": "self_confirmed"})
+    return values
+
+
+def check(env, block, profile="work"):
+    return validate_candidate(block, origin_profile=profile, environ=env)
+
+
+def refused(env, block, key):
+    with pytest.raises(SharedError) as raised:
+        check(env, block)
+    assert key in str(raised.value)
+
+
+def test_valid_block_is_normalised(env):
+    out = check(env, candidate(removed=["Zephyr", "Acme Corp", "Zephyr"], case_refs=["CASE-2", "CASE-1"]))
+    assert out["removed"] == ["Acme Corp", "Zephyr"] and out["case_refs"] == ["CASE-1", "CASE-2"]
+    assert out["origin_profile"] == "work" and out["support_count"] == 2
+
+
+def test_unknown_key_and_origin_profile_in_block_refused(env):
+    refused(env, candidate(origin_profile="personal"), "shared_candidate.origin_profile")
+    refused(env, candidate(extra=1), "shared_candidate.extra")
+
+
+def test_category_outside_allow_list(env):
+    refused(env, candidate(category="secrets"), "shared_candidate.category")
+
+
+def test_closed_layer_without_config(env, tmp_path):
+    with pytest.raises(SharedError):
+        check(env, candidate(), profile="nobody")
+
+
+@pytest.mark.parametrize("field", ["pattern", "applies_when", "not_applies_when", "example"])
+def test_every_sanitised_field_required(env, field):
+    block = candidate()
+    block["sanitised"] = {**block["sanitised"], field: "  "}
+    refused(env, block, f"shared_candidate.sanitised.{field}")
+    del block["sanitised"][field]
+    refused(env, block, f"shared_candidate.sanitised.{field}")
+
+
+def test_title_and_original_required(env):
+    refused(env, candidate(title=""), "shared_candidate.title")
+    refused(env, candidate(original=None), "shared_candidate.original")
+
+
+def test_removed_required_and_checked(env):
+    block = candidate()
+    del block["removed"]
+    refused(env, block, "shared_candidate.removed")
+    refused(env, candidate(removed=["ok", ""]), "shared_candidate.removed")
+
+
+def test_removed_term_still_present_refused(env):
+    block = candidate(removed=["judging"])
+    refused(env, block, "shared_candidate.sanitised.pattern")
+    refused(env, candidate(removed=["CHECK"]), "shared_candidate.title")
+
+
+def test_cases_need_two_confirmed(env):
+    refused(env, candidate(case_refs=["CASE-1"]), "shared_candidate.case_refs")
+    refused(env, candidate(case_refs=["CASE-1", "CASE-3"]), "shared_candidate.case_refs")
+    refused(env, candidate(case_refs=["CASE-1", "CASE-4"]), "shared_candidate.case_refs")
+    refused(env, candidate(case_refs=["CASE-1", "CASE-1"]), "shared_candidate.case_refs")
+    assert check(env, candidate(case_refs=["CASE-1", "CASE-2"]))["support_count"] == 2
+
+
+def test_cross_match_counts_as_one_case(env):
+    seed_match(env, "work", "M-1")
+    out = check(env, candidate(case_refs=["CASE-1"], cross_matches=["M-1", "M-1"]))
+    assert out["support_count"] == 2
+    refused(env, candidate(case_refs=["CASE-1"], cross_matches=["M-404"]), "shared_candidate.cross_matches")
+    refused(env, candidate(case_refs=[], cross_matches=["M-1"]), "shared_candidate.case_refs")
+
+
+def test_stated_needs_seed_claim_of_same_category(env):
+    claim = seed_claim(env, "work")
+    other = seed_claim(env, "work", "communication_style")
+    stated = {"basis": "stated", "case_refs": [], "claim_ids": [claim]}
+    assert check(env, candidate(**stated))["support_count"] == 1
+    refused(env, candidate(basis="stated", case_refs=[], claim_ids=[]), "shared_candidate.claim_ids")
+    refused(env, candidate(basis="stated", case_refs=[], claim_ids=[999]), "shared_candidate.claim_ids")
+    refused(env, candidate(basis="stated", case_refs=[], claim_ids=[other]), "shared_candidate.claim_ids")
+    refused(env, candidate(basis="stated", claim_ids=[claim]), "shared_candidate.case_refs")
+    refused(env, candidate(claim_ids=[claim]), "shared_candidate.claim_ids")
+
+
+def test_bad_basis(env):
+    refused(env, candidate(basis="guess"), "shared_candidate.basis")
+
+
+def test_propose_refuses_outside_allow_list_and_stores_nothing(env, tmp_path):
+    root = make_root(tmp_path)
+    make_session(root, "s1", "work")
+    bad = write_proposal(tmp_path / "p.yaml", candidate(category="secrets"))
+    with pytest.raises(GovernanceError) as raised:
+        capture_proposal(root, target="projects/demo/service.md", proposal_file=bad, session_id="s1")
+    assert raised.value.code == "governance.shared_candidate_invalid"
+    assert "shared_candidate.category" in raised.value.message
+    assert not list((root / ".eos" / "proposals").glob("*.json"))
+
+
+def test_propose_takes_origin_profile_from_session_and_stays_private(env, tmp_path):
+    root = make_root(tmp_path)
+    make_session(root, "s1", "work")
+    proposal = capture_proposal(root, target="projects/demo/service.md", session_id="s1",
+                                proposal_file=write_proposal(tmp_path / "p.yaml", candidate()))
+    assert load_proposal(root, proposal.proposal_id).shared_candidate["origin_profile"] == "work"
+    assert shared_files(tmp_path) == []
+
+
+def test_proposal_without_block_keeps_hash_and_payload(env, tmp_path):
+    root = make_root(tmp_path)
+    make_session(root, "s1", "work")
+    proposal = capture_proposal(root, target="projects/demo/service.md", session_id="s1",
+                                proposal_file=write_proposal(tmp_path / "p.yaml", None))
+    assert "shared_candidate" not in proposal.payload()
+    assert load_proposal(root, proposal.proposal_id) == proposal

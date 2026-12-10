@@ -53,8 +53,15 @@ class Proposal:
     proposed_result_hash: str
     proposal_hash: str
     session_id: str
+    shared_candidate: dict[str, Any] | None = None
 
     def payload(self) -> dict[str, Any]:
+        data = self._base_payload()
+        if self.shared_candidate is not None:
+            data["shared_candidate"] = self.shared_candidate
+        return data
+
+    def _base_payload(self) -> dict[str, Any]:
         return {
             "schema_version": 1,
             "proposal_id": self.proposal_id,
@@ -162,6 +169,7 @@ def _proposal_from_payload(payload: dict[str, Any]) -> Proposal:
             known_gaps=tuple(payload["known_gaps"]), suggested_freshness=dict(payload["suggested_freshness"]), conflicts=tuple(payload["conflicts"]),
             result_content=str(payload["result_content"]), state=ProposalState(payload["state"]), base_target_hash=payload["base_target_hash"],
             proposed_result_hash=str(payload["proposed_result_hash"]), session_id=str(payload["session_id"]), proposal_hash=str(stored_hash),
+            shared_candidate=dict(payload["shared_candidate"]) if payload.get("shared_candidate") is not None else None,
         )
     except (KeyError, TypeError, ValueError) as exc:
         raise GovernanceError("governance.proposal_invalid", "Stored proposal has an invalid shape.") from exc
@@ -216,8 +224,18 @@ def _repair_surrogates(value: Any) -> Any:
     return value
 
 
+def _validated_candidate(block: Any, *, origin_profile: str) -> dict[str, Any]:
+    from .comms.errors import CommsError
+    from .comms.shared_candidate import validate_candidate
+
+    try:
+        return validate_candidate(block, origin_profile=origin_profile)
+    except CommsError as exc:
+        raise GovernanceError("governance.shared_candidate_invalid", str(exc)) from exc
+
+
 def capture_proposal(root: Path, *, target: str, proposal_file: Path, session_id: str) -> Proposal:
-    _session(root, session_id)
+    session = _session(root, session_id)
     target_path = _safe_target(root, target)
     try:
         raw = proposal_file.read_bytes().decode("utf-8")
@@ -240,6 +258,9 @@ def capture_proposal(root: Path, *, target: str, proposal_file: Path, session_id
     required = ("summary", "evidence", "source_paths", "confidence", "known_gaps", "suggested_freshness", "conflicts", "result_content")
     if any(field not in source for field in required) or not isinstance(source["result_content"], str):
         raise GovernanceError("governance.proposal_invalid", "Proposal input is missing required fields.")
+    candidate = None
+    if source.get("shared_candidate") is not None:
+        candidate = _validated_candidate(source["shared_candidate"], origin_profile=str(session.get("profile") or ""))
     base = normalized_content_hash(target_path.read_text(encoding="utf-8")) if target_path.is_file() else None
     proposal = Proposal(
         proposal_id=str(uuid.uuid4()), target=target, summary=str(source["summary"]), evidence=tuple(source["evidence"]),
@@ -247,6 +268,7 @@ def capture_proposal(root: Path, *, target: str, proposal_file: Path, session_id
         suggested_freshness=dict(source["suggested_freshness"]), conflicts=tuple(source["conflicts"]), result_content=source["result_content"],
         state=ProposalState.READY_FOR_REVIEW, base_target_hash=base, proposed_result_hash=normalized_content_hash(source["result_content"]),
         proposal_hash="", session_id=session_id,
+        shared_candidate=candidate,
     )
     proposal = Proposal(**{**proposal.__dict__, "proposal_hash": _hash_payload(proposal.payload()), "session_id": session_id})
     path = _eos(root) / "proposals" / f"{proposal.proposal_id}.json"
@@ -296,7 +318,7 @@ def promote_proposal(
     source_root: Path | None = None,
     coverage_rules: Iterable[CoverageContract] = (),
 ) -> Proposal:
-    _session(root, session_id, lifecycle=True)
+    session = _session(root, session_id, lifecycle=True)
     try:
         gate = require_gate(root)
     except GateError as exc:
@@ -332,8 +354,45 @@ def promote_proposal(
             source_root=source_root,
             coverage_rules=tuple(coverage_rules),
         )
-        _transaction(root, files)
+        if proposal.shared_candidate is None:
+            _transaction(root, files)
+            return updated
+        shared_path, created = _publish_shared(root, proposal, session, reviewed_at)
+        try:
+            _transaction(root, files)
+        except BaseException:
+            if created:
+                from .comms.shared_publish import withdraw_entry
+
+                withdraw_entry(shared_path)
+            raise
         return updated
+
+
+def _publish_shared(root: Path, proposal: Proposal, session: dict[str, Any], reviewed_at: str) -> tuple[Path, bool]:
+    """Re-validate the candidate and write its sanitised entry to the shared root."""
+    from .comms.errors import CommsError
+    from .comms.shared_entry import SharedEntry, check_disjoint, make_slug, shared_root_path
+    from .comms.shared_publish import publish_entry
+
+    block = dict(proposal.shared_candidate or {})
+    origin = str(block.pop("origin_profile", ""))
+    block.pop("support_count", None)
+    if str(session.get("profile") or "") != origin:
+        raise GovernanceError("governance.shared_profile_mismatch", "The promoting session's profile is not the proposal's origin profile.")
+    checked = _validated_candidate(block, origin_profile=origin)
+    entry = SharedEntry(
+        category=checked["category"], slug=make_slug(checked["title"], proposal.proposal_id), title=checked["title"],
+        basis=checked["basis"], support_count=checked["support_count"], origin_profile=origin,
+        proposal_id=proposal.proposal_id, promoted_at=reviewed_at, **checked["sanitised"],
+    )
+    try:
+        shared_root = shared_root_path()
+        check_disjoint(shared_root, [root])
+        return publish_entry(shared_root, entry)
+    except CommsError as exc:
+        code = "governance.shared_conflict" if "governance conflict" in str(exc) else "governance.shared_candidate_invalid"
+        raise GovernanceError(code, str(exc)) from exc
 
 
 def _promotion_files(

@@ -31,6 +31,7 @@ PUBLIC_COMMANDS = (
     "bug",
     "migrate",
     "comms",
+    "shared",
 )
 
 NESTED_COMMANDS = {
@@ -41,7 +42,7 @@ NESTED_COMMANDS = {
         "pending", "card", "sitting", "status", "threads", "conversations", "labels", "label",
         "draft-record", "resolve", "thread-upsert", "triage-put", "card-put", "guess-put",
         "conversation-upsert", "cursor-put", "batch-preview", "urgent-preview", "notification-record",
-        "sync-skip",
+        "sync-skip", "seed-record", "seed-claims", "claim-evidence",
     ),
 }
 

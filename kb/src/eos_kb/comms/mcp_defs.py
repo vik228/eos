@@ -105,6 +105,16 @@ COMMS_TOOL_DEFINITIONS: list[dict[str, Any]] = [
           "Use unclear when it is not a clear match or contradiction.",
           {"guess_id": _I, "real_call": _S, "verdict": {"type": "string", "enum": ["match", "contradict", "unclear"]}},
           ("guess_id", "real_call", "verdict"), write=True),
-    _tool("comms_sitting_answer", "Record the user's answer to one sitting item (a guess or a rank sample).",
+    _tool("comms_sitting_answer", "Record the user's answer to one sitting item (a guess, a rank sample, or seen for a claim "
+          "contradiction).",
           {"item_id": _I, "value": _S}, ("item_id", "value"), write=True),
+    _tool("comms_seed_record", "Store one seed-interview answer in the user's own words as a stated claim. "
+          "The category must be on the shared allow list.",
+          {"category": _S, "question": _S, "statement": _S, "scope": _S}, ("category", "statement"), write=True),
+    _tool("comms_claim_evidence", "Add evidence to a claim: observed or contradicts, backed by a confirmed case. "
+          "A contradiction is queued for the user. Nothing resolves it.",
+          {"claim_id": _I, "relation": {"type": "string", "enum": ["observed", "contradicts"]},
+           "case_ref": _S, "note": _S}, ("claim_id", "relation", "case_ref"), write=True),
+    _tool("comms_seed_claims", "List seed claims with observed counts and open contradictions. Show "
+          "contradictions to the user; never resolve them.", {"category": _S}),
 ]
