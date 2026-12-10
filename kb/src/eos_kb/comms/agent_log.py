@@ -77,6 +77,7 @@ class _Collector:
         self.init_tools: list[str] = []
         self.mcp_servers: list[str] = []
         self.found_tools: list[str] = []
+        self.search_ids: set[str] = set()
 
     def claude_init(self, event: dict[str, Any]) -> None:
         if self.init_tools or self.mcp_servers:
@@ -87,6 +88,8 @@ class _Collector:
     def claude_assistant(self, event: dict[str, Any]) -> None:
         for block in _dict(event.get("message")).get("content") or []:
             if isinstance(block, dict) and block.get("type") == "tool_use":
+                if block.get("name") == "ToolSearch" and block.get("id"):
+                    self.search_ids.add(str(block["id"]))
                 self.calls.append(ToolCall(str(block.get("name", "")), _dict(block.get("input")),
                                            str(block.get("id") or "")))
 
@@ -98,6 +101,8 @@ class _Collector:
             if block.get("is_error") is True:
                 self.failed_ids.add(str(block.get("tool_use_id") or ""))
                 continue
+            if str(block.get("tool_use_id") or "") not in self.search_ids:
+                continue  # only a ToolSearch result says which tools are connected
             inner = block.get("content")
             for ref in inner if isinstance(inner, list) else []:
                 if isinstance(ref, dict) and ref.get("type") == "tool_reference" and ref.get("tool_name"):

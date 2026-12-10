@@ -70,7 +70,8 @@ keep their own entries.
 - `source_unavailable`: a run that exited cleanly but never had a tool its job
   `requires` (not in the Claude `init` tool list, not returned by a ToolSearch
   call, and never called without an error, for example the Slack connector was
-  still `pending`). A tool the agent had but did not call is not missing. No cursor moves,
+  still `pending`). A tool listed or returned counts as connected even if the
+  agent never called it or its calls failed. No cursor moves,
   the run uses no daily cap, nothing is retried now, and the next scheduled slot
   runs again. Exit code 0. A failed, timed-out or violated run keeps that status.
   The third `source_unavailable` run of a job in a row is recorded `failed`
