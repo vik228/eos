@@ -16,7 +16,7 @@ import threading
 import time
 import uuid
 from pathlib import Path
-from typing import Any
+from typing import Any, Mapping, Sequence
 
 ALLOWED_AGENTS_BY_PROFILE: dict[str, frozenset[str]] = {
     "work": frozenset({"claude", "codex"}),
@@ -188,10 +188,15 @@ def _build_agent_command(
     cwd: Path | None = None,
     model: str | None = None,
     skip_git_repo_check: bool = False,
+    extra_args: Sequence[str] = (),
+    added_env: Mapping[str, str] | None = None,
 ) -> tuple[list[str], dict[str, str], str]:
+    """The harness command for one run. `extra_args` go before the prompt; `added_env` joins the env."""
     _ensure_agent_allowed(profile, agent)
     root = _eos_root()
+    caller_env = dict(added_env or {})
     extra_env: dict[str, str] = {}
+    more = list(extra_args)
     model_clean = _normalize_model(model)
     model_args = ["--model", model_clean] if model_clean else []
     if agent == "claude":
@@ -207,6 +212,7 @@ def _build_agent_command(
                 "--resume",
                 session_id,
                 *model_args,
+                *more,
                 "-p",
                 prompt,
                 "--output-format",
@@ -221,13 +227,14 @@ def _build_agent_command(
                 "--session-id",
                 session_id,
                 *model_args,
+                *more,
                 "-p",
                 prompt,
                 "--output-format",
                 "stream-json",
                 "--verbose",
             ]
-        return cmd, extra_env, _resume_command(profile, agent, session_id)
+        return cmd, {**extra_env, **caller_env}, _resume_command(profile, agent, session_id)
 
     if agent == "codex":
         # Each profile runs its own harness (codex-work / codex-personal), and
@@ -239,10 +246,10 @@ def _build_agent_command(
             extra_env[f"CODEX_{profile.upper()}_DIR"] = str(cwd)
         skip_args = ["--skip-git-repo-check"] if skip_git_repo_check else []
         if resume:
-            cmd = [str(script), "exec", *skip_args, "resume", session_id, *model_args, "--json", prompt]
+            cmd = [str(script), "exec", *skip_args, "resume", session_id, *model_args, *more, "--json", prompt]
         else:
-            cmd = [str(script), "exec", *skip_args, *model_args, "--json", prompt]
-        return cmd, extra_env, _resume_command(profile, agent, session_id)
+            cmd = [str(script), "exec", *skip_args, *model_args, *more, "--json", prompt]
+        return cmd, {**extra_env, **caller_env}, _resume_command(profile, agent, session_id)
 
     if profile != "personal":
         raise RemoteAgentError(f"Agent '{agent}' is only allowed on the personal profile.")
@@ -893,6 +900,8 @@ def start_remote_agent(
     command_override: list[str] | None = None,
     model: str | None = None,
     skip_git_repo_check: bool = False,
+    extra_args: Sequence[str] = (),
+    extra_env: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
     agent_clean = (agent or "claude").strip().lower()
     _ensure_agent_allowed(profile, agent_clean)
@@ -939,6 +948,8 @@ def start_remote_agent(
             cwd=resolved_cwd,
             model=model_clean,
             skip_git_repo_check=skip_git_repo_check,
+            extra_args=extra_args,
+            added_env=extra_env,
         )
 
     explicit_tmux = (tmux_profile or "").strip()

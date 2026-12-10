@@ -11,7 +11,13 @@ Job: find direct mentions and DMs that need the user now.
 You may post at most one short urgent message, and only to the self channel named in the run context. Never post anywhere else. Never reply, react, approve or merge for the user.
 
 ## Tools
-Use the comms_* MCP tools. If the MCP is not connected, use `kb comms <verb> --json`. Never open the SQLite file.
+Use the comms_* MCP tools. If they are not in your tool list, search for them once with ToolSearch: it waits for servers that are still connecting. If they are still missing, use `kb comms <verb> --json` with the arguments as one single-quoted JSON object (`--args-json '{...}'`). Never open the SQLite file.
+
+## Required tools
+The run context lists `required_tools`. If one is not in your tool list, search for it once with ToolSearch. If it is still missing, the source is not connected: stop. Save nothing, move no cursor, post nothing, and say "source unavailable" in your reply. The runner records the run as `source_unavailable`, uses no cap for it and retries at the next slot.
+
+## Permalinks
+Build a permalink from the source's `workspace_url` in the run context: `<workspace_url>/archives/<conversation id>/p<message ts without the dot>`. For a reply inside a thread, add `?thread_ts=<root ts>&cid=<conversation id>`. Example: ts `1796917468.668409` in `C0TEST0101` gives `<workspace_url>/archives/C0TEST0101/p1796917468668409`. If the source has no `workspace_url`, leave the permalink out.
 
 ## Files
 Message text leaves you only through the comms tools, after their filter. Never write message text, digests or notes to a file, and never use the shell or a script to process message text. The only file you may write is the handoff file in your run directory. The runner checks this after the run: a file written anywhere else marks the run `violated`.

@@ -9,7 +9,7 @@ from zoneinfo import ZoneInfo
 from .store import iso, utc_now
 
 STATUSES = ("running", "ok", "partial", "failed", "violated", "timeout", "skipped_cap", "skipped_empty",
-            "skipped_locked", "skipped_offline", "not_built")
+            "skipped_locked", "skipped_offline", "not_built", "source_unavailable")
 
 
 def start_run(conn: sqlite3.Connection, job: str, harness: str | None, model: str | None, *,
@@ -74,12 +74,16 @@ def _parse(value: str) -> datetime:
 
 
 def runs_today(conn: sqlite3.Connection, agent: str, tz: str, now: datetime) -> int:
-    """Attempts that used this agent on the current local date in tz. Skipped rows do not count."""
+    """Attempts that used this agent on the current local date in tz.
+
+    Skipped rows and runs whose source never connected (`source_unavailable`) do not count.
+    """
     zone = ZoneInfo(tz)
     today = now.astimezone(zone).date()
     rows = conn.execute(
         "SELECT started_at FROM runs WHERE harness = ? AND started_at IS NOT NULL "
-        "AND COALESCE(status, '') NOT LIKE 'skipped%' AND COALESCE(status, '') != 'not_built'",
+        "AND COALESCE(status, '') NOT LIKE 'skipped%' "
+        "AND COALESCE(status, '') NOT IN ('not_built', 'source_unavailable')",
         (agent,),
     ).fetchall()
     return sum(1 for row in rows if _parse(row[0]).astimezone(zone).date() == today)

@@ -7,7 +7,7 @@ import shutil
 import subprocess
 import sys
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Mapping
 
@@ -22,6 +22,8 @@ class LaunchRequest:
     model: str | None
     timeout_seconds: float
     comms_run_id: int
+    extra_args: tuple[str, ...] = ()  # harness-specific, from comms.harness.launch_options
+    extra_env: dict[str, str] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -53,6 +55,7 @@ def make_default_launcher(environ: Mapping[str, str] | None = None) -> Launcher:
         meta = agents.start_remote_agent(
             request.profile, name=request.name, prompt=request.prompt, agent=request.agent,
             model=request.model, force_new=True, skip_git_repo_check=(request.agent == "codex"),
+            extra_args=request.extra_args, extra_env=request.extra_env,
         )
         run_id = str(meta["run_id"])
         run_dir = agents._runs_root(request.profile) / run_id
