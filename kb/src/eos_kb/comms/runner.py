@@ -260,9 +260,13 @@ def sync_coverage(conn: sqlite3.Connection, cfg: CommsConfig, run_id: int, start
 
 
 def _unavailable_streak(conn: sqlite3.Connection, job: str, run_id: int) -> int:
-    """How many of this job's latest finished runs before `run_id` were `source_unavailable`, in a row."""
+    """How many of this job's latest finished runs before `run_id` were `source_unavailable`, in a row.
+
+    Skipped rows (offline, locked, cap) launched nothing, so they neither count nor break the streak.
+    """
     streak = 0
     for row in conn.execute("SELECT status FROM runs WHERE job = ? AND id < ? AND status != 'running' "
+                            "AND status NOT LIKE 'skipped%' "
                             "ORDER BY id DESC LIMIT ?", (job, run_id, SOURCE_UNAVAILABLE_LIMIT)):
         if row[0] != "source_unavailable":
             break
@@ -316,11 +320,11 @@ def _attempt(conn: sqlite3.Connection, cfg: CommsConfig, job: JobConfig, profile
         if _unavailable_streak(conn, job.name, run_id) >= SOURCE_UNAVAILABLE_LIMIT - 1:
             status = "failed"
             notes.append(f"source unavailable {SOURCE_UNAVAILABLE_LIMIT} runs in a row")
-    if log.mcp_servers and not harness.remember_servers(cache, log.mcp_servers):
-        notes.append("could not save the MCP server list")
     elif status == "ok" and wall - mono > SLEEP_DRIFT_SECONDS:
         status = "failed"
         notes.append("system slept during run")
+    if log.mcp_servers and not harness.remember_servers(cache, log.mcp_servers):
+        notes.append("could not save the MCP server list")
     if status == "ok" and job.name == "sync":
         coverage = sync_coverage(conn, cfg, run_id, now)
         if coverage is not None:

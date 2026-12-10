@@ -220,3 +220,25 @@ def test_third_source_unavailable_in_a_row_is_failed(conn, env, tmp_path):
                                        launcher=fake, clock=Clock(), environ=env, online=lambda: True).status)
     assert statuses == ["source_unavailable", "source_unavailable", "failed"]
     assert "3 runs in a row" in rows(conn)[-1]["note"]
+
+
+def test_sleep_check_still_runs_when_the_server_cache_cannot_be_saved(conn, env, tmp_path, monkeypatch):
+    monkeypatch.setattr(harness, "remember_servers", lambda *a: False)
+    fake = FakeLauncher(tmp_path, {"log": with_init(init(READ), (READ, {}))})
+    result = runner.run_job("work", "sync", cfg=cfg_with(), conn=conn, now=NOW, launcher=fake,
+                            clock=Clock(wall_step=900.0, mono_step=5.0), environ=env, online=lambda: True)
+    assert result.status == "failed"
+    note = rows(conn)[0]["note"]
+    assert "system slept" in note and "could not save the MCP server list" in note
+
+
+def test_skipped_rows_do_not_break_the_unavailable_streak(conn, env, tmp_path):
+    head = init(servers=((SLACK, "pending"),))
+    statuses = []
+    for hour in range(3):
+        if hour:
+            ledger.record_outcome(conn, "sync", "skipped_offline", now=NOW + timedelta(hours=hour, minutes=-30))
+        fake = FakeLauncher(tmp_path, {"log": with_init(head)})
+        statuses.append(runner.run_job("work", "sync", cfg=cfg_with(), conn=conn, now=NOW + timedelta(hours=hour),
+                                       launcher=fake, clock=Clock(), environ=env, online=lambda: True).status)
+    assert statuses[-1] == "failed"
