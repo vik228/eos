@@ -307,7 +307,17 @@ profile it came from.
   proposal queue (`.eos/proposals/`), which no MCP tool reads, until you review
   and promote it. Promote writes `result_content` to the origin KB and the
   sanitised entry to the shared root; if the origin write fails the entry is
-  removed. The promoting session must belong to the origin profile.
+  removed. The promoting session must belong to the origin profile, and the
+  origin profile is the one whose knowledge root the proposal lives in
+  (`EOS_WORK_KNOWLEDGE_ROOT` or `EOS_PERSONAL_KNOWLEDGE_ROOT`); a candidate in
+  any other KB is refused. `title`, `applies_when` and `not_applies_when` must
+  be single lines.
+- **You at a terminal.** Accepting and promoting a shared candidate needs you
+  at a terminal: no agent session (an agent marker in the environment refuses)
+  and a TTY on stdin and stdout. Rejecting is open to anyone. This guards
+  against agents acting through EOS tools; it is not an OS boundary, because a
+  local process running as the same user can still write the shared root
+  directly.
 
 ```yaml
 shared_candidate:
@@ -322,7 +332,7 @@ shared_candidate:
   removed: ["<each name, repo, product or client you removed>"]   # none may remain in the sanitised text
   basis: cases                         # cases | stated
   case_refs: [case-a, case-b]          # confirmed cases only; one topic is one case
-  cross_matches: []                    # match ids from `kb shared match`, one case each
+  cross_matches: []                    # match ids from `kb shared match`, one case each; same category, confirmed case
   # basis: stated -> claim_ids: [1, 2]  (seed interview answers of the same category)
 ```
 
@@ -333,7 +343,10 @@ A `cases` candidate needs two or more confirmed cases (`case_index.confirmation
 - **Cross-side matching.** `kb shared match <profile-a> <profile-b>` runs only
   at your own terminal: it refuses without a TTY and inside an agent session.
   It prints both sides' observations that are allow-listed and linked to at
-  least one confirmed case (`observation_cases`) and records the pairs you mark (`--pair A3:B1`, or typed in). Each
+  least one confirmed case (`observation_cases`) and records the pairs you
+  mark (`--pair A12:B7`, or typed in). Labels are
+  `A<observation id>` and `B<observation id>`, not list positions, so a pair
+  given after the lists changed cannot pair a different observation. Each
   side stores the match id and the other profile's name, never the other
   side's text. It is not an MCP tool or a `kb comms` verb. `comms_status`
   shows `cross_side_match` when a match is due, and a batch with cards carries

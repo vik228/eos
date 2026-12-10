@@ -34,7 +34,9 @@ def write_profile(tmp_path: Path, profile: str, allow: list[str]) -> None:
 def set_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> dict[str, str]:
     values = {"HOME": str(tmp_path / "home"), "EOS_ROOT": str(WORKTREE), "EOS_PROFILE_ROOT": str(tmp_path / "profiles"),
               "EOS_COMMS_STATE_ROOT": str(tmp_path / "cstate"), "EOS_SHARED_KNOWLEDGE_ROOT": str(tmp_path / "shared"),
-              "EOS_KB_STATE_ROOT": str(tmp_path / "state")}
+              "EOS_KB_STATE_ROOT": str(tmp_path / "state"),
+              "EOS_WORK_KNOWLEDGE_ROOT": str(tmp_path / "knowledge"),
+              "EOS_PERSONAL_KNOWLEDGE_ROOT": str(tmp_path / "personal-kb")}
     for key, value in values.items():
         monkeypatch.setenv(key, value)
     return values
@@ -62,9 +64,14 @@ def seed_cases(env: dict[str, str], profile: str, confirmations: dict[str, str])
     conn.close()
 
 
-def seed_match(env: dict[str, str], profile: str, match_id: str) -> None:
+def seed_match(env: dict[str, str], profile: str, match_id: str, category: str = "reasoning_style",
+               confirmed: bool = True) -> None:
     conn = open_store(profile, env)
-    cur = conn.execute("INSERT INTO observations(text, category, count) VALUES ('synthetic', 'reasoning_style', 1)")
+    case_ref = f"MCASE-{match_id}"
+    conn.execute("INSERT INTO case_index(case_id, confirmation) VALUES (?, ?)",
+                 (case_ref, "confirmed" if confirmed else "unconfirmed"))
+    cur = conn.execute("INSERT INTO observations(text, category, case_ref, count) VALUES ('synthetic', ?, ?, 1)",
+                       (category, case_ref))
     conn.execute("INSERT INTO observation_matches(match_id, observation_id, other_profile, matched_at) VALUES (?, ?, 'other', ?)",
                  (match_id, cur.lastrowid, NOW))
     conn.commit()
@@ -109,3 +116,11 @@ def write_proposal(path: Path, block: object | None, result: str = RESULT) -> Pa
 def shared_files(tmp_path: Path) -> list[Path]:
     root = tmp_path / "shared"
     return sorted(p for p in root.rglob("*") if p.is_file()) if root.exists() else []
+
+
+def be_human(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Pretend the user is at a terminal with no agent marker set."""
+    from eos_kb.comms import human_gate
+    monkeypatch.setattr(human_gate, "is_interactive", lambda: True)
+    for name in human_gate.AGENT_MARKERS:
+        monkeypatch.delenv(name, raising=False)

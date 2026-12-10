@@ -57,7 +57,7 @@ def _ints(block: Mapping[str, Any], name: str) -> list[int]:
     return sorted(set(items))
 
 
-def _count_case_support(conn: sqlite3.Connection, refs: list[str], matches: list[str]) -> int:
+def _count_case_support(conn: sqlite3.Connection, refs: list[str], matches: list[str], category: str) -> int:
     confirmed = confirmed_case_ids(conn, refs)
     missing = [ref for ref in refs if ref not in confirmed]
     if missing:
@@ -65,11 +65,19 @@ def _count_case_support(conn: sqlite3.Connection, refs: list[str], matches: list
     known: set[str] = set()
     if matches:
         marks = ",".join("?" for _ in matches)
-        known = {str(r[0]) for r in conn.execute(
-            f"SELECT match_id FROM observation_matches WHERE match_id IN ({marks})", matches)}
-    unknown = [match for match in matches if match not in known]
-    if unknown:
-        raise _fail(f"{KEY}.cross_matches", f"unknown match ids: {', '.join(unknown)}")
+        rows = conn.execute(
+            "SELECT m.match_id, o.category, o.case_ref FROM observation_matches m "
+            f"JOIN observations o ON o.id = m.observation_id WHERE m.match_id IN ({marks})", matches).fetchall()
+        backed = confirmed_case_ids(conn, [r[2] for r in rows if r[2]])
+        known = {str(r[0]) for r in rows}
+        unknown = [match for match in matches if match not in known]
+        if unknown:
+            raise _fail(f"{KEY}.cross_matches", f"unknown match ids: {', '.join(unknown)}")
+        bad = [str(r[0]) for r in rows if r[1] != category or r[2] not in backed]
+        if bad:
+            raise _fail(f"{KEY}.cross_matches",
+                        f"matches whose observation is not in category '{category}' or not backed by a "
+                        f"confirmed case: {', '.join(bad)}")
     return len(confirmed) + len(known)
 
 
@@ -102,6 +110,10 @@ def validate_candidate(block: Any, *, origin_profile: str, environ: Mapping[str,
         if name not in SANITISED_FIELDS:
             raise _fail(f"{KEY}.sanitised.{name}", "is not a known key")
     sanitised = {name: _text(raw, name, f"{KEY}.sanitised.{name}") for name in SANITISED_FIELDS}
+    for path, value in ((f"{KEY}.title", title), (f"{KEY}.sanitised.applies_when", sanitised["applies_when"]),
+                        (f"{KEY}.sanitised.not_applies_when", sanitised["not_applies_when"])):
+        if "\n" in value or "\r" in value:
+            raise _fail(path, "must be a single line")
     removed = _strings(block, "removed", required=True)
     fields = {"title": title, **{f"sanitised.{n}": v for n, v in sanitised.items()}}
     for term in removed:
@@ -122,7 +134,7 @@ def validate_candidate(block: Any, *, origin_profile: str, environ: Mapping[str,
     db = open_store(origin_profile, environ) if own else conn
     try:
         if basis == "cases":
-            support = _count_case_support(db, refs, matches)
+            support = _count_case_support(db, refs, matches, category)
             if support < MIN_CASE_SUPPORT:
                 raise _fail(f"{KEY}.case_refs",
                             f"needs at least {MIN_CASE_SUPPORT} confirmed cases or cross matches, found {support}")

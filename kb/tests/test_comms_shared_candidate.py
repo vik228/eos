@@ -138,3 +138,58 @@ def test_proposal_without_block_keeps_hash_and_payload(env, tmp_path):
                                 proposal_file=write_proposal(tmp_path / "p.yaml", None))
     assert "shared_candidate" not in proposal.payload()
     assert load_proposal(root, proposal.proposal_id) == proposal
+
+
+def test_cross_match_other_category_refused(env):
+    seed_match(env, "work", "M-2", category="communication_style")
+    refused(env, candidate(case_refs=["CASE-1"], cross_matches=["M-2"]), "shared_candidate.cross_matches")
+
+
+def test_cross_match_unconfirmed_case_refused(env):
+    seed_match(env, "work", "M-3", confirmed=False)
+    refused(env, candidate(case_refs=["CASE-1"], cross_matches=["M-3"]), "shared_candidate.cross_matches")
+
+
+@pytest.mark.parametrize("field", ["title", "applies_when", "not_applies_when"])
+@pytest.mark.parametrize("newline", ["\n", "\r"])
+def test_single_line_fields_refuse_line_breaks(env, field, newline):
+    block = candidate()
+    if field == "title":
+        block["title"] = f"Check{newline}base rate"
+        key = "shared_candidate.title"
+    else:
+        block["sanitised"] = {**block["sanitised"], field: f"first{newline}second"}
+        key = f"shared_candidate.sanitised.{field}"
+    refused(env, block, key)
+
+
+def test_session_profile_must_own_the_root_at_capture(env, tmp_path):
+    root = make_root(tmp_path)
+    make_session(root, "s-personal", "personal")
+    with pytest.raises(GovernanceError) as raised:
+        capture_proposal(root, target="projects/demo/service.md", session_id="s-personal",
+                         proposal_file=write_proposal(tmp_path / "p.yaml", candidate()))
+    assert raised.value.code == "governance.shared_profile_mismatch"
+    assert not list((root / ".eos" / "proposals").glob("*.json"))
+
+
+def test_unknown_root_refused_at_capture(env, tmp_path):
+    root = make_root(tmp_path, "elsewhere")
+    make_session(root, "s1", "work")
+    with pytest.raises(GovernanceError) as raised:
+        capture_proposal(root, target="projects/demo/service.md", session_id="s1",
+                         proposal_file=write_proposal(tmp_path / "p.yaml", candidate()))
+    assert raised.value.code == "governance.shared_candidate_invalid"
+
+
+def test_profile_for_root_uses_env_roots_and_defaults(tmp_path):
+    from eos_kb.comms.shared_entry import profile_for_root
+    home = tmp_path / "h"
+    (home / "work" / "knowledge").mkdir(parents=True)
+    (home / "personal" / "knowledge").mkdir(parents=True)
+    environ = {"HOME": str(home)}
+    assert profile_for_root(home / "work" / "knowledge", environ) == "work"
+    assert profile_for_root(home / "personal" / "knowledge", environ) == "personal"
+    assert profile_for_root(tmp_path / "x", {**environ, "EOS_PERSONAL_KNOWLEDGE_ROOT": str(tmp_path / "x")}) == "personal"
+    with pytest.raises(SharedError):
+        profile_for_root(tmp_path / "other", environ)

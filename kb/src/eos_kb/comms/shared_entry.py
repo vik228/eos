@@ -88,6 +88,26 @@ def check_disjoint(shared_root: Path, kb_roots: Iterable[Path]) -> None:
             raise SharedError(f"shared_root: {shared} overlaps the knowledge root {kb}", "shared_root")
 
 
+def profile_roots(environ: Mapping[str, str] | None = None) -> dict[str, Path]:
+    """The two profile KB roots, resolved like `mcp_server.load_config_from_env` does."""
+    env = _env(environ)
+    home = Path(env.get("HOME", str(Path.home())))
+    return {
+        "work": Path(env.get("EOS_WORK_KNOWLEDGE_ROOT", str(home / "work/knowledge"))).expanduser().resolve(),
+        "personal": Path(env.get("EOS_PERSONAL_KNOWLEDGE_ROOT", str(home / "personal/knowledge"))).expanduser().resolve(),
+    }
+
+
+def profile_for_root(root: Path, environ: Mapping[str, str] | None = None) -> str:
+    """The profile whose KB root is `root`. A KB that is not a known profile root cannot hold shared candidates."""
+    resolved = Path(root).expanduser().resolve()
+    for profile, known in profile_roots(environ).items():
+        if known == resolved:
+            return profile
+    raise SharedError(f"shared candidates are refused in {resolved}: it is not a known profile knowledge root",
+                      "shared_root")
+
+
 def allow_list_for(profile: str, environ: Mapping[str, str] | None = None) -> tuple[str, ...]:
     """The profile's `shared.allow_list`. No comms config means the shared layer is closed for it."""
     try:

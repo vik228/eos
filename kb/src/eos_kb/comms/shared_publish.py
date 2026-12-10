@@ -11,7 +11,7 @@ import os
 import tempfile
 from pathlib import Path
 
-from .shared_entry import SharedEntry, SharedError, entry_path, render_entry
+from .shared_entry import SharedEntry, SharedError, entry_path, parse_entry, render_entry
 
 
 def _checked_target(shared_root: Path, entry: SharedEntry) -> Path:
@@ -30,7 +30,15 @@ def _checked_target(shared_root: Path, entry: SharedEntry) -> Path:
 def publish_entry(shared_root: Path, entry: SharedEntry) -> tuple[Path, bool]:
     """Write the entry. Returns (path, created). Identical existing file -> created False."""
     target = _checked_target(shared_root, entry)
-    data = render_entry(entry).encode("utf-8")
+    text = render_entry(entry)
+    try:
+        round_trips = parse_entry(text, category=entry.category, slug=entry.slug) == entry
+    except SharedError:
+        round_trips = False
+    if not round_trips:
+        raise SharedError("entry: does not survive a write and read back (check for line breaks in single-line fields)",
+                          "entry")
+    data = text.encode("utf-8")
     if target.exists():
         if target.read_bytes() == data:
             return target, False

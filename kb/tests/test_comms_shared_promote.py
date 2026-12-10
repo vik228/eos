@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import json
+
 import pytest
 
 from comms_shared_support import (RESULT, TARGET, candidate, make_root, make_session, seed_cases, set_env,
-                                  shared_files, write_profile, write_proposal)
+                                  shared_files, write_profile, write_proposal, be_human)
 from eos_kb import governance
 from eos_kb.comms.shared_entry import SharedEntry, parse_entry, render_entry
 from eos_kb.comms.shared_publish import publish_entry, withdraw_entry
@@ -16,6 +18,7 @@ from eos_kb.governance import (GovernanceError, ProposalState, capture_proposal,
 
 @pytest.fixture
 def setup(tmp_path, monkeypatch):
+    be_human(monkeypatch)
     write_profile(tmp_path, "work", ["reasoning_style"])
     env = set_env(monkeypatch, tmp_path)
     seed_cases(env, "work", {"CASE-1": "confirmed", "CASE-2": "confirmed"})
@@ -183,3 +186,123 @@ def test_publish_refuses_symlinks(tmp_path):
     with pytest.raises(SharedError):
         publish_entry(root, entry())
     assert list(outside.iterdir()) == []
+
+
+def test_personal_session_on_work_root_refused_at_promote(setup):
+    tmp_path, root, _ = setup
+    proposal = propose(tmp_path, root)
+    accept(root, proposal)
+    make_session(root, "s-personal", "personal")
+    with pytest.raises(GovernanceError) as raised:
+        promote_proposal(root, proposal.proposal_id, session_id="s-personal")
+    assert raised.value.code == "governance.shared_profile_mismatch"
+    assert shared_files(tmp_path) == []
+
+
+def test_shared_root_overlapping_other_profile_root_refused(setup, monkeypatch):
+    tmp_path, root, env = setup
+    proposal = propose(tmp_path, root)
+    accept(root, proposal)
+    monkeypatch.setenv("EOS_SHARED_KNOWLEDGE_ROOT", str(tmp_path / "personal-kb" / "shared"))
+    with pytest.raises(GovernanceError):
+        promote_proposal(root, proposal.proposal_id, session_id="s1")
+    assert not (tmp_path / "personal-kb").exists() or not list((tmp_path / "personal-kb").rglob("*.md"))
+    assert not (root / TARGET).exists()
+
+
+def test_retry_after_crash_finds_identical_file(setup, monkeypatch):
+    """A crash after the shared write but before the origin write leaves the entry; the retry continues."""
+    tmp_path, root, _ = setup
+    proposal = propose(tmp_path, root)
+    accept(root, proposal)
+    # Simulate a crash that skips cleanup: publish first, exactly as promote would, then promote.
+    loaded = load_proposal(root, proposal.proposal_id)
+    approval = governance._approved(root, loaded)
+    entry_ = SharedEntry(
+        category="reasoning_style", slug=governance_slug(proposal), title=loaded.shared_candidate["title"],
+        basis="cases", support_count=2, origin_profile="work", proposal_id=proposal.proposal_id,
+        promoted_at=approval["timestamp"], **loaded.shared_candidate["sanitised"])
+    publish_entry(tmp_path / "shared", entry_)
+    (path,) = shared_files(tmp_path)
+    before = path.read_bytes()
+    assert promote_proposal(root, proposal.proposal_id, session_id="s1").state is ProposalState.PROMOTED
+    assert path.read_bytes() == before and shared_files(tmp_path) == [path]
+    assert (root / TARGET).read_text(encoding="utf-8") == RESULT
+
+
+def test_promoted_at_is_the_approval_timestamp(setup):
+    tmp_path, root, _ = setup
+    proposal = propose(tmp_path, root)
+    accept(root, proposal)
+    approval = json.loads((root / ".eos" / "approvals.jsonl").read_text().splitlines()[-1])
+    promote_proposal(root, proposal.proposal_id, session_id="s1")
+    (path,) = shared_files(tmp_path)
+    assert parse_entry(path.read_text(encoding="utf-8"), category=path.parent.name, slug=path.stem).promoted_at \
+        == approval["timestamp"]
+
+
+def test_publish_refuses_line_breaks_in_single_line_fields(tmp_path):
+    root = tmp_path / "shared"
+    for field in ("title", "applies_when", "not_applies_when"):
+        with pytest.raises(SharedError):
+            publish_entry(root, entry(**{field: "one\ntwo"}))
+    assert not root.exists() or not [p for p in root.rglob("*") if p.is_file()]
+
+
+def agent_marker_env(monkeypatch, name="CLAUDECODE"):
+    monkeypatch.setenv(name, "1")
+
+
+def test_agent_marker_refuses_review_accept_and_promote(setup, monkeypatch):
+    tmp_path, root, _ = setup
+    proposal = propose(tmp_path, root)
+    agent_marker_env(monkeypatch)
+    with pytest.raises(GovernanceError) as raised:
+        accept(root, proposal)
+    assert raised.value.code == "governance.human_required"
+    assert load_proposal(root, proposal.proposal_id).state is ProposalState.READY_FOR_REVIEW
+    monkeypatch.delenv("CLAUDECODE")
+    accept(root, proposal)
+    agent_marker_env(monkeypatch, "CODEX_SANDBOX")
+    with pytest.raises(GovernanceError) as raised:
+        promote_proposal(root, proposal.proposal_id, session_id="s1")
+    assert raised.value.code == "governance.human_required"
+    assert shared_files(tmp_path) == [] and not (root / TARGET).exists()
+
+
+def test_no_tty_refuses_review_accept_and_promote(setup, monkeypatch):
+    from eos_kb.comms import human_gate
+    tmp_path, root, _ = setup
+    proposal = propose(tmp_path, root)
+    monkeypatch.setattr(human_gate, "is_interactive", lambda: False)
+    with pytest.raises(GovernanceError) as raised:
+        accept(root, proposal)
+    assert raised.value.code == "governance.human_required"
+    monkeypatch.setattr(human_gate, "is_interactive", lambda: True)
+    accept(root, proposal)
+    monkeypatch.setattr(human_gate, "is_interactive", lambda: False)
+    with pytest.raises(GovernanceError) as raised:
+        promote_proposal(root, proposal.proposal_id, session_id="s1")
+    assert raised.value.code == "governance.human_required"
+    assert shared_files(tmp_path) == []
+
+
+def test_rejecting_a_candidate_is_allowed_without_a_human(setup, monkeypatch):
+    from eos_kb.comms import human_gate
+    tmp_path, root, _ = setup
+    proposal = propose(tmp_path, root)
+    monkeypatch.setattr(human_gate, "is_interactive", lambda: False)
+    agent_marker_env(monkeypatch)
+    review_proposal(root, proposal.proposal_id, actor="tester", session_id="s1", decision="rejected")
+    assert load_proposal(root, proposal.proposal_id).state is ProposalState.REJECTED
+
+
+def test_plain_proposal_unaffected_by_the_human_gate(setup, monkeypatch):
+    from eos_kb.comms import human_gate
+    tmp_path, root, _ = setup
+    plain = capture_proposal(root, target=TARGET, session_id="s1", proposal_file=write_proposal(tmp_path / "q.yaml", None))
+    monkeypatch.setattr(human_gate, "is_interactive", lambda: False)
+    agent_marker_env(monkeypatch)
+    accept(root, plain)
+    assert promote_proposal(root, plain.proposal_id, session_id="s1").state is ProposalState.PROMOTED
+    assert shared_files(tmp_path) == []

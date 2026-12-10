@@ -16,7 +16,9 @@ from eos_kb.comms.errors import CommsError
 from eos_kb.comms.kbcli import VERBS
 from eos_kb.comms.mcp_defs import COMMS_TOOL_DEFINITIONS
 from eos_kb.comms.shared_due import match_due
-from eos_kb.comms.shared_match import AGENT_MARKERS, run_match
+from eos_kb.comms import human_gate
+from eos_kb.comms.human_gate import AGENT_MARKERS
+from eos_kb.comms.shared_match import run_match
 from eos_kb.comms.store import iso, open_store
 from eos_kb.comms.tools import TOOL_FUNCTIONS
 
@@ -56,7 +58,7 @@ def seeded(two):
 
 @pytest.fixture
 def tty(monkeypatch):
-    monkeypatch.setattr(shared_match, "is_interactive", lambda: True)
+    monkeypatch.setattr(human_gate, "is_interactive", lambda: True)
     for name in AGENT_MARKERS:
         monkeypatch.delenv(name, raising=False)
 
@@ -70,7 +72,7 @@ def rows(profile, env, sql):
 
 
 def test_refuses_without_tty(seeded, monkeypatch):
-    monkeypatch.setattr(shared_match, "is_interactive", lambda: False)
+    monkeypatch.setattr(human_gate, "is_interactive", lambda: False)
     with pytest.raises(CommsError) as exc:
         run_match("work", "personal", ["A1 B1"], environ=seeded)
     assert exc.value.key == "tty"
@@ -78,7 +80,7 @@ def test_refuses_without_tty(seeded, monkeypatch):
 
 
 def test_default_is_interactive_check_false_under_pytest_capture(seeded):
-    assert shared_match.is_interactive() is False
+    assert human_gate.is_interactive() is False
 
 
 @pytest.mark.parametrize("marker", AGENT_MARKERS)
@@ -165,7 +167,7 @@ def test_cli_main(seeded, tty, monkeypatch, capsys):
     assert "match id" in capsys.readouterr().out
     assert main(["shared", "match", "work", "work", "--pair", "A1:B1"]) != 0
     assert "must differ" in capsys.readouterr().err
-    monkeypatch.setattr(shared_match, "is_interactive", lambda: False)
+    monkeypatch.setattr(human_gate, "is_interactive", lambda: False)
     assert main(["--json", "shared", "match", "work", "personal"]) != 0
     assert json.loads(capsys.readouterr().err)["error"]["code"] == "shared.error"
 
@@ -255,3 +257,23 @@ def test_due_is_time_zone_independent(env, conn, monkeypatch):
         results.append(due(conn, env, datetime(2026, 12, 9, 20, 30, tzinfo=timezone.utc)))
     time.tzset()
     assert results[0] == results[1] and results[0]["due"] is True
+
+
+def test_labels_are_observation_ids_not_positions(seeded, tty):
+    db = open_store("work", seeded)
+    obs(db, "WORK-LATE", "reasoning_style", "CA2", first="2026-12-02T00:00:00Z")
+    late_id = db.execute("SELECT id FROM observations WHERE text='WORK-LATE'").fetchone()[0]
+    db.close()
+    left = shared_match.side_items("work", "A", seeded)
+    assert [i.label for i in left] == ["A1", "A2", f"A{late_id}"]
+    # a list that shrank (first observation no longer eligible) keeps the other labels the same
+    db = open_store("work", seeded)
+    db.execute("UPDATE case_index SET confirmation='unconfirmed' WHERE case_id='CA1'")
+    db.commit()
+    db.close()
+    assert [i.label for i in shared_match.side_items("work", "A", seeded)] == ["A2", f"A{late_id}"]
+    with pytest.raises(CommsError):  # A1 is gone; it must not silently mean another observation
+        run_match("work", "personal", ["A1 B1"], environ=seeded, now=NOW)
+    out = run_match("work", "personal", [f"A{late_id} B1"], environ=seeded, now=NOW)
+    assert out["pairs"] == 1
+    assert rows("work", seeded, "SELECT observation_id FROM observation_matches") == [(late_id,)]

@@ -1003,7 +1003,7 @@ def _configure_nested_grammar(
     elif family == "shared":
         parser.add_argument("profile_a")
         parser.add_argument("profile_b")
-        parser.add_argument("--pair", action="append", help="matched pair such as A3:B1; repeatable")
+        parser.add_argument("--pair", action="append", help="matched pair such as A12:B7 (A or B plus the observation id); repeatable")
 
 
 def build_parser() -> KbArgumentParser:

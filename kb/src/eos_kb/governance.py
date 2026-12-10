@@ -234,6 +234,31 @@ def _validated_candidate(block: Any, *, origin_profile: str) -> dict[str, Any]:
         raise GovernanceError("governance.shared_candidate_invalid", str(exc)) from exc
 
 
+def _origin_profile(root: Path, session: dict[str, Any]) -> str:
+    """The profile that owns `root`. The session must be that profile's, or the candidate is refused."""
+    from .comms.errors import CommsError
+    from .comms.shared_entry import profile_for_root
+
+    try:
+        profile = profile_for_root(root)
+    except CommsError as exc:
+        raise GovernanceError("governance.shared_candidate_invalid", str(exc)) from exc
+    if str(session.get("profile") or "") != profile:
+        raise GovernanceError("governance.shared_profile_mismatch",
+                              f"The session's profile is not '{profile}', the profile that owns this knowledge root.")
+    return profile
+
+
+def _require_human(action: str) -> None:
+    from .comms.errors import CommsError
+    from .comms.human_gate import require_human
+
+    try:
+        require_human(action)
+    except CommsError as exc:
+        raise GovernanceError("governance.human_required", str(exc)) from exc
+
+
 def capture_proposal(root: Path, *, target: str, proposal_file: Path, session_id: str) -> Proposal:
     session = _session(root, session_id)
     target_path = _safe_target(root, target)
@@ -260,7 +285,7 @@ def capture_proposal(root: Path, *, target: str, proposal_file: Path, session_id
         raise GovernanceError("governance.proposal_invalid", "Proposal input is missing required fields.")
     candidate = None
     if source.get("shared_candidate") is not None:
-        candidate = _validated_candidate(source["shared_candidate"], origin_profile=str(session.get("profile") or ""))
+        candidate = _validated_candidate(source["shared_candidate"], origin_profile=_origin_profile(root, session))
     base = normalized_content_hash(target_path.read_text(encoding="utf-8")) if target_path.is_file() else None
     proposal = Proposal(
         proposal_id=str(uuid.uuid4()), target=target, summary=str(source["summary"]), evidence=tuple(source["evidence"]),
@@ -293,6 +318,8 @@ def review_proposal(root: Path, proposal_id: str, *, actor: str, session_id: str
     with writer_lock(_eos(root)):
         proposal = load_proposal(root, proposal_id)
         target_state = ProposalState(decision)
+        if proposal.shared_candidate is not None and target_state is ProposalState.ACCEPTED:
+            _require_human("accepting a shared candidate")
         transition(proposal.state, target_state)
         approval = {"schema_version": 1, "proposal_id": proposal.proposal_id, "actor": actor, "timestamp": datetime.now(timezone.utc).isoformat(), "proposal_hash": proposal.proposal_hash, "base_target_hash": proposal.base_target_hash, "proposed_result_hash": proposal.proposed_result_hash, "decision": decision, "session_id": session_id}
         updated = Proposal(**{**proposal.__dict__, "state": target_state})
@@ -325,9 +352,11 @@ def promote_proposal(
         raise GovernanceError(exc.code, str(exc)) from exc
     with writer_lock(_eos(root)), writer_lock(state_directory(root)):
         proposal = load_proposal(root, proposal_id)
+        if proposal.shared_candidate is not None:
+            _require_human("promoting a shared candidate")
         if proposal.state is not ProposalState.ACCEPTED:
             raise GovernanceError("governance.proposal_not_accepted", "Only accepted proposals may be promoted.")
-        _approved(root, proposal)
+        approval = _approved(root, proposal)
         normalized = _normalize_target(root, proposal.target)
         target = _safe_target(root, proposal.target)
         live = normalized_content_hash(target.read_text(encoding="utf-8")) if target.is_file() else None
@@ -357,7 +386,7 @@ def promote_proposal(
         if proposal.shared_candidate is None:
             _transaction(root, files)
             return updated
-        shared_path, created = _publish_shared(root, proposal, session, reviewed_at)
+        shared_path, created = _publish_shared(root, proposal, session, str(approval["timestamp"]))
         try:
             _transaction(root, files)
         except BaseException:
@@ -369,26 +398,29 @@ def promote_proposal(
         return updated
 
 
-def _publish_shared(root: Path, proposal: Proposal, session: dict[str, Any], reviewed_at: str) -> tuple[Path, bool]:
-    """Re-validate the candidate and write its sanitised entry to the shared root."""
+def _publish_shared(root: Path, proposal: Proposal, session: dict[str, Any], promoted_at: str) -> tuple[Path, bool]:
+    """Re-validate the candidate and write its sanitised entry to the shared root.
+
+    `promoted_at` is the accepted approval's timestamp, so a retry after a crash writes an identical file.
+    """
     from .comms.errors import CommsError
-    from .comms.shared_entry import SharedEntry, check_disjoint, make_slug, shared_root_path
+    from .comms.shared_entry import SharedEntry, check_disjoint, make_slug, profile_roots, shared_root_path
     from .comms.shared_publish import publish_entry
 
     block = dict(proposal.shared_candidate or {})
     origin = str(block.pop("origin_profile", ""))
     block.pop("support_count", None)
-    if str(session.get("profile") or "") != origin:
+    if _origin_profile(root, session) != origin:
         raise GovernanceError("governance.shared_profile_mismatch", "The promoting session's profile is not the proposal's origin profile.")
     checked = _validated_candidate(block, origin_profile=origin)
     entry = SharedEntry(
         category=checked["category"], slug=make_slug(checked["title"], proposal.proposal_id), title=checked["title"],
         basis=checked["basis"], support_count=checked["support_count"], origin_profile=origin,
-        proposal_id=proposal.proposal_id, promoted_at=reviewed_at, **checked["sanitised"],
+        proposal_id=proposal.proposal_id, promoted_at=promoted_at, **checked["sanitised"],
     )
     try:
         shared_root = shared_root_path()
-        check_disjoint(shared_root, [root])
+        check_disjoint(shared_root, [root, *profile_roots().values()])
         return publish_entry(shared_root, entry)
     except CommsError as exc:
         code = "governance.shared_conflict" if "governance conflict" in str(exc) else "governance.shared_candidate_invalid"
