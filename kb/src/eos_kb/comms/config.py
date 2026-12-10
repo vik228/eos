@@ -29,6 +29,8 @@ _DAYS = "mon|tue|wed|thu|fri|sat|sun"
 _EVERY_RE = re.compile(r"^every (\d+)m$")
 _TIME_RE = re.compile(r"^([01]\d|2[0-3]):[0-5]\d$")
 _WEEKLY_RE = re.compile(rf"^weekly(?: ({_DAYS}) ([01]\d|2[0-3]):[0-5]\d)?$")
+_URL_RE = re.compile(r"^https://[A-Za-z0-9.-]+$")
+CAPABILITIES = {"read": "read_tool", "post": "post_tool"}
 
 
 @dataclass(frozen=True)
@@ -49,6 +51,20 @@ class SourceConfig:
     direct_messages: str = "none"
     mode: str = "full"
     jev: str = "never"
+    server: str | None = None  # the MCP server that serves this source, as the harness names it
+    read_tool: str | None = None
+    post_tool: str | None = None
+    workspace_url: str | None = None  # base of permalinks, e.g. https://example.slack.com
+
+    def tool_for(self, capability: str) -> str | None:
+        return getattr(self, CAPABILITIES[capability])
+
+    def as_context(self) -> dict[str, Any]:
+        data: dict[str, Any] = {"watch": [w.as_context() for w in self.watch],
+                                "direct_messages": self.direct_messages, "mode": self.mode}
+        if self.workspace_url:
+            data["workspace_url"] = self.workspace_url
+        return data
 
 
 @dataclass(frozen=True)
@@ -88,6 +104,11 @@ class SharedConfig:
 
 
 @dataclass(frozen=True)
+class SyncConfig:
+    first_read_days: int = 7  # how far back the first sync of a conversation reads
+
+
+@dataclass(frozen=True)
 class HarnessSpec:
     agent: str
     small: str | None = None
@@ -100,6 +121,7 @@ class HarnessConfig:
     primary: HarnessSpec
     fallback: HarnessSpec | None
     daily_caps: dict[str, int] = field(default_factory=dict)
+    mcp_startup_wait_seconds: int = 60
 
     def model_for(self, which: str, size: str | None) -> str | None:
         spec = self.primary if which == "primary" else self.fallback
@@ -120,6 +142,8 @@ class JobConfig:
     kb_write: str = "none"
     timeout_minutes: int = 20
     fallback: bool = True
+    requires: tuple[str, ...] = ()  # `<source>.read` or `<source>.post`
+    mcp_servers: tuple[str, ...] | None = None  # the only MCP servers the run keeps; None keeps all
 
 
 @dataclass(frozen=True)
@@ -137,6 +161,17 @@ class CommsConfig:
     harness: HarnessConfig
     jobs: dict[str, JobConfig]
     path: Path | None = None
+    sync: SyncConfig = SyncConfig()
+
+    def required_tools(self, job: JobConfig) -> list[str]:
+        """Tool names a job needs, from its `requires` entries."""
+        tools = []
+        for entry in job.requires:
+            source, capability = entry.split(".", 1)
+            tool = self.sources[source].tool_for(capability)
+            if tool:
+                tools.append(tool)
+        return tools
 
 
 def _fail(key: str, message: str) -> CommsConfigError:
@@ -177,6 +212,10 @@ def _choice(value: object, key: str, allowed: tuple[str, ...]) -> str:
     return value
 
 
+def _optional_string(value: object, key: str) -> str | None:
+    return None if value is None else _string(value, key)
+
+
 def _string_list(value: object, key: str) -> tuple[str, ...]:
     if not isinstance(value, list):
         raise _fail(key, "must be a list")
@@ -209,7 +248,11 @@ def _parse_sources(value: object) -> dict[str, SourceConfig]:
     result: dict[str, SourceConfig] = {}
     for name, raw in value.items():
         key = f"sources.{name}"
-        data = _mapping(raw, key, ("kind", "watch", "direct_messages", "mode", "jev"))
+        data = _mapping(raw, key, ("kind", "watch", "direct_messages", "mode", "jev", "server", "read_tool",
+                                   "post_tool", "workspace_url"))
+        url = _optional_string(data.get("workspace_url"), f"{key}.workspace_url")
+        if url is not None and not _URL_RE.match(url.rstrip("/")):
+            raise _fail(f"{key}.workspace_url", "must be an https URL with no path, e.g. https://example.slack.com")
         result[str(name)] = SourceConfig(
             name=str(name),
             kind=_choice(data.get("kind", "connector"), f"{key}.kind", ("connector",)),
@@ -218,6 +261,10 @@ def _parse_sources(value: object) -> dict[str, SourceConfig]:
                                     ("none", "filtered")),
             mode=_choice(data.get("mode", "full"), f"{key}.mode", ("full", "trigger_only")),
             jev=_choice(data.get("jev", "never"), f"{key}.jev", ("allowed", "never")),
+            server=_optional_string(data.get("server"), f"{key}.server"),
+            read_tool=_optional_string(data.get("read_tool"), f"{key}.read_tool"),
+            post_tool=_optional_string(data.get("post_tool"), f"{key}.post_tool"),
+            workspace_url=url.rstrip("/") if url else None,
         )
     return result
 
@@ -284,7 +331,8 @@ def _parse_spec(value: object, key: str, profile: str) -> HarnessSpec:
 
 
 def _parse_harness(value: object, profile: str) -> HarnessConfig:
-    data = _mapping(value, "harness", ("primary", "fallback", "daily_caps"), ("primary",))
+    data = _mapping(value, "harness", ("primary", "fallback", "daily_caps", "mcp_startup_wait_seconds"),
+                    ("primary",))
     primary = _parse_spec(data["primary"], "harness.primary", profile)
     fallback = _parse_spec(data["fallback"], "harness.fallback", profile) if data.get("fallback") else None
     caps_raw = data.get("daily_caps", {})
@@ -295,7 +343,8 @@ def _parse_harness(value: object, profile: str) -> HarnessConfig:
     for name in caps:
         if name not in named:
             raise _fail(f"harness.daily_caps.{name}", "must be an agent named in harness.primary or harness.fallback")
-    return HarnessConfig(primary, fallback, caps)
+    wait = _positive_int(data.get("mcp_startup_wait_seconds", 60), "harness.mcp_startup_wait_seconds")
+    return HarnessConfig(primary, fallback, caps, wait)
 
 
 def _check_schedule(value: object, key: str) -> str:
@@ -315,7 +364,7 @@ def _check_schedule(value: object, key: str) -> str:
 def _parse_job(name: str, raw: object) -> JobConfig:
     key = f"jobs.{name}"
     data = _mapping(raw, key, ("schedule", "runner", "size", "skill", "harness", "post", "kb_write",
-                               "timeout_minutes", "fallback"), ("schedule", "runner"))
+                               "timeout_minutes", "fallback", "requires", "mcp_servers"), ("schedule", "runner"))
     runner = _choice(data["runner"], f"{key}.runner", ("agent", "code"))
     size = _choice(data["size"], f"{key}.size", SIZES) if data.get("size") is not None else None
     skill = _string(data["skill"], f"{key}.skill") if data.get("skill") is not None else None
@@ -337,7 +386,25 @@ def _parse_job(name: str, raw: object) -> JobConfig:
         post=post, kb_write=kb_write,
         timeout_minutes=_positive_int(data.get("timeout_minutes", 20), f"{key}.timeout_minutes"),
         fallback=fallback,
+        requires=_string_list(data.get("requires", []), f"{key}.requires"),
+        mcp_servers=(_string_list(data["mcp_servers"], f"{key}.mcp_servers")
+                     if data.get("mcp_servers") is not None else None),
     )
+
+
+def _check_requires(sources: dict[str, SourceConfig], jobs: dict[str, JobConfig]) -> None:
+    """Every `requires` entry names a source capability with a tool, served by a server the job keeps."""
+    for name, job in jobs.items():
+        for i, entry in enumerate(job.requires):
+            key = f"jobs.{name}.requires[{i}]"
+            source_name, _, capability = entry.partition(".")
+            source = sources.get(source_name)
+            if source is None or capability not in CAPABILITIES:
+                raise _fail(key, "must be <source>.read or <source>.post for a configured source")
+            if not source.tool_for(capability):
+                raise _fail(key, f"sources.{source_name}.{CAPABILITIES[capability]} is not set")
+            if job.mcp_servers is not None and source.server and source.server not in job.mcp_servers:
+                raise _fail(f"jobs.{name}.mcp_servers", f"must keep '{source.server}', which {entry} needs")
 
 
 def _parse_jobs(value: object) -> dict[str, JobConfig]:
@@ -364,7 +431,7 @@ def _check_caps(harness: HarnessConfig, jobs: dict[str, JobConfig]) -> None:
 
 def parse_config(data: object, *, profile: str | None = None) -> CommsConfig:
     top = ("version", "profile", "self_channel", "sources", "filters", "text_window_days", "lanes",
-           "delivery", "sitting", "shared", "harness", "jobs")
+           "delivery", "sitting", "shared", "harness", "jobs", "sync")
     required = ("version", "profile", "self_channel", "filters", "delivery", "harness", "jobs")
     root = _mapping(data, "", top, required)
     if root["version"] != 1 or isinstance(root["version"], bool):
@@ -379,14 +446,18 @@ def parse_config(data: object, *, profile: str | None = None) -> CommsConfig:
         if job.harness == "fallback" and harness.fallback is None:
             raise _fail(f"jobs.{job_name}.harness", "is fallback but harness.fallback is not configured")
     _check_caps(harness, jobs)
+    sources = _parse_sources(root.get("sources"))
+    _check_requires(sources, jobs)
+    sync = _mapping(root.get("sync") or {}, "sync", ("first_read_days",))
     return CommsConfig(
         version=1, profile=name, self_channel=_string(root["self_channel"], "self_channel"),
-        sources=_parse_sources(root.get("sources")), filters=_parse_filters(root["filters"]),
+        sources=sources, filters=_parse_filters(root["filters"]),
         text_window_days=_positive_int(root.get("text_window_days", 90), "text_window_days"),
         lanes=LanesConfig(_choice(lanes.get("urgent_judge", "agent"), "lanes.urgent_judge", ("agent",))),
         delivery=_parse_delivery(root["delivery"]), sitting=_parse_sitting(root.get("sitting")),
         shared=SharedConfig(_string_list(shared.get("allow_list", []), "shared.allow_list")),
         harness=harness, jobs=jobs,
+        sync=SyncConfig(_positive_int(sync.get("first_read_days", 7), "sync.first_read_days")),
     )
 
 

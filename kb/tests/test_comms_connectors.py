@@ -1,0 +1,194 @@
+"""Connector startup: required tools, `source_unavailable`, the startup wait, per-job MCP servers, first read days."""
+
+from __future__ import annotations
+
+import json
+from datetime import timedelta
+
+import pytest
+import yaml
+from test_comms_runner import (NOW, REPO, Clock, FakeLauncher, assume_online, claude_log, codex_log, conn,  # noqa: F401
+                               db, env, rows)
+
+from eos_kb.comms import harness, ledger, runner
+from eos_kb.comms.config import parse_config
+from eos_kb.comms.errors import CommsConfigError
+
+SLACK = "claude.ai Slack"
+COMMS = "claude.ai comms"
+READ = "mcp__claude_ai_Slack__slack_read_channel"
+SEND = "mcp__claude_ai_Slack__slack_send_message"
+
+
+def example() -> dict:
+    return yaml.safe_load((REPO / "configs" / "comms" / "comms.example.yaml").read_text())
+
+
+def cfg_with(fn=None, **caps):
+    data = example()
+    data["sources"]["chat"]["watch"] = []
+    if caps:
+        data["harness"]["daily_caps"] = caps
+    if fn:
+        fn(data)
+    return parse_config(data, profile="work")
+
+
+def init(*tools, servers=((SLACK, "connected"), (COMMS, "connected"), ("claude.ai Gmail", "connected"),
+                          ("ctrlb", "failed"))) -> str:
+    return json.dumps({"type": "system", "subtype": "init", "tools": list(tools),
+                       "mcp_servers": [{"name": n, "status": s} for n, s in servers]})
+
+
+def with_init(head: str, *uses) -> list[str]:
+    return [head] + claude_log(*uses)[1:]
+
+
+def run(conn, env, tmp_path, job, *steps, cfg=None):
+    fake = FakeLauncher(tmp_path, *steps)
+    result = runner.run_job("work", job, cfg=cfg or cfg_with(), conn=conn, now=NOW, launcher=fake,
+                            clock=Clock(), environ=env, online=lambda: True)
+    return result, fake
+
+
+# Config
+
+def test_example_declares_requires_servers_first_read_days_and_workspace_url():
+    cfg = cfg_with()
+    assert cfg.jobs["sync"].requires == ("chat.read",) and cfg.jobs["light_check"].requires == ("chat.read",)
+    assert cfg.jobs["batch_notify"].requires == ("chat.post",)
+    assert SLACK in cfg.jobs["sync"].mcp_servers and cfg.jobs["card_research"].mcp_servers is None
+    assert cfg.sync.first_read_days == 7
+    chat = cfg.sources["chat"]
+    assert (chat.server, chat.read_tool, chat.post_tool) == (SLACK, "slack_read_channel", "slack_send_message")
+    assert chat.workspace_url == "https://example.slack.com"
+
+
+def test_first_read_days_defaults_to_seven():
+    assert cfg_with(lambda d: d.pop("sync")).sync.first_read_days == 7
+
+
+@pytest.mark.parametrize(("change", "key"), [
+    (lambda d: d["jobs"]["sync"].update(requires=["nope.read"]), "jobs.sync.requires[0]"),
+    (lambda d: d["jobs"]["sync"].update(requires=["chat.write"]), "jobs.sync.requires[0]"),
+    (lambda d: d["jobs"]["sync"].update(requires=["email.read"]), "jobs.sync.requires[0]"),
+    (lambda d: d["jobs"]["sync"].update(mcp_servers=[COMMS]), "jobs.sync.mcp_servers"),
+    (lambda d: d["jobs"]["sync"].update(mcp_servers="x"), "jobs.sync.mcp_servers"),
+    (lambda d: d["sources"]["chat"].update(workspace_url="example.slack.com"), "sources.chat.workspace_url"),
+    (lambda d: d["sync"].update(first_read_days=0), "sync.first_read_days"),
+    (lambda d: d["harness"].update(mcp_startup_wait_seconds=0), "harness.mcp_startup_wait_seconds"),
+])
+def test_bad_connector_config_names_the_field(change, key):
+    data = example()
+    change(data)
+    with pytest.raises(CommsConfigError) as info:
+        parse_config(data, profile="work")
+    assert info.value.key == key
+
+
+def test_context_carries_first_read_days_workspace_url_and_required_tools(conn, env, tmp_path):
+    _, fake = run(conn, env, tmp_path, "sync", {"log": with_init(init(READ), (READ, {}))})
+    context = json.loads(fake.requests[0].prompt.split("```json\n")[1].split("\n```")[0])
+    assert context["first_read_days"] == 7
+    assert context["sources"]["chat"]["workspace_url"] == "https://example.slack.com"
+    assert context["required_tools"] == ["slack_read_channel"]
+
+
+# Harness adapter
+
+def test_claude_gets_startup_wait_and_denies_every_known_server_it_does_not_keep(tmp_path):
+    cache = tmp_path / "servers.json"
+    harness.remember_servers(cache, [SLACK, COMMS, "claude.ai Gmail", "ctrlb"])
+    args, env_vars = harness.launch_options("claude", (SLACK, COMMS), cache, wait_seconds=60)
+    assert env_vars == {"CLAUDE_CODE_MCP_STARTUP_WAIT_MS": "60000", "MCP_TIMEOUT": "60000"}
+    assert args[0] == "--settings"
+    assert json.loads(args[1]) == {"deniedMcpServers": [{"serverName": "claude.ai Gmail"}, {"serverName": "ctrlb"}]}
+
+
+def test_claude_without_a_server_list_or_cache_denies_nothing(tmp_path):
+    assert harness.launch_options("claude", None, tmp_path / "s.json", wait_seconds=30)[0] == []
+    assert harness.launch_options("claude", (SLACK,), tmp_path / "missing.json", wait_seconds=30)[0] == []
+
+
+def test_codex_gets_no_claude_options(tmp_path):
+    cache = tmp_path / "servers.json"
+    harness.remember_servers(cache, [SLACK, "ctrlb"])
+    assert harness.launch_options("codex", (SLACK,), cache, wait_seconds=60) == ([], {})
+
+
+def test_runner_passes_options_and_learns_servers_from_the_init_line(conn, env, tmp_path):
+    _, fake = run(conn, env, tmp_path, "sync", {"log": with_init(init(READ), (READ, {}))},
+                  {"log": with_init(init(READ), (READ, {}))})
+    first = fake.requests[0]
+    assert first.extra_env["CLAUDE_CODE_MCP_STARTUP_WAIT_MS"] == "60000" and first.extra_args == ()
+    runner.run_job("work", "sync", cfg=cfg_with(), conn=conn, now=NOW + timedelta(hours=1), launcher=fake,
+                   clock=Clock(), environ=env, online=lambda: True)
+    denied = json.loads(fake.requests[1].extra_args[1])["deniedMcpServers"]
+    assert denied == [{"serverName": "claude.ai Gmail"}, {"serverName": "ctrlb"}]
+
+
+# source_unavailable
+
+def test_required_tool_missing_at_start_and_never_found_is_source_unavailable(conn, env, tmp_path):
+    head = init(servers=((SLACK, "pending"), (COMMS, "connected")))
+    result, _ = run(conn, env, tmp_path, "sync", {"log": with_init(head, ("ToolSearch", {"query": "slack"}))})
+    assert result.status == "source_unavailable" and result.exit_code == 0
+    row = rows(conn)[0]
+    assert row["status"] == "source_unavailable" and "slack_read_channel" in row["note"]
+
+
+def test_required_tool_found_later_through_tool_search_is_fine(conn, env, tmp_path):
+    head = init(servers=((SLACK, "pending"),))
+    result, _ = run(conn, env, tmp_path, "sync", {"log": with_init(head, (READ, {"channel_id": "C0TEST0101"}))})
+    assert result.status == "ok"
+
+
+def test_batch_notify_needs_the_post_tool(conn, env, tmp_path, monkeypatch):
+    monkeypatch.setattr(runner, "_batch", lambda *a: ("2 pending", ["c1"]))
+    result, _ = run(conn, env, tmp_path, "batch_notify", {"log": with_init(init(READ), (READ, {}))})
+    assert result.status == "source_unavailable"
+
+
+def test_codex_run_without_the_tool_is_source_unavailable_and_with_it_is_ok(conn, env, tmp_path):
+    cfg = cfg_with(lambda d: d["jobs"]["sync"].update(harness="fallback"))
+    result, fake = run(conn, env, tmp_path, "sync", {"log": codex_log(("eos", "comms_conversations", {}))}, cfg=cfg)
+    assert result.status == "source_unavailable" and fake.requests[0].agent == "codex"
+    assert fake.requests[0].extra_args == () and fake.requests[0].extra_env == {}
+    result, _ = run(conn, env, tmp_path, "sync", {"log": codex_log(("slack", "slack_read_channel", {}))}, cfg=cfg)
+    assert result.status == "ok"
+
+
+def test_violation_wins_over_source_unavailable(conn, env, tmp_path):
+    log = with_init(init(servers=((SLACK, "pending"),)), ("Bash", {"command": "curl https://example.com"}))
+    result, _ = run(conn, env, tmp_path, "sync", {"log": log})
+    assert result.status == "violated"
+
+
+def test_source_unavailable_uses_no_cap(conn, env, tmp_path):
+    head = init(servers=((SLACK, "pending"),))
+    run(conn, env, tmp_path, "sync", {"log": with_init(head)})
+    assert ledger.runs_today(conn, "claude", "Asia/Kolkata", NOW) == 0
+
+
+def test_job_without_requires_is_never_source_unavailable(conn, env, tmp_path):
+    result, _ = run(conn, env, tmp_path, "triage", {"log": with_init(init(servers=((SLACK, "pending"),)))})
+    assert result.status == "ok"
+
+
+def test_remote_agent_command_carries_extra_args_for_each_harness():
+    from eos_kb.remote_agents import _build_agent_command
+
+    cmd, extra_env, _ = _build_agent_command(profile="work", agent="claude", name="n", session_id="s", prompt="p",
+                                             extra_args=("--settings", "{}"), added_env={"MCP_TIMEOUT": "1"})
+    assert cmd.index("--settings") < cmd.index("-p") and cmd[cmd.index("--settings") + 1] == "{}"
+    assert extra_env["MCP_TIMEOUT"] == "1"
+    cmd, _, _ = _build_agent_command(profile="work", agent="codex", name="n", session_id="s", prompt="p",
+                                     extra_args=("-c", "x=1"))
+    assert cmd[1] == "exec" and cmd.index("-c") < cmd.index("--json")
+
+
+def test_failed_run_without_the_tool_stays_failed(conn, env, tmp_path):
+    head = init(servers=((SLACK, "pending"),))
+    result, _ = run(conn, env, tmp_path, "sync", {"log": with_init(head), "exit": 1})
+    assert result.status == "failed"
+    assert ledger.runs_today(conn, "claude", "Asia/Kolkata", NOW) == 1

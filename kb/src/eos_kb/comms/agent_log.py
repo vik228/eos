@@ -8,6 +8,8 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
+from .shell_text import data_view
+
 _RATE_LIMIT_RE = re.compile(r"rate[ _-]?limit|\b429\b|usage[ _-]?limit", re.IGNORECASE)
 _TARGET_KEYS = ("channel_id", "channel", "conversation_id", "to", "recipient", "user_id")
 _SEGMENT_SPLIT = re.compile(r"__|\.|/")
@@ -31,7 +33,6 @@ _NETWORK_RE = re.compile(
 _GH_RE = re.compile(_CMD_START + r"(?:\S*/)?[\"']?gh[\"']?(?=\s)(?:\s+(\S+))?(?:\s+(\S+))?")
 _GH_READ = {("pr", "view"), ("pr", "list"), ("pr", "diff"), ("pr", "checks"),
             ("issue", "view"), ("issue", "list")}
-_SHELL_JOIN = re.compile(r"[;&|`\n]|\$\(")
 
 
 @dataclass(frozen=True)
@@ -48,6 +49,8 @@ class AgentLog:
     tokens_in: int | None = None
     tokens_out: int | None = None
     rate_limited: bool = False
+    init_tools: tuple[str, ...] = ()  # tools listed at start (Claude `init`); empty for Codex
+    mcp_servers: tuple[str, ...] = ()  # MCP server names listed at start, whatever their status
 
 
 def _int(value: Any) -> int:
@@ -69,6 +72,14 @@ class _Collector:
         self.codex_out = 0
         self.codex_usage = False
         self.rate_limited = False
+        self.init_tools: list[str] = []
+        self.mcp_servers: list[str] = []
+
+    def claude_init(self, event: dict[str, Any]) -> None:
+        if self.init_tools or self.mcp_servers:
+            return  # the first init line describes the start of the run
+        self.init_tools = [t for t in event.get("tools") or [] if isinstance(t, str)]
+        self.mcp_servers = [str(_dict(s).get("name")) for s in event.get("mcp_servers") or [] if _dict(s).get("name")]
 
     def claude_assistant(self, event: dict[str, Any]) -> None:
         for block in _dict(event.get("message")).get("content") or []:
@@ -125,7 +136,9 @@ class _Collector:
 
     def event(self, event: dict[str, Any]) -> None:
         kind = event.get("type")
-        if kind == "assistant":
+        if kind == "system" and event.get("subtype") == "init":
+            self.claude_init(event)
+        elif kind == "assistant":
             self.claude_assistant(event)
         elif kind == "user":
             self.claude_user(event)
@@ -165,7 +178,8 @@ def parse_log(path: Path) -> AgentLog:
         tokens_out = (tokens_out or 0) + collector.codex_out
     calls = tuple(replace(c, failed=True) if c.call_id and c.call_id in collector.failed_ids else c
                   for c in collector.calls)
-    return AgentLog(calls, tokens_in, tokens_out, collector.rate_limited)
+    return AgentLog(calls, tokens_in, tokens_out, collector.rate_limited, tuple(collector.init_tools),
+                    tuple(collector.mcp_servers))
 
 
 def _words(name: str) -> list[str]:
@@ -190,9 +204,9 @@ def _norm(value: Any) -> str | None:
 
 
 def _shell_violation(command: str) -> bool:
-    text = command.strip()
-    if text.startswith("kb comms") and not _SHELL_JOIN.search(text):
-        return False
+    # `kb comms` arguments are data for the local store; everything else is checked as written.
+    view = data_view(command)
+    text = view if view is not None else command.strip()
     if _NETWORK_RE.search(text):
         return True
     return any((m.group(1), m.group(2)) not in _GH_READ for m in _GH_RE.finditer(text))

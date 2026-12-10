@@ -17,7 +17,7 @@ from .runner import RunResult, run_job, run_pre_batch
 
 PRE_BATCH = "pre_batch"
 # Statuses whose ledger note says what went wrong or what was skipped.
-_NOTE_STATUSES = ("partial", "failed", "violated", "timeout", "skipped_offline")
+_NOTE_STATUSES = ("partial", "failed", "violated", "timeout", "skipped_offline", "source_unavailable")
 
 
 def _parser() -> argparse.ArgumentParser:

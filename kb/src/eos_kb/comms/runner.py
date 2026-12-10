@@ -16,7 +16,7 @@ from typing import Any, Callable, Iterator, Mapping
 
 from eos_kb.paths import eos_root
 
-from . import ledger
+from . import harness, ledger
 from .agent_log import find_post_violations, parse_log
 from .config import SLICE1_AGENT_JOBS, CommsConfig, JobConfig
 from .errors import CommsError
@@ -27,8 +27,9 @@ from .store import iso, store_path, utc_now
 
 SLEEP_DRIFT_SECONDS = 120
 # `partial` is not `ok` but is not a failure either: the run did its work on part of the watch list.
+# `source_unavailable`: a tool the job requires never connected. No cap is used; the next slot retries.
 OK_STATUSES = ("ok", "partial", "skipped_cap", "skipped_empty", "skipped_locked", "skipped_offline",
-               "not_built", "dry")
+               "not_built", "dry", "source_unavailable")
 # Any one reachable host means online. EOS_COMMS_CONNECTIVITY_HOSTS (host:port, comma separated) overrides.
 CONNECTIVITY_HOSTS = ("api.anthropic.com:443", "slack.com:443", "chatgpt.com:443")
 CONNECT_TIMEOUT_SECONDS = 5.0
@@ -87,6 +88,11 @@ def lock_path(conn: sqlite3.Connection, profile: str, job: str, environ: Mapping
     db_file = row[2] if row and row[2] else ""
     base = Path(db_file) if db_file else store_path(profile, environ)
     return base.parent / f"comms-{job}.lock"
+
+
+def servers_cache(conn: sqlite3.Connection, profile: str, environ: Mapping[str, str] | None) -> Path:
+    """Where MCP server names seen in earlier runs are kept, next to the store."""
+    return lock_path(conn, profile, "x", environ).parent / "comms-mcp-servers.json"
 
 
 @contextmanager
@@ -182,9 +188,8 @@ def _context(profile: str, job: JobConfig, cfg: CommsConfig, now: datetime,
     return {
         "profile": profile, "job": job.name, "self_channel": cfg.self_channel,
         "post": job.post, "kb_write": job.kb_write,
-        "sources": {n: {"watch": [w.as_context() for w in s.watch], "direct_messages": s.direct_messages,
-                        "mode": s.mode}
-                    for n, s in cfg.sources.items()},
+        "sources": {n: s.as_context() for n, s in cfg.sources.items()},
+        "required_tools": cfg.required_tools(job), "first_read_days": cfg.sync.first_read_days,
         "never_store": list(cfg.filters.never_store),
         "filter_terms": {k: list(v) for k, v in cfg.filters.terms.items()},
         "text_window_days": cfg.text_window_days, "now": iso(now),
@@ -260,11 +265,13 @@ class _Attempt:
 
 def _attempt(conn: sqlite3.Connection, cfg: CommsConfig, job: JobConfig, profile: str, pick: Pick,
              number: int, now: datetime, launcher: Launcher, clock: Any, skill: str,
-             extras: dict[str, Any]) -> _Attempt:
+             extras: dict[str, Any], cache: Path) -> _Attempt:
     run_id = ledger.start_run(conn, job.name, pick.agent, pick.model, now=now, attempt=number)
     prompt = build_prompt(skill, _context(profile, job, cfg, now, {"comms_run_id": run_id, **extras}))
+    args, env = harness.launch_options(pick.agent, job.mcp_servers, cache,
+                                       wait_seconds=cfg.harness.mcp_startup_wait_seconds)
     request = LaunchRequest(profile, job.name, f"comms-{job.name}", prompt, pick.agent, pick.model,
-                            job.timeout_minutes * 60.0, run_id)
+                            job.timeout_minutes * 60.0, run_id, tuple(args), env)
     wall0, mono0 = clock.wall(), clock.mono()
     try:
         outcome = launcher(request)
@@ -280,6 +287,9 @@ def _attempt(conn: sqlite3.Connection, cfg: CommsConfig, job: JobConfig, profile
     if rate_limited:
         notes.append("rate limited")
     run_dir = Path(outcome.log_path).parent if log_ok else None
+    if log.mcp_servers:
+        harness.remember_servers(cache, log.mcp_servers)
+    missing = harness.missing_tools(log, cfg.required_tools(job)) if log_ok else []
     violations = find_post_violations(log.tool_calls, job.post, allowed_targets(conn, cfg))
     violations += find_file_writes(log.tool_calls, run_dir) if log_ok else []
     if violations:
@@ -288,6 +298,9 @@ def _attempt(conn: sqlite3.Connection, cfg: CommsConfig, job: JobConfig, profile
     elif not log_ok:
         status = "failed"
         notes.append("no agent log, post check impossible")
+    elif missing and status == "ok":  # a failed or timed-out run stays a failure
+        status = "source_unavailable"
+        notes.append("required tool never connected: " + ", ".join(missing))
     elif status == "ok" and wall - mono > SLEEP_DRIFT_SECONDS:
         status = "failed"
         notes.append("system slept during run")
@@ -323,13 +336,14 @@ def _run_agent(conn: sqlite3.Connection, cfg: CommsConfig, job: JobConfig, profi
     run = launcher or make_default_launcher(environ)
     before_id = _last_notification_id(conn)
     ledger.mark_stale_running(conn, job.name, job.timeout_minutes, now=now)
-    first = _attempt(conn, cfg, job, profile, pick, 1, now, run, clock, skill, extras)
+    cache = servers_cache(conn, profile, environ)
+    first = _attempt(conn, cfg, job, profile, pick, 1, now, run, clock, skill, extras, cache)
     result = RunResult(job.name, first.status, run_ids=[first.run_id])
     last = first
     if first.rate_limited and first.status != "violated" and pick.which == "primary":
         retry = _fallback_pick(conn, cfg, job, now)
         if retry is not None:
-            last = _attempt(conn, cfg, job, profile, retry, 2, now, run, clock, skill, extras)
+            last = _attempt(conn, cfg, job, profile, retry, 2, now, run, clock, skill, extras, cache)
             result.status = "violated" if "violated" in (first.status, last.status) else last.status
             result.run_ids.append(last.run_id)
     if result.status == "ok" and batch is not None:
@@ -370,13 +384,15 @@ def _plan(conn: sqlite3.Connection, cfg: CommsConfig, job: JobConfig, profile: s
         return RunResult(job.name, "skipped_cap", plan=plan)
     prompt = build_prompt(_skill_text(job, environ), _context(profile, job, cfg, now, {"comms_run_id": 0}))
     short = f"<prompt: {len(prompt)} characters, skill {job.skill}>"
+    args, env = harness.launch_options(pick.agent, job.mcp_servers, servers_cache(conn, profile, environ),
+                                       wait_seconds=cfg.harness.mcp_startup_wait_seconds)
     command, _, _ = _build_agent_command(profile=profile, agent=pick.agent, name=f"comms-{job.name}",
                                          session_id="dry-run", prompt=short, model=pick.model,
-                                         skip_git_repo_check=(pick.agent == "codex"))
-    plan.update(status="would_run", harness=pick.which, agent=pick.agent, model=pick.model, command=command)
+                                         skip_git_repo_check=(pick.agent == "codex"), extra_args=args)
+    plan.update(status="would_run", harness=pick.which, agent=pick.agent, model=pick.model, command=command,
+                env=env, required_tools=cfg.required_tools(job))
     if job.name in ("sync", "light_check"):
-        plan["conversations"] = {n: {"watch": [w.as_context() for w in s.watch], "direct_messages": s.direct_messages,
-                                     "mode": s.mode} for n, s in cfg.sources.items()}
+        plan["conversations"] = {n: s.as_context() for n, s in cfg.sources.items()}
     if batch is not None:
         plan["batch_text"], plan["card_ids"] = batch
     return RunResult(job.name, "dry", plan=plan)

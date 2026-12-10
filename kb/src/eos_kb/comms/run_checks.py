@@ -10,11 +10,11 @@ stores, such as large tool results it saves to its own session folder.
 from __future__ import annotations
 
 import re
-import shlex
 from pathlib import Path
 from typing import Iterable
 
 from .agent_log import ToolCall
+from .shell_text import kb_comms_calls, unwrap
 
 # The comms write tools that save a thread, and the argument that names it.
 _THREAD_ARG = {"comms_thread_upsert": "id", "comms_triage_put": "thread_id", "comms_card_put": "thread_id",
@@ -26,8 +26,6 @@ _QUOTED = re.compile(r"'([^']*)'|\"((?:\\.|[^\"\\])*)\"")
 _TESTS = re.compile(r"\[\[.*?\]\]|\$?\(\(.*?\)\)", re.DOTALL)  # `>` there compares, it does not write
 _REDIRECT = re.compile(r"(?:&>>?|\d*>>?|>\|)\s*([^\s;&|<>()]+)")
 _TEE = re.compile(r"(?:^|[\s;&|(])tee((?:\s+-\S+)*)\s+([^\s;&|<>()]+)")
-# Codex logs every command as `/bin/zsh -lc '<script>'`: the script is what runs.
-_WRAPPED = re.compile(r"^\s*(?:\S*/)?(?:ba|z|da)?sh\s+-l?c\s+(.+)$", re.DOTALL)
 _SLOT = re.compile(r"\x00(\d+)\x00")
 
 
@@ -36,13 +34,19 @@ def _tool_name(name: str) -> str:
 
 
 def items_touched(calls: Iterable[ToolCall]) -> int:
-    """Distinct threads the agent saved through a comms write tool that did not fail."""
+    """Distinct threads the agent saved through a comms write tool or `kb comms` command that did not fail."""
     seen: set[str] = set()
     for call in calls:
-        key = _THREAD_ARG.get(_tool_name(call.name))
-        value = call.args.get(key) if key else None
-        if key and not call.failed and isinstance(value, (str, int)) and str(value).strip():
-            seen.add(str(value).strip())
+        if call.failed:
+            continue
+        saves = [(_tool_name(call.name), call.args)]
+        if call.name in _SHELL_TOOLS and isinstance(call.args.get("command"), str):
+            saves = [("comms_" + verb.replace("-", "_"), args) for verb, args in kb_comms_calls(call.args["command"])]
+        for tool, args in saves:
+            key = _THREAD_ARG.get(tool)
+            value = args.get(key) if key else None
+            if key and isinstance(value, (str, int)) and str(value).strip():
+                seen.add(str(value).strip())
     return len(seen)
 
 
@@ -58,23 +62,8 @@ def _inside(path: str, run_dir: Path) -> bool:
         return False
 
 
-def _unwrap(command: str) -> str:
-    for _ in range(3):
-        match = _WRAPPED.match(command)
-        if not match:
-            break
-        try:
-            parts = shlex.split(match.group(1))
-        except ValueError:
-            break
-        if not parts:
-            break
-        command = parts[0]
-    return command
-
-
 def _shell_targets(command: str) -> list[str]:
-    text = _HEREDOC.sub("\n", _unwrap(command) + "\n")
+    text = _HEREDOC.sub("\n", unwrap(command) + "\n")
     quoted: list[str] = []
 
     def slot(match: re.Match[str]) -> str:
