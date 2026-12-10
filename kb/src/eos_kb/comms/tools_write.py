@@ -9,7 +9,9 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Mapping
 
 from .argcheck import (bool_arg, choice_arg, config, int_arg, list_arg, moment, store, text_arg, thread_row)
+from .decisions_lane import check_conflicts_with
 from .errors import CommsError
+from .guesses import prepare_guess
 from .filter import apply_filter, parse_parts, term_hit
 from .lanes import LANES, STATES, apply_user_reply
 from .store import iso
@@ -155,7 +157,8 @@ def comms_triage_put(profile: str, *, environ: Mapping[str, str] | None = None,
                      conn: sqlite3.Connection | None = None, now: datetime | None = None,
                      thread_id: str = "", lane: Any = _UNSET, stakes_level: str | None = None,
                      stakes_reason: str | None = None, urgent: Any = _UNSET, blocked: Any = _UNSET,
-                     owner: str | None = None, author_rank: Any = _UNSET) -> dict[str, Any]:
+                     owner: str | None = None, author_rank: Any = _UNSET,
+                     conflicts_with: str | None = None) -> dict[str, Any]:
     tid = text_arg(thread_id, "thread_id")
     lane_given = lane is not _UNSET
     lane = choice_arg(None if not lane_given else lane, "lane", LANES, optional=True)
@@ -169,6 +172,8 @@ def comms_triage_put(profile: str, *, environ: Mapping[str, str] | None = None,
         row = thread_row(db, tid)
         state = row["state"]
         if not lane_given:
+            if conflicts_with is not None:
+                raise CommsError("conflicts_with needs lane decisions in the same call", "conflicts_with")
             # Only the fields that were given change. Lane, state and triaged_at stay as they are.
             changes = {"stakes_level": stakes_level, "stakes_reason": reason, "owner": owner}
             changes = {k: v for k, v in changes.items() if v is not None}
@@ -184,14 +189,15 @@ def comms_triage_put(profile: str, *, environ: Mapping[str, str] | None = None,
             now_urgent = bool(db.execute("SELECT urgent FROM threads WHERE id=?", (tid,)).fetchone()[0])
             return {"text": f"Thread {tid} flags updated{', urgent' if now_urgent else ''}; lane and state unchanged.",
                     "thread_id": tid, "lane": row["lane"], "state": state, "urgent": now_urgent}
+        conflict = check_conflicts_with(db, lane, conflicts_with)
         if lane is None:
             state = "info"
         elif state == "info":
             state = {"asks": "open_ask", "waiting": "waiting_on_other"}.get(lane, state)
         db.execute(
             "UPDATE threads SET lane=?, state=?, stakes_level=?, stakes_reason=?, urgent=?, blocked=?, owner=?, "
-            "author_rank=?, triaged_at=? WHERE id=?",
-            (lane, state, stakes_level, reason, int(urgent), int(blocked), owner, rank, iso(moment(now)), tid))
+            "author_rank=?, triaged_at=?, conflicts_with=? WHERE id=?",
+            (lane, state, stakes_level, reason, int(urgent), int(blocked), owner, rank, iso(moment(now)), conflict, tid))
     return {"text": f"Thread {tid} triaged: {lane or 'no lane'}{', urgent' if urgent else ''}.",
             "thread_id": tid, "lane": lane, "state": state, "urgent": urgent}
 
@@ -230,9 +236,10 @@ def comms_guess_put(profile: str, *, environ: Mapping[str, str] | None = None,
         raise CommsError("confidence must be a number from 0 to 1", "confidence")
     with store(profile, environ, conn) as db, db:
         thread_row(db, tid)
+        case_kind = prepare_guess(db, cases)
         cur = db.execute(
-            "INSERT INTO guesses(thread_id, predicted_call, backing_cases_json, confidence) VALUES (?,?,?,?)",
-            (tid, call, json.dumps(cases), float(confidence)))
+            "INSERT INTO guesses(thread_id, predicted_call, backing_cases_json, confidence, created_at, case_kind) "
+            "VALUES (?,?,?,?,?,?)", (tid, call, json.dumps(cases), float(confidence), iso(moment(now)), case_kind))
     return {"text": f"Guess #{cur.lastrowid} saved for thread {tid}. It is a guess, never a draft.",
             "guess_id": cur.lastrowid}
 

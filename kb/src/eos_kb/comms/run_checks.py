@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Iterable
 
 from .agent_log import ToolCall
-from .shell_text import kb_comms_calls, unwrap
+from .shell_text import kb_comms_calls, simple_commands, unwrap
 
 # The comms write tools that save a thread, and the argument that names it.
 _THREAD_ARG = {"comms_thread_upsert": "id", "comms_triage_put": "thread_id", "comms_card_put": "thread_id",
@@ -92,4 +92,64 @@ def find_file_writes(calls: Iterable[ToolCall], run_dir: Path | None) -> list[st
         for path in paths:
             if run_dir is None or not _inside(path, run_dir):
                 found.append(f"{call.name}: wrote {path or 'a file'} outside its run directory")
+    return found
+
+
+# Steps only the user takes at a terminal. A job that runs them is violated, whatever its post rule.
+_PREFIXES = frozenset({"env", "command", "exec", "time", "nohup", "sudo"})
+_AUTONOMY_TEXT = re.compile(r"(?:^|[\s;&|(`'\"])(?:\S*/)?eos-comms\b[^;&|\n]*\bautonomy\s+(?:grant|revoke)\b")
+_KB_TEXT = re.compile(r"(?:^|[\s;&|(`'\"])(?:\S*/)?kb\s+(?:-\S+\s+)*(?:review|promote)\b")
+_PROPOSE_TOOLS = frozenset({"kb_propose", "comms_case_propose"})
+_PROPOSE_VERBS = frozenset({"case-propose", "case_propose"})
+
+
+def _words_violation(words: list[str]) -> str | None:
+    while words and (words[0] in _PREFIXES or ("=" in words[0] and not words[0].startswith("-"))):
+        words = words[1:]
+    if not words:
+        return None
+    program = words[0].rsplit("/", 1)[-1]
+    rest = words[1:]
+    if program == "eos-comms":
+        for i, word in enumerate(rest[:-1]):
+            if word == "autonomy" and rest[i + 1] in ("grant", "revoke"):
+                return f"ran eos-comms autonomy {rest[i + 1]}, which only the user may do"
+    if program == "kb" and "comms" not in rest[:3]:
+        for word in ("review", "promote"):
+            if word in rest:
+                return f"ran kb {word}, which only the user may do"
+    return None
+
+
+def _shell_governance(command: str, kb_write: str) -> list[str]:
+    split = simple_commands(command)
+    if split is None:  # cannot be split safely: look for the phrases in the whole text
+        text = unwrap(command)
+        found = ["ran eos-comms autonomy grant or revoke, which only the user may do"
+                 for _ in _AUTONOMY_TEXT.finditer(text)]
+        found += ["ran kb review or kb promote, which only the user may do" for _ in _KB_TEXT.finditer(text)]
+        return found
+    found = [v for v in (_words_violation(w) for w in split) if v]
+    if kb_write == "none":
+        for verb, _args in kb_comms_calls(command):
+            if verb in _PROPOSE_VERBS:
+                found.append("kb comms case-propose in a job with kb_write none")
+        for words in split:
+            if words[:2] == ["kb", "propose"]:
+                found.append("kb propose in a job with kb_write none")
+    return found
+
+
+def find_governance_violations(calls: Iterable[ToolCall], kb_write: str) -> list[str]:
+    """Calls that grant autonomy, review or promote a proposal, or (kb_write none) propose to the KB.
+
+    These are the user's steps. The check reads the tool log after the run and fails closed on any
+    shell text it cannot split. It is a guard on the log, not a sandbox.
+    """
+    found: list[str] = []
+    for call in calls:
+        if call.name in _SHELL_TOOLS and isinstance(call.args.get("command"), str):
+            found += [f"{call.name}: {text}" for text in _shell_governance(call.args["command"], kb_write)]
+        elif kb_write == "none" and _tool_name(call.name) in _PROPOSE_TOOLS:
+            found.append(f"{call.name}: proposed to the KB in a job with kb_write none")
     return found

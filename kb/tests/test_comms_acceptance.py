@@ -59,6 +59,7 @@ def test_tag_to_card_to_batch_to_label(env, conn):
 
 def test_guess_never_enters_a_draft(env, conn):
     seed_thread(env, conn, "T1", ASK)
+    conn.execute("INSERT OR IGNORE INTO case_index(case_id, confirmation) VALUES ('migration-ordering', 'confirmed')")
     call(env, conn, "comms_guess_put", thread_id="T1", predicted_call="reverse the migration order",
          backing_cases=["migration-ordering"], confidence=0.6)
     with pytest.raises(CommsError):
@@ -118,7 +119,7 @@ def test_each_lane_ranks_by_its_own_rule(env, conn):
     def make(tid, lane, hours, **triage):
         stamp = (NOW - timedelta(hours=hours)).strftime("%Y-%m-%dT%H:%M:%SZ")
         seed_thread(env, conn, tid, last_activity_at=stamp)
-        call(env, conn, "comms_triage_put", thread_id=tid, lane=lane, **triage)
+        call(env, conn, "comms_triage_put", thread_id=tid, lane=lane, **({"conflicts_with": "none"} if lane == "decisions" else {}), **triage)
         call(env, conn, "comms_card_put", thread_id=tid, run_id=1, body_md="b")
 
     make("ask-old", "asks", 48)

@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 from datetime import datetime
 from typing import Any, Mapping
 
+from . import sitting
 from .argcheck import choice_arg, config, list_arg, moment, store, text_arg
 from .config import CommsConfig
 from .errors import CommsError
@@ -17,16 +19,32 @@ from .store import iso
 KINDS = ("batch", "urgent")
 
 
+def _guess_calls(conn: sqlite3.Connection) -> list[str]:
+    calls = {(r["predicted_call"] or "").strip() for r in conn.execute("SELECT predicted_call FROM guesses")}
+    return sorted((c for c in calls if c), key=len, reverse=True)
+
+
+def scrub_guesses(conn: sqlite3.Connection, text: str) -> str:
+    """A guess never appears in a posted message: any stored guess text is replaced."""
+    for call in _guess_calls(conn):
+        text = re.sub(re.escape(call), "[withheld]", text, flags=re.IGNORECASE)
+    return text
+
+
 def batch_message(conn: sqlite3.Connection, cfg: CommsConfig, *, now: datetime) -> tuple[str | None, list[str]]:
     grouped = ranked_by_lane(conn)
     total = sum(len(rows) for rows in grouped.values())
-    if total == 0:
+    ready = sitting.ready_count(conn)
+    if total == 0 and ready == 0:
         return None, []
+    ready_line = [f"sitting ready: {ready} items"] if ready > 0 else []
+    if total == 0:
+        return scrub_guesses(conn, "\n".join(ready_line)), ["sitting"]
     n = {lane: len(grouped[lane]) for lane in LANES}
     head = f"{total} pending. Asks: {n['asks']}. Decisions: {n['decisions']}. Waiting on others: {n['waiting']}."
     lines = [item_line(row, now) for lane in LANES for row in grouped[lane]]
     ids = [str(row["card_id"]) for lane in LANES for row in grouped[lane]]
-    return "\n".join([head, *lines]), ids
+    return scrub_guesses(conn, "\n".join([head, *lines, *ready_line])), ids
 
 
 def _announced(conn: sqlite3.Connection) -> set[str]:
@@ -41,7 +59,7 @@ def urgent_messages(conn: sqlite3.Connection, cfg: CommsConfig, *, now: datetime
     rows = conn.execute(
         "SELECT id, title, author, permalink FROM threads WHERE urgent = 1 AND state != 'closed' "
         "AND resolved_at IS NULL ORDER BY COALESCE(created_at, last_activity_at), id")
-    return [(r["id"], f"Urgent: {r['title'] or r['id']} ({r['author'] or 'unknown'}) {r['permalink']}")
+    return [(r["id"], scrub_guesses(conn, f"Urgent: {r['title'] or r['id']} ({r['author'] or 'unknown'}) {r['permalink']}"))
             for r in rows if r["id"] not in seen]
 
 
@@ -79,6 +97,9 @@ def comms_notification_record(profile: str, *, environ: Mapping[str, str] | None
     if channel != cfg.self_channel:
         raise CommsError("channel must be the self channel; nothing is ever posted anywhere else", "channel")
     with store(profile, environ, conn) as db:
+        for call in _guess_calls(db):
+            if call.lower() in body.lower():
+                raise CommsError("the body contains a stored guess; a guess never enters a posted message", "body")
         nid = record_notification(db, kind, ids, channel, body, now=moment(now))
     return {"text": f"Notification #{nid} recorded ({kind}, {len(ids)} item(s)).", "notification_id": nid}
 

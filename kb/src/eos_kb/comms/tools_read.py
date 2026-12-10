@@ -7,6 +7,7 @@ from datetime import datetime
 from typing import Any, Mapping
 from zoneinfo import ZoneInfo
 
+from . import sitting
 from .argcheck import bool_arg, choice_arg, config, int_arg, moment, store
 from .errors import CommsError
 from .lanes import LANES, STATES
@@ -38,7 +39,7 @@ def comms_card(profile: str, *, environ: Mapping[str, str] | None = None,
     card_id = int_arg(id, "id", minimum=1)
     with store(profile, environ, conn) as db:
         row = db.execute(
-            "SELECT c.*, t.permalink, t.lane, t.state, t.title, t.author, r.agent_run_id "
+            "SELECT c.*, t.permalink, t.lane, t.state, t.title, t.author, t.conflicts_with, r.agent_run_id "
             "FROM cards c LEFT JOIN threads t ON t.id = c.thread_id "
             "LEFT JOIN runs r ON r.id = c.run_id WHERE c.id = ?", (card_id,)).fetchone()
     if row is None:
@@ -52,13 +53,14 @@ def comms_card(profile: str, *, environ: Mapping[str, str] | None = None,
 
 def comms_sitting(profile: str, *, environ: Mapping[str, str] | None = None,
                   conn: sqlite3.Connection | None = None, now: datetime | None = None) -> dict[str, Any]:
-    at = iso(moment(now))
+    """The open sitting: its undone items in order with what to do for each. Answers are written elsewhere."""
+    cfg, at = config(profile, environ), moment(now)
     with store(profile, environ, conn) as db:
-        rows = [dict(r) for r in db.execute(
+        current = sitting.current(db, cfg, at)
+        queue = [dict(r) for r in db.execute(
             "SELECT * FROM sitting_queue WHERE done_at IS NULL AND (expires_at IS NULL OR expires_at > ?) "
-            "ORDER BY priority DESC, created_at, id", (at,))]
-    lines = [f"- {r['kind']} {r['subject_id']} (priority {r['priority']})" for r in rows]
-    return {"text": "\n".join([f"{len(rows)} in the sitting queue.", *lines]), "items": rows}
+            "ORDER BY priority DESC, klass, created_at, id", (iso(at),))]
+    return {"text": current["text"], "items": queue, "sitting": current}
 
 
 def _today_start(zone: str, now: datetime) -> str:
