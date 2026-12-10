@@ -10,6 +10,7 @@ from comms_shared_support import (candidate, make_root, make_session, seed_cases
                                   set_env, shared_files, write_profile, write_proposal)
 from eos_kb.comms.shared_candidate import validate_candidate
 from eos_kb.comms.shared_entry import SharedError
+from eos_kb.comms.store import open_store
 from eos_kb.governance import GovernanceError, capture_proposal, load_proposal
 
 
@@ -193,3 +194,16 @@ def test_profile_for_root_uses_env_roots_and_defaults(tmp_path):
     assert profile_for_root(tmp_path / "x", {**environ, "EOS_PERSONAL_KNOWLEDGE_ROOT": str(tmp_path / "x")}) == "personal"
     with pytest.raises(SharedError):
         profile_for_root(tmp_path / "other", environ)
+
+
+def test_cross_match_backed_through_an_earlier_link(env):
+    """observations.case_ref holds only the latest link; a confirmed earlier link still backs the match."""
+    seed_match(env, "work", "M-5")
+    conn = open_store("work", env)
+    conn.execute("INSERT INTO case_index(case_id, confirmation) VALUES ('later-case', 'unconfirmed')")
+    oid = conn.execute("SELECT observation_id FROM observation_matches WHERE match_id = 'M-5'").fetchone()[0]
+    conn.execute("UPDATE observations SET case_ref = 'later-case' WHERE id = ?", (oid,))
+    conn.execute("INSERT INTO observation_cases(observation_id, case_id) VALUES (?, 'later-case')", (oid,))
+    conn.commit()
+    conn.close()
+    assert check(env, candidate(case_refs=["CASE-1"], cross_matches=["M-5"]))["support_count"] == 2

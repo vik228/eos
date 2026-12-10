@@ -10,7 +10,7 @@ from __future__ import annotations
 import sqlite3
 from typing import Any, Mapping
 
-from .observations import confirmed_case_ids
+from .observations import confirmed_case_ids, pattern_cases
 from .shared_entry import BASES, SharedError, allow_list_for, require_allowed
 from .store import open_store
 
@@ -66,9 +66,10 @@ def _count_case_support(conn: sqlite3.Connection, refs: list[str], matches: list
     if matches:
         marks = ",".join("?" for _ in matches)
         rows = conn.execute(
-            "SELECT m.match_id, o.category, o.case_ref FROM observation_matches m "
+            "SELECT m.match_id, o.category, o.id FROM observation_matches m "
             f"JOIN observations o ON o.id = m.observation_id WHERE m.match_id IN ({marks})", matches).fetchall()
-        backed = confirmed_case_ids(conn, [r[2] for r in rows if r[2]])
+        # Backed through observation_cases, as for `kb shared match`; observations.case_ref is only the latest link.
+        backed = {r[2] for r in rows if pattern_cases(conn, int(r[2]))}
         known = {str(r[0]) for r in rows}
         unknown = [match for match in matches if match not in known]
         if unknown:

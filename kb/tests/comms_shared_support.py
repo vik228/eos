@@ -72,6 +72,7 @@ def seed_match(env: dict[str, str], profile: str, match_id: str, category: str =
                  (case_ref, "confirmed" if confirmed else "unconfirmed"))
     cur = conn.execute("INSERT INTO observations(text, category, case_ref, count) VALUES ('synthetic', ?, ?, 1)",
                        (category, case_ref))
+    conn.execute("INSERT INTO observation_cases(observation_id, case_id) VALUES (?, ?)", (cur.lastrowid, case_ref))
     conn.execute("INSERT INTO observation_matches(match_id, observation_id, other_profile, matched_at) VALUES (?, ?, 'other', ?)",
                  (match_id, cur.lastrowid, NOW))
     conn.commit()
