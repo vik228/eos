@@ -52,6 +52,12 @@ grep -q 'Use plain dash characters' "$chat/CORE.md"
 # carries the overlay wording while coding adapters keep the source line.
 grep -q 'read that skill.s `SKILL.md` in full and follow it' "$chat/CORE.md"
 ! grep -q 'following it is mandatory' "$chat/CORE.md"
+core_sha="$(sed -n 's/^eos-core-sha: //p' "$chat/CORE.md")"
+ls "$chat"/gemini/part-*.txt >/dev/null
+for part in "$chat"/gemini/part-*.txt; do
+  [[ "$(wc -c < "$part")" -le 1200 ]]
+  head -1 "$part" | grep -q "eos-core-sha: $core_sha\$"
+done
 ! grep -q 'kb propose' "$chat/CORE.md"
 grep -q 'kb propose' "$chat/RULES.md"
 while IFS= read -r skill_name; do
