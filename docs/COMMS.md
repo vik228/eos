@@ -68,8 +68,9 @@ keep their own entries.
   `delivery.offline_catch_up_hours` (default 3) late; an older one folds into
   the next batch, which is built from all open cards.
 - `source_unavailable`: a run that exited cleanly but never had a tool its job
-  `requires` (not in the Claude `init` tool list and never called without an
-  error, for example the Slack connector was still `pending`). No cursor moves,
+  `requires` (not in the Claude `init` tool list, not returned by a ToolSearch
+  call, and never called without an error, for example the Slack connector was
+  still `pending`). A tool the agent had but did not call is not missing. No cursor moves,
   the run uses no daily cap, nothing is retried now, and the next scheduled slot
   runs again. Exit code 0. A failed, timed-out or violated run keeps that status.
   The third `source_unavailable` run of a job in a row is recorded `failed`
