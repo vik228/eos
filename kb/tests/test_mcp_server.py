@@ -410,6 +410,9 @@ def test_tools_list_exposes_read_only_and_mutation_annotations(tmp_path: Path) -
         "comms_labels",
         "comms_batch_preview",
         "comms_urgent_preview",
+        "comms_case_search",
+        "comms_shadow_report",
+        "comms_guess_report",
     }
     expected_mutable = {
         "comms_conversation_upsert",
@@ -423,6 +426,10 @@ def test_tools_list_exposes_read_only_and_mutation_annotations(tmp_path: Path) -
         "comms_draft_record",
         "comms_resolve",
         "comms_notification_record",
+        "comms_case_propose",
+        "comms_observation_put",
+        "comms_guess_score",
+        "comms_sitting_answer",
         "kb_log",
         "kb_propose",
         "agent_start",

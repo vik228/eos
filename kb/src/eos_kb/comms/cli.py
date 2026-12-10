@@ -10,12 +10,14 @@ import sys
 from pathlib import Path
 from typing import Sequence
 
-from . import ledger, schedule, store
+from . import guesses, kb_root, ledger, reindex, schedule, shadow, store
 from .config import CommsConfig, load_config
+from .casefile import KINDS
 from .errors import CommsError
 from .runner import RunResult, run_job, run_pre_batch
 
 PRE_BATCH = "pre_batch"
+JOB_RUN_ENV = "EOS_COMMS_JOB_RUN"  # the runner sets it for every agent job
 # Statuses whose ledger note says what went wrong or what was skipped.
 _NOTE_STATUSES = ("partial", "failed", "violated", "timeout", "skipped_offline", "source_unavailable")
 
@@ -33,6 +35,11 @@ def _parser() -> argparse.ArgumentParser:
     run.add_argument("job")
     run.add_argument("--dry", action="store_true")
     sub.add_parser("status")
+    index = sub.add_parser("reindex", help="rebuild the case index from the KB")
+    index.add_argument("--kb", default=None, help="KB root (default: the profile's knowledge root)")
+    auto = sub.add_parser("autonomy", help="show the shadow and guess reports; grant or revoke at a terminal")
+    auto.add_argument("action", nargs="?", choices=("grant", "revoke"), default=None)
+    auto.add_argument("kind", nargs="?", default=None)
     backup = sub.add_parser("backup")
     backup.add_argument("--dest", default=None)
     return parser
@@ -93,6 +100,64 @@ def _status(cfg: CommsConfig, conn=None) -> int:
     return 0
 
 
+def _reindex(args: argparse.Namespace, cfg: CommsConfig) -> int:
+    root = kb_root.knowledge_root(cfg.profile, override=args.kb)
+    if not root.is_dir():
+        raise CommsError(f"kb: {root} is not a directory", "kb")
+    conn = store.open_store(cfg.profile)
+    try:
+        report = reindex.reindex(conn, root)
+        bad = conn.execute("SELECT path, error FROM reindex_errors ORDER BY path").fetchall()
+    finally:
+        conn.close()
+    print(f"ok: indexed {report.cases} cases, {report.subdecisions} sub-decisions, {report.risks} risk items "
+          f"from {root}")
+    for row in bad:
+        print(f"error: {row['path']}: {row['error']}")
+    return 0
+
+
+def _autonomy_change(action: str, kind: str | None, cfg: CommsConfig) -> int:
+    """Grant or revoke autonomy for one case kind. Only at a terminal, only by the user, never in a job."""
+    if os.environ.get(JOB_RUN_ENV):
+        raise CommsError("autonomy: refused, this runs inside a comms job; only the user grants or revokes",
+                         "autonomy")
+    if not kind:
+        raise CommsError(f"autonomy: {action} needs a case kind ({', '.join(KINDS)})", "kind")
+    if kind not in KINDS:
+        raise CommsError(f"kind: {kind!r} is not a case kind ({', '.join(KINDS)})", "kind")
+    if not sys.stdin.isatty():
+        raise CommsError(f"autonomy: {action} needs an interactive terminal", "autonomy")
+    typed = input(f"Type the kind name ({kind}) to {action} autonomy for it: ")
+    if typed.strip() != kind:
+        raise CommsError(f"autonomy: confirmation did not match {kind!r}; nothing changed", "autonomy")
+    conn = store.open_store(cfg.profile)
+    try:
+        if action == "grant":
+            shadow.grant(conn, kind, store.utc_now())
+            print(f"granted: {kind}")
+        else:
+            fallen = shadow.revoke(conn, kind, store.utc_now())
+            print(f"revoked: {kind} ({fallen} open self-confirmations fell back to unconfirmed)")
+    finally:
+        conn.close()
+    return 0
+
+
+def _autonomy(args: argparse.Namespace, cfg: CommsConfig) -> int:
+    if args.action:
+        return _autonomy_change(args.action, args.kind, cfg)
+    if args.kind:
+        raise CommsError("autonomy: a case kind needs grant or revoke before it", "kind")
+    conn = store.open_store(cfg.profile)
+    try:  # the report only reads; nothing here can grant
+        print(shadow.report(conn)["text"])
+        print(guesses.guess_report(conn)["text"])
+    finally:
+        conn.close()
+    return 0
+
+
 def _backup(args: argparse.Namespace, cfg: CommsConfig) -> int:
     conn = store.open_store(cfg.profile)
     try:
@@ -131,6 +196,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             return _run(args, cfg)
         if args.command == "status":
             return _status(cfg)
+        if args.command == "reindex":
+            return _reindex(args, cfg)
+        if args.command == "autonomy":
+            return _autonomy(args, cfg)
         if args.command == "backup":
             return _backup(args, cfg)
         if args.command == "install":

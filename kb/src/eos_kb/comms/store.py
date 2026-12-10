@@ -72,7 +72,51 @@ CREATE TABLE sync_skips(id INTEGER PRIMARY KEY, run_id INTEGER, conversation_id 
 CREATE INDEX idx_sync_skips_run_id ON sync_skips(run_id);
 """
 
-MIGRATIONS: tuple[tuple[int, str], ...] = ((1, _MIGRATION_1), (2, _MIGRATION_2), (3, _MIGRATION_3))
+# Slice 2: case library (cases, sub-decisions, risks, FTS), decisions lane, guesses, sitting,
+# shadow and autonomy state.
+_MIGRATION_4 = """
+ALTER TABLE case_index ADD COLUMN scope TEXT;
+ALTER TABLE case_index ADD COLUMN risk_links_json TEXT;
+ALTER TABLE case_index ADD COLUMN pending_proposal_id TEXT;
+ALTER TABLE case_index ADD COLUMN error TEXT;
+ALTER TABLE subdecision_index ADD COLUMN case_seq INTEGER;
+ALTER TABLE subdecision_index ADD COLUMN date TEXT;
+ALTER TABLE subdecision_index ADD COLUMN options TEXT;
+ALTER TABLE subdecision_index ADD COLUMN kind TEXT;
+ALTER TABLE subdecision_index ADD COLUMN confirmation TEXT;
+ALTER TABLE subdecision_index ADD COLUMN proposal_id TEXT;
+CREATE INDEX idx_subdecision_case ON subdecision_index(case_id);
+CREATE TABLE risk_index(id TEXT PRIMARY KEY, title TEXT, body TEXT, linked_cases_json TEXT);
+CREATE VIRTUAL TABLE case_fts USING fts5(ref UNINDEXED, ref_kind UNINDEXED, body);
+CREATE TABLE case_proposals(proposal_id TEXT PRIMARY KEY, case_id TEXT NOT NULL, target TEXT NOT NULL,
+    state TEXT NOT NULL, case_kind TEXT, new_kinds_json TEXT);
+CREATE TABLE reindex_errors(path TEXT PRIMARY KEY, error TEXT NOT NULL);
+CREATE TABLE observation_cases(observation_id INTEGER NOT NULL, case_id TEXT NOT NULL,
+    PRIMARY KEY(observation_id, case_id));
+ALTER TABLE shadow ADD COLUMN case_id TEXT;
+ALTER TABLE shadow ADD COLUMN proposal_id TEXT;
+ALTER TABLE shadow ADD COLUMN created_at TEXT;
+ALTER TABLE shadow ADD COLUMN source TEXT;
+CREATE UNIQUE INDEX idx_shadow_proposal ON shadow(proposal_id);
+CREATE TABLE autonomy_grants(case_kind TEXT PRIMARY KEY, granted_at TEXT NOT NULL, revoked_at TEXT);
+CREATE TABLE autonomy_events(id INTEGER PRIMARY KEY, case_kind TEXT NOT NULL, action TEXT NOT NULL,
+    at TEXT NOT NULL);
+CREATE TABLE self_confirmations(proposal_id TEXT PRIMARY KEY, case_id TEXT NOT NULL, case_kind TEXT NOT NULL,
+    confirmed_at TEXT NOT NULL, sampled INTEGER NOT NULL DEFAULT 0);
+ALTER TABLE sitting_queue ADD COLUMN klass INTEGER NOT NULL DEFAULT 4;
+ALTER TABLE sitting_queue ADD COLUMN outcome TEXT;
+ALTER TABLE sitting_queue ADD COLUMN sitting_id INTEGER;
+ALTER TABLE sitting_queue ADD COLUMN note TEXT;
+CREATE UNIQUE INDEX idx_sitting_open_subject ON sitting_queue(kind, subject_id) WHERE done_at IS NULL;
+CREATE TABLE sittings(id INTEGER PRIMARY KEY, opened_at TEXT NOT NULL, local_day TEXT NOT NULL,
+    closed_at TEXT);
+ALTER TABLE guesses ADD COLUMN created_at TEXT;
+ALTER TABLE guesses ADD COLUMN case_kind TEXT;
+ALTER TABLE threads ADD COLUMN conflicts_with TEXT;
+"""
+
+MIGRATIONS: tuple[tuple[int, str], ...] = (
+    (1, _MIGRATION_1), (2, _MIGRATION_2), (3, _MIGRATION_3), (4, _MIGRATION_4))
 
 
 def utc_now() -> datetime:

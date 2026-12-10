@@ -145,6 +145,7 @@ def test_card_put_and_card_with_run_ids(env, conn):
 
 def test_guess_text_in_draft_is_refused(env, conn):
     seed_thread(env, conn)
+    conn.execute("INSERT OR IGNORE INTO case_index(case_id, confirmation) VALUES ('migration-ordering', 'confirmed')")
     call(env, conn, "comms_guess_put", thread_id="T1", predicted_call="Ask for the order to be reversed",
          backing_cases=["migration-ordering"], confidence=0.6)
     with pytest.raises(CommsError) as exc:

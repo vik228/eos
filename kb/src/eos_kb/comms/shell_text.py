@@ -119,6 +119,20 @@ def data_view(command: str) -> str | None:
     return "\n".join(kept)
 
 
+def simple_commands(command: str) -> list[list[str]] | None:
+    """The words of each simple command in a plain command list, or None when it cannot be split safely."""
+    segments = _segments(unwrap(command))
+    if segments is None:
+        return None
+    result: list[list[str]] = []
+    for segment in segments:
+        words = _command_words(segment)
+        if words is None:
+            return None
+        result.append(words)
+    return result
+
+
 def _verb_and_args(words: list[str]) -> tuple[str | None, str | None]:
     verb = raw = None
     i = 2

@@ -10,7 +10,7 @@ from .lanes import LANES, rank
 
 _SQL = """
 SELECT c.id AS card_id, t.id AS thread_id, t.lane, t.title, t.author, t.permalink, t.state,
-       t.blocked, t.author_rank, t.stakes_level, t.stakes_reason, t.urgent,
+       t.blocked, t.author_rank, t.conflicts_with, t.stakes_level, t.stakes_reason, t.urgent,
        t.created_at, t.last_activity_at
 FROM threads t JOIN cards c ON c.id = (
     SELECT MAX(id) FROM cards WHERE thread_id = t.id AND status = 'open')
@@ -41,4 +41,6 @@ def item_line(row: dict[str, Any], now: datetime, *, ids: bool = False) -> str:
     who = row["author"] or "unknown"
     age = age_text(row["created_at"] or row["last_activity_at"], now)
     prefix = f"#{row['card_id']} " if ids else ""
-    return f"- {prefix}[{row['lane']}] {label} ({who}, {age})"
+    conflict = row.get("conflicts_with")
+    tail = f" - conflicts with {conflict}" if ids and row["lane"] == "decisions" and conflict else ""
+    return f"- {prefix}[{row['lane']}] {label} ({who}, {age}){tail}"

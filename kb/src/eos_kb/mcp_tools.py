@@ -939,7 +939,7 @@ def dispatch_tool(kb_root: Path, profile: str, name: str, arguments: dict[str, A
     args = arguments or {}
     if name.startswith("comms_"):
         try:
-            return comms_dispatch(profile, name, args)
+            return comms_dispatch(profile, name, args, kb_root=kb_root)
         except CommsError as exc:
             raise McpToolError(str(exc)) from exc
     if name in ("eos_rules", "eos_skill"):

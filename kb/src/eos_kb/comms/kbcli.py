@@ -32,6 +32,13 @@ VERBS: Final[dict[str, str]] = {
     "batch-preview": "comms_batch_preview",
     "urgent-preview": "comms_urgent_preview",
     "notification-record": "comms_notification_record",
+    "case-search": "comms_case_search",
+    "shadow-report": "comms_shadow_report",
+    "guess-report": "comms_guess_report",
+    "case-propose": "comms_case_propose",
+    "observation-put": "comms_observation_put",
+    "guess-score": "comms_guess_score",
+    "sitting-answer": "comms_sitting_answer",
 }
 
 
@@ -49,9 +56,10 @@ def configure(verb: str, parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--profile", help="comms profile (default: env EOS_COMMS_PROFILE)")
     parser.add_argument("--args-json", dest="args_json",
                         help="JSON object with the tool arguments; use - to read it from stdin")
+    if verb in ("pending", "threads", "case-search"):
+        parser.add_argument("--limit", type=_positive)
     if verb in ("pending", "threads"):
         parser.add_argument("--lane", choices=("asks", "decisions", "waiting"))
-        parser.add_argument("--limit", type=_positive)
     if verb == "threads":
         parser.add_argument("--state", choices=("open_ask", "answered", "waiting_on_other", "closed", "info"))
         parser.add_argument("--untriaged", action="store_true", default=None)
