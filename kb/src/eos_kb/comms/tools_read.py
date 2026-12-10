@@ -80,7 +80,9 @@ def comms_status(profile: str, *, environ: Mapping[str, str] | None = None,
     caps = {h: {"used": used.get(h, 0), "cap": cap} for h, cap in cfg.harness.daily_caps.items()}
     for harness, n in used.items():
         caps.setdefault(harness, {"used": n, "cap": None})
-    lines = [f"- {r['job']}: {r['status'] or r['exit']} at {r['started_at']} ({r['harness']})" for r in last]
+    lines = [f"- {r['job']}: {r['status'] or r['exit']} at {r['started_at']} ({r['harness']})"
+             + (f": {r['note']}" if r["status"] in ("partial", "failed", "violated", "timeout", "skipped_offline")
+                and r["note"] else "") for r in last]
     lines += [f"- cap {h}: {v['used']}/{v['cap'] if v['cap'] is not None else 'none'}" for h, v in caps.items()]
     return {"text": "\n".join(["Last run per job and caps used today.", *lines]), "last_runs": last, "caps": caps}
 

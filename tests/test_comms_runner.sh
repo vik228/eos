@@ -41,13 +41,14 @@ grep -q "^error: path:" "$tmp/out"
 # Darwin install renders launchd files and uninstall removes them.
 "$comms" --profile work install --platform darwin >"$tmp/install.out"
 agents="$HOME/Library/LaunchAgents"
-for job in sync light_check triage card_research batch_notify text_expiry; do
+for job in pre_batch light_check text_expiry; do
   plist="$agents/com.eos.comms.work.$job.plist"
   [[ -f "$plist" ]]
   if command -v plutil >/dev/null 2>&1; then plutil -lint "$plist" >/dev/null; fi
   grep -q "scripts/eos-comms" "$plist"
 done
-[[ ! -e "$agents/com.eos.comms.work.case_extract.plist" ]]
+[[ ! -e "$agents/com.eos.comms.work.case_extract.plist" && ! -e "$agents/com.eos.comms.work.sync.plist" ]]
+grep -q "<key>PATH</key>" "$agents/com.eos.comms.work.light_check.plist"
 grep -q "skipped: case_extract" "$tmp/install.out"
 "$comms" --profile work uninstall --platform darwin >/dev/null
 [[ -z "$(ls "$agents")" ]]
@@ -55,8 +56,8 @@ grep -q "skipped: case_extract" "$tmp/install.out"
 # Linux install renders systemd user units and uninstall removes them.
 "$comms" --profile work install --platform linux >/dev/null
 units="$HOME/.config/systemd/user"
-grep -q "OnCalendar=.*09:40:00 Asia/Kolkata" "$units/eos-comms-work-sync.timer"
-grep -q "Type=oneshot" "$units/eos-comms-work-sync.service"
+grep -q "OnCalendar=.*09:40:00 Asia/Kolkata" "$units/eos-comms-work-pre_batch.timer"
+grep -q "Type=oneshot" "$units/eos-comms-work-pre_batch.service"
 "$comms" --profile work uninstall --platform linux >/dev/null
 [[ -z "$(ls "$units")" ]]
 
@@ -66,7 +67,7 @@ grep -q "Type=oneshot" "$units/eos-comms-work-sync.service"
 
 # Dry run lists what sync would read and launches nothing.
 "$comms" --profile work run sync --dry >"$tmp/dry.out"
-grep -q '"platform"' "$tmp/dry.out"
+grep -q '"C0TEST0101"' "$tmp/dry.out"
 grep -q '"dry": true' "$tmp/dry.out"
 if "$comms" --profile work status | grep -q "^sync:"; then echo "dry run wrote a ledger row" >&2; exit 1; fi
 

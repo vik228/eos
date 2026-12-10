@@ -13,6 +13,9 @@ You never post anywhere. Never reply, react, approve or merge for the user. A ca
 ## Tools
 Use the comms_* MCP tools. If the MCP is not connected, use `kb comms <verb> --json`. Never open the SQLite file.
 
+## Files
+Message text leaves you only through the comms tools, after their filter. Never write message text, digests or notes to a file, and never use the shell or a script to process message text. The only file you may write is the handoff file in your run directory. The runner checks this after the run: a file written anywhere else marks the run `violated`.
+
 ## Inputs
 Threads from `comms_threads` with `needs_card` true (triaged, open, no open card). The run context gives the profile and the run id. Use that run id exactly.
 

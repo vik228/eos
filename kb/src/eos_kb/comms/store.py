@@ -65,7 +65,14 @@ CREATE INDEX idx_runs_job_started_at ON runs(job, started_at);
 CREATE INDEX idx_cards_thread_id ON cards(thread_id);
 """
 
-MIGRATIONS: tuple[tuple[int, str], ...] = ((1, _MIGRATION_1), (2, _MIGRATION_2))
+# Why a sync run did not read a watched conversation. The runner reads these per run id.
+_MIGRATION_3 = """
+CREATE TABLE sync_skips(id INTEGER PRIMARY KEY, run_id INTEGER, conversation_id TEXT, reason TEXT,
+    created_at TEXT);
+CREATE INDEX idx_sync_skips_run_id ON sync_skips(run_id);
+"""
+
+MIGRATIONS: tuple[tuple[int, str], ...] = ((1, _MIGRATION_1), (2, _MIGRATION_2), (3, _MIGRATION_3))
 
 
 def utc_now() -> datetime:

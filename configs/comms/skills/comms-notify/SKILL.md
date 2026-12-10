@@ -13,6 +13,9 @@ Post exactly the batch text from `comms_batch_preview` to the self channel named
 ## Tools
 Use the comms_* MCP tools. If the MCP is not connected, use `kb comms <verb> --json`. Never open the SQLite file.
 
+## Files
+Message text leaves you only through the comms tools, after their filter. Never write message text, digests or notes to a file, and never use the shell or a script to process message text. The only file you may write is the handoff file in your run directory. The runner checks this after the run: a file written anywhere else marks the run `violated`.
+
 ## Steps
 1. Call `comms_batch_preview`. It returns the message text and the card ids, and writes nothing.
 2. If the text is empty (nothing pending), stop. Post nothing and record nothing.

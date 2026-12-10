@@ -11,7 +11,7 @@ import os
 import re
 import shutil
 import subprocess
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, tzinfo
 from pathlib import Path
 from typing import Mapping
@@ -27,6 +27,12 @@ from .config import SLICE1_AGENT_JOBS, CommsConfig, JobConfig
 BEFORE_BATCH_OFFSETS = {"sync": 20, "triage": 15, "card_research": 10}
 BEFORE_BATCH_DEFAULT = 20
 RUNNABLE_JOBS = (*SLICE1_AGENT_JOBS, "text_expiry")
+# Installed as one ordered sequence (`eos-comms run pre_batch`) when they keep their default schedules.
+PRE_BATCH = "pre_batch"
+PRE_BATCH_JOBS = ("sync", "triage", "card_research", "batch_notify")
+# launchd and systemd start jobs with almost no PATH. The job gets the PATH of the shell that ran
+# `install`, so the harness wrapper finds the same tools as in a terminal. This is the fallback.
+DEFAULT_PATH = "/usr/bin:/bin:/usr/sbin:/sbin"
 _DAYS = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
 _PASS_ENV = ("EOS_PROFILE_ROOT", "EOS_COMMS_STATE_ROOT", "EOS_KB_HOME", "EOS_KB_PYTHON", "EOS_COMMS_LOG_ROOT")
 
@@ -140,7 +146,8 @@ def _install_dir(platform: str, environ: Mapping[str, str]) -> Path:
 
 
 def _passed_env(environ: Mapping[str, str]) -> dict[str, str]:
-    values = {"EOS_ROOT": str(_root(environ))}
+    values = {"EOS_ROOT": str(_root(environ)), "HOME": str(_home(environ)),
+              "PATH": environ.get("PATH") or DEFAULT_PATH}
     values.update({k: environ[k] for k in _PASS_ENV if environ.get(k)})
     return values
 
@@ -262,18 +269,40 @@ def _own_files(platform: str, profile: str, directory: Path) -> list[Path]:
     return sorted(p for p in directory.iterdir() if pattern.match(p.name))
 
 
+def pre_batch_grouped(cfg: CommsConfig) -> bool:
+    """True when sync, triage and card_research run before each batch and batch_notify at it."""
+    jobs = cfg.jobs
+    return (all(name in jobs and jobs[name].runner == "agent" for name in PRE_BATCH_JOBS)
+            and all(jobs[name].schedule == "before_batch" for name in PRE_BATCH_JOBS[:3])
+            and jobs["batch_notify"].schedule == "batch_times")
+
+
+def _scheduled_jobs(cfg: CommsConfig) -> tuple[list[JobConfig], list[tuple[str, str]]]:
+    grouped = pre_batch_grouped(cfg)
+    jobs: list[JobConfig] = []
+    skipped: list[tuple[str, str]] = []
+    for name, job in cfg.jobs.items():
+        if name not in RUNNABLE_JOBS:
+            skipped.append((name, "not built in this release"))
+        elif not (grouped and name in PRE_BATCH_JOBS):
+            jobs.append(job)
+    if grouped:
+        # Starts at the sync offset; the sequence waits for the batch time before batch_notify.
+        jobs.insert(0, replace(cfg.jobs["sync"], name=PRE_BATCH))
+    return jobs, skipped
+
+
 def install(cfg: CommsConfig, platform: str, environ: Mapping[str, str] | None = None,
             zone: tzinfo | None = None) -> InstallReport:
     env = os.environ if environ is None else environ
     directory = _install_dir(platform, env)
     log_root(platform, env).mkdir(parents=True, exist_ok=True)
     written: list[Path] = []
-    skipped: list[tuple[str, str]] = []
-    for name, job in cfg.jobs.items():
-        if name not in RUNNABLE_JOBS:
-            skipped.append((name, "not built in this release"))
-            continue
-        schedule = resolve_schedule(job, cfg.delivery.batch_times)
+    jobs, skipped = _scheduled_jobs(cfg)
+    for job in jobs:
+        name = job.name
+        schedule = resolve_schedule(replace(job, name="sync") if name == PRE_BATCH else job,
+                                    cfg.delivery.batch_times)
         if platform == "darwin":
             path = directory / f"{label(cfg.profile, name)}.plist"
             _write(path, render_plist(cfg, job, schedule, env, zone), True)

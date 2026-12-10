@@ -27,8 +27,9 @@ refuses a path inside it.
 scripts/eos-comms --profile work validate
 scripts/eos-comms --profile work run sync --dry     # shows the plan, launches nothing
 scripts/eos-comms --profile work run text_expiry
-scripts/eos-comms --profile work status             # last run per job, caps used today
-scripts/eos-comms --profile work install            # one launchd (macOS) or systemd timer (Linux) entry per job
+scripts/eos-comms --profile work run pre_batch      # sync, triage, card_research, then batch_notify
+scripts/eos-comms --profile work status             # last run per job, notes for partial/failed runs, caps used today
+scripts/eos-comms --profile work install            # one launchd (macOS) or systemd timer (Linux) entry per schedule
 scripts/eos-comms --profile work uninstall
 scripts/eos-comms --profile work backup [--dest DIR]
 kb comms pending --profile work
@@ -39,6 +40,39 @@ kb comms labels --profile work --last 1
 without loading them. launchd has no time zone setting, so batch times are
 converted to the machine's zone at install time: re-run `install` after a
 daylight saving change. systemd timers carry the zone themselves.
+
+`install` writes the `PATH` and `HOME` of the shell that runs it into every
+schedule file, because launchd and systemd start jobs with almost no `PATH` and
+the harness wrapper's startup check (`eos doctor`) needs tools such as `tmux`
+and `nvim`. Run `install` from a normal terminal, and again after moving tools.
+
+When `sync`, `triage` and `card_research` use `before_batch` and `batch_notify`
+uses `batch_times`, they are installed as one `pre_batch` schedule. It starts at
+the sync offset (20 minutes before each batch), runs the three jobs in order,
+waits for the batch time and then runs `batch_notify`. A violation stops the
+sequence; a partial or failed step does not. With any other schedule the jobs
+keep their own entries.
+
+### Run statuses
+
+- `ok`, `failed`, `timeout`, `violated` as usual.
+- `partial`: a `sync` that did not read every watched conversation. A watched
+  conversation counts as read only when its cursor was saved during the run. The
+  note lists each skipped id and name with the reason the agent recorded through
+  `comms_sync_skip`, or `not read, no reason given`. Exit code 0.
+- `skipped_offline`: no connectivity host answered before launch (any one of
+  `api.anthropic.com`, `slack.com`, `chatgpt.com` on 443; override with
+  `EOS_COMMS_CONNECTIVITY_HOSTS=host:port,...`). No harness, no cap use, no
+  retry, exit code 0. A `batch_notify` skipped offline is sent by the next agent
+  job that finds the network up, if it is less than
+  `delivery.offline_catch_up_hours` (default 3) late; an older one folds into
+  the next batch, which is built from all open cards.
+- `skipped_cap`, `skipped_empty`, `skipped_locked`, `not_built`.
+
+`items_touched` is the number of distinct threads the agent saved through a comms
+write tool (`comms_thread_upsert`, `comms_triage_put`, `comms_card_put`,
+`comms_guess_put`) that did not return an error. Calls made through the shell
+(`kb comms ...`) are not counted.
 
 ## Rules the code enforces
 
@@ -61,11 +95,22 @@ daylight saving change. systemd timers carry the zone themselves.
   watch state. Threads whose conversation id equals `self_channel`, or whose
   stored row is `excluded`, are ignored.
 - The shell check on agent tool calls is a best-effort deny list (curl, wget, nc,
-  ssh, scp, mail, gh writes, git push, at any path). An interpreter such as
-  `python -c` with urllib cannot be caught by a regex.
+  ssh, scp, mail, gh writes, quoted or not, git push, at any path). An
+  interpreter such as `python -c` with urllib cannot be caught by a regex.
+- Message text leaves the agent only through the comms tools. A file written
+  outside the agent's run directory marks the run `violated`: Write, Edit and
+  NotebookEdit calls, codex file changes, and shell redirection (`>`, `>>`,
+  `&>`, `tee`). Not caught: files written from inside an interpreter or script,
+  other writing commands (`cp`, `mv`, `dd`, `sed -i`, `curl -o`), and what the
+  harness stores on its own, such as large tool results it saves to its session
+  folder.
+- Watch entries are `{ id: <conversation id>, name: <readable name> }` (or a bare
+  id). Jobs use the id; the name is only for people.
 - A thread needs a known conversation: call `comms_conversation_upsert` first.
 - `harness.daily_caps` keys must be agents named in `harness.primary` or
   `harness.fallback`, and a job with `harness: fallback` needs `harness.fallback`.
+  Every harness an agent job can run on (primary, and fallback when a job may
+  fall back or uses it directly) must have a cap.
 - Jev is used only with the profile's own key (`TYPESAFE_API_KEY_<PROFILE>`)
   and only for sources with `jev: allowed`.
 - A draft that contains a stored guess is refused.

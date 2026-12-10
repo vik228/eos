@@ -115,8 +115,7 @@ def test_install_darwin_writes_runnable_jobs_only_and_cleans_stale(tmp_path):
     stale.write_text("x"); other.write_text("x")
     report = schedule.install(c, "darwin", e, UTC)
     names = sorted(p.name for p in report.written)
-    assert names == sorted(f"com.eos.comms.work.{j}.plist" for j in
-                           ("sync", "light_check", "triage", "card_research", "batch_notify", "text_expiry"))
+    assert names == sorted(f"com.eos.comms.work.{j}.plist" for j in ("pre_batch", "light_check", "text_expiry"))
     assert {n for n, _ in report.skipped} == {"case_extract", "watch_refresh", "sitting_prep", "store_check"}
     assert not stale.exists() and other.exists() and report.removed == [stale]
     for path in report.written:
@@ -132,9 +131,10 @@ def test_install_and_uninstall_linux(tmp_path):
     c, e = cfg(), env(tmp_path)
     report = schedule.install(c, "linux", e)
     base = tmp_path / ".config" / "systemd" / "user"
-    assert (base / "eos-comms-work-sync.timer").is_file() and (base / "eos-comms-work-sync.service").is_file()
-    assert not (base / "eos-comms-work-case_extract.timer").exists() and len(report.written) == 12
-    assert len(schedule.uninstall(c, "linux", e)) == 12 and not list(base.iterdir())
+    assert (base / "eos-comms-work-pre_batch.timer").is_file() and (base / "eos-comms-work-pre_batch.service").is_file()
+    assert "OnCalendar=*-*-* 09:40:00 Asia/Kolkata" in (base / "eos-comms-work-pre_batch.timer").read_text()
+    assert not (base / "eos-comms-work-sync.timer").exists() and len(report.written) == 6
+    assert len(schedule.uninstall(c, "linux", e)) == 6 and not list(base.iterdir())
 
 
 def test_install_never_calls_launchctl_when_skipped(tmp_path, monkeypatch):
@@ -167,3 +167,65 @@ def test_failed_plutil_lint_removes_tmp_file(tmp_path, monkeypatch):
     with pytest.raises(subprocess.CalledProcessError):
         schedule._write(target, "bad", True)
     assert not target.exists() and not (tmp_path / "x.plist.tmp").exists()
+
+
+def _doctor_tools() -> list[str]:
+    """The tools the harness wrapper's startup check (`eos doctor`) requires on PATH."""
+    import re
+    match = re.search(r"for tool in ([^;]+); do", (REPO / "scripts" / "eos").read_text())
+    assert match, "eos doctor tool list not found"
+    return match.group(1).split()
+
+
+def _fake_tools(tmp_path: Path) -> Path:
+    tools = tmp_path / "install-shell-bin"
+    tools.mkdir()
+    for name in _doctor_tools():
+        exe = tools / name
+        exe.write_text("#!/bin/sh\nexit 0\n")
+        exe.chmod(0o755)
+    return tools
+
+
+def test_rendered_job_can_resolve_the_harness_wrapper_tools(tmp_path):
+    import subprocess
+    tools = _fake_tools(tmp_path)
+    e = {**env(tmp_path), "PATH": f"{tools}:/usr/bin:/bin"}
+    c = cfg()
+    data = plistlib.loads(schedule.render_plist(
+        c, c.jobs["light_check"], schedule.Schedule(interval_seconds=1800), e, UTC).encode())
+    rendered = data["EnvironmentVariables"]
+    assert rendered["HOME"] == str(tmp_path) and rendered["PATH"] == f"{tools}:/usr/bin:/bin"
+    # launchd starts the job with only the rendered variables.
+    check = "for t in " + " ".join(_doctor_tools()) + '; do command -v "$t" >/dev/null || { echo "missing $t"; exit 1; }; done'
+    probe = subprocess.run(["/usr/bin/env", "-i", *(f"{k}={v}" for k, v in rendered.items()), "/bin/sh", "-c", check],
+                           capture_output=True, text=True)
+    assert probe.returncode == 0, probe.stdout + probe.stderr
+    service, _ = schedule.render_systemd(c, c.jobs["light_check"], schedule.Schedule(interval_seconds=1800), e)
+    assert f'Environment="PATH={tools}:/usr/bin:/bin"' in service and f'Environment="HOME={tmp_path}"' in service
+
+
+def test_rendered_job_without_install_path_uses_the_system_default(tmp_path):
+    c = cfg()
+    e = {k: v for k, v in env(tmp_path).items() if k != "PATH"}
+    data = plistlib.loads(schedule.render_plist(
+        c, c.jobs["light_check"], schedule.Schedule(interval_seconds=1800), e, UTC).encode())
+    assert data["EnvironmentVariables"]["PATH"] == "/usr/bin:/bin:/usr/sbin:/sbin"
+
+
+def test_pre_batch_jobs_install_as_one_sequence_at_the_sync_offset(tmp_path):
+    c, e = cfg(), env(tmp_path)
+    report = schedule.install(c, "darwin", e, UTC)
+    names = sorted(p.name for p in report.written)
+    assert names == sorted(f"com.eos.comms.work.{j}.plist" for j in ("pre_batch", "light_check", "text_expiry"))
+    data = plistlib.loads((tmp_path / "Library" / "LaunchAgents" / "com.eos.comms.work.pre_batch.plist").read_bytes())
+    assert data["ProgramArguments"][-2:] == ["run", "pre_batch"]
+    assert [(d["Hour"], d["Minute"]) for d in data["StartCalendarInterval"]] == [(4, 10), (8, 10), (12, 10)]
+
+
+def test_pre_batch_jobs_with_custom_schedules_stay_separate(tmp_path):
+    from dataclasses import replace
+    c = cfg()
+    c = replace(c, jobs={**c.jobs, "triage": replace(c.jobs["triage"], schedule="hourly")})
+    names = sorted(p.name for p in schedule.install(c, "darwin", env(tmp_path), UTC).written)
+    assert "com.eos.comms.work.pre_batch.plist" not in names and "com.eos.comms.work.triage.plist" in names
