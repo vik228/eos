@@ -403,6 +403,9 @@ def _check_requires(sources: dict[str, SourceConfig], jobs: dict[str, JobConfig]
                 raise _fail(key, "must be <source>.read or <source>.post for a configured source")
             if not source.tool_for(capability):
                 raise _fail(key, f"sources.{source_name}.{CAPABILITIES[capability]} is not set")
+            if job.mcp_servers is not None and not source.server:
+                raise _fail(f"sources.{source_name}.server",
+                            f"is required: jobs.{name} limits its MCP servers and requires {entry}")
             if job.mcp_servers is not None and source.server and source.server not in job.mcp_servers:
                 raise _fail(f"jobs.{name}.mcp_servers", f"must keep '{source.server}', which {entry} needs")
 

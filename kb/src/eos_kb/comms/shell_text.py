@@ -15,14 +15,18 @@ import shlex
 # Codex logs every command as `/bin/zsh -lc '<script>'`: the script is what runs.
 _WRAPPED = re.compile(r"^\s*(?:\S*/)?(?:ba|z|da)?sh\s+-l?c\s+(.+)$", re.DOTALL)
 # Commands that can neither reach the network nor run another command from their arguments.
-_DATA_COMMANDS = frozenset({"echo", "head", "tail", "jq", "wc", "sort", "uniq", "grep", "true"})
+_DATA_COMMANDS = frozenset({"echo", "head", "tail", "jq", "wc", "uniq", "grep", "true"})
 _SEPARATORS = ";&|\n"
 _VALUE_OPTIONS = ("--profile", "--args-json")
 _UNSAFE = "`(){}"
 
 
 def unwrap(command: str) -> str:
-    """The script inside up to three `sh -c '...'` style wrappers."""
+    """The script inside up to three `sh -c '...'` style wrappers.
+
+    Only a wrapper that is the whole command is unwrapped: in `bash -c 'x'; curl ...` the curl runs
+    too, so that command is returned as written.
+    """
     for _ in range(3):
         match = _WRAPPED.match(command)
         if not match:
@@ -31,7 +35,7 @@ def unwrap(command: str) -> str:
             parts = shlex.split(match.group(1))
         except ValueError:
             break
-        if not parts:
+        if len(parts) != 1:
             break
         command = parts[0]
     return command
@@ -60,6 +64,10 @@ def _segments(text: str) -> list[str] | None:
             current.append(char)
             i += 1
             char = text[i]
+        elif char == "$" and text[i + 1:i + 2] in ("'", '"'):
+            return None  # `$'...'` and `$"..."` quote differently from plain quotes
+        elif char == "#" and (not current or current[-1].isspace()):
+            return None  # a comment: the shell ignores quotes inside it, the split would not
         elif char in "'\"":
             quote = char
         elif char in _UNSAFE or text.startswith("$(", i) or text.startswith("<<", i):
@@ -102,7 +110,7 @@ def data_view(command: str) -> str | None:
         if not words:
             return None
         program = words[0].rsplit("/", 1)[-1]
-        if program == "kb" and words[1:2] == ["comms"]:
+        if words[0] == "kb" and words[1:2] == ["comms"]:  # the kb on PATH, never a path to some kb
             kept.append("kb comms")
         elif program in _DATA_COMMANDS:
             kept.append(segment)
@@ -134,7 +142,7 @@ def kb_comms_calls(command: str) -> list[tuple[str, dict]]:
     found: list[tuple[str, dict]] = []
     for segment in _segments(unwrap(command)) or []:
         words = _command_words(segment) or []
-        if not words or words[0].rsplit("/", 1)[-1] != "kb" or words[1:2] != ["comms"]:
+        if not words or words[0] != "kb" or words[1:2] != ["comms"]:
             continue
         verb, raw = _verb_and_args(words)
         try:

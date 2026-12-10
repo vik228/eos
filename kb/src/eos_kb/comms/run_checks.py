@@ -24,7 +24,8 @@ _SHELL_TOOLS = ("Bash", "command_execution")
 _HEREDOC = re.compile(r"<<-?\s*(['\"]?)(\w+)\1[^\n]*\n.*?\n\s*\2\s*(?:\n|$)", re.DOTALL)
 _QUOTED = re.compile(r"'([^']*)'|\"((?:\\.|[^\"\\])*)\"")
 _TESTS = re.compile(r"\[\[.*?\]\]|\$?\(\(.*?\)\)", re.DOTALL)  # `>` there compares, it does not write
-_REDIRECT = re.compile(r"(?:&>>?|\d*>>?|>\|)\s*([^\s;&|<>()]+)")
+_REDIRECT = re.compile(r"(&>>?|\d*>&|\d*>>?|>\|)\s*([^\s;&|<>()]+)")
+_DESCRIPTOR = re.compile(r"^(?:\d+|-)$")  # after `>&`: `2>&1`, `>&-` name a descriptor, not a file
 _TEE = re.compile(r"(?:^|[\s;&|(])tee((?:\s+-\S+)*)\s+([^\s;&|<>()]+)")
 _SLOT = re.compile(r"\x00(\d+)\x00")
 
@@ -70,7 +71,9 @@ def _shell_targets(command: str) -> list[str]:
         quoted.append(match.group(1) if match.group(1) is not None else match.group(2))
         return f"\x00{len(quoted) - 1}\x00"
     text = _TESTS.sub(" ", _QUOTED.sub(slot, text))
-    raw = [m.group(1) for m in _REDIRECT.finditer(text)] + [m.group(2) for m in _TEE.finditer(text)]
+    raw = [m.group(2) for m in _REDIRECT.finditer(text)
+           if not (m.group(1).endswith(">&") and _DESCRIPTOR.match(m.group(2)))]
+    raw += [m.group(2) for m in _TEE.finditer(text)]
     return [_SLOT.sub(lambda m: quoted[int(m.group(1))], target) for target in raw]
 
 

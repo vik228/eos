@@ -29,7 +29,8 @@ SHELL_TOOLS = frozenset({"Bash", "command_execution"})
 _CMD_START = r"(?:^|[\s;&|(`'\"])"
 _NETWORK_RE = re.compile(
     _CMD_START + r"(?:\S*/)?(?:curl|wget|nc|ssh|scp|sendmail|mail)\b|https?://|\bgit\b[^;&|\n]*\bpush\b"
-    r"|chat\.postMessage")
+    r"|chat\.postMessage|/dev/(?:tcp|udp)/")
+_DEV_NET = re.compile(r"/dev/(?:tcp|udp)/")  # bash network redirects, checked on the whole command
 _GH_RE = re.compile(_CMD_START + r"(?:\S*/)?[\"']?gh[\"']?(?=\s)(?:\s+(\S+))?(?:\s+(\S+))?")
 _GH_READ = {("pr", "view"), ("pr", "list"), ("pr", "diff"), ("pr", "checks"),
             ("issue", "view"), ("issue", "list")}
@@ -207,7 +208,7 @@ def _shell_violation(command: str) -> bool:
     # `kb comms` arguments are data for the local store; everything else is checked as written.
     view = data_view(command)
     text = view if view is not None else command.strip()
-    if _NETWORK_RE.search(text):
+    if _NETWORK_RE.search(text) or _DEV_NET.search(command):
         return True
     return any((m.group(1), m.group(2)) not in _GH_READ for m in _GH_RE.finditer(text))
 

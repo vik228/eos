@@ -13,21 +13,34 @@ from __future__ import annotations
 
 import json
 import os
+import tempfile
 from pathlib import Path
 from typing import Iterable, Sequence
 
 from .agent_log import AgentLog
 
 
-def remember_servers(cache: Path, names: Iterable[str]) -> None:
-    """Add server names seen in a run's init line to the cache. Names are only added, never dropped."""
+def remember_servers(cache: Path, names: Iterable[str]) -> bool:
+    """Add server names seen in a run's init line to the cache. Names are only added, never dropped.
+
+    Best effort: the cache only narrows later runs, so a failed write returns False and never breaks
+    a run. Each writer uses its own temp file, so two jobs finishing together cannot collide.
+    """
     seen = set(known_servers(cache)) | {n for n in names if isinstance(n, str) and n.strip()}
     if not seen:
-        return
-    cache.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    tmp = cache.with_suffix(".tmp")
-    tmp.write_text(json.dumps(sorted(seen)), encoding="utf-8")
-    os.replace(tmp, cache)
+        return True
+    tmp = None
+    try:
+        cache.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        fd, tmp = tempfile.mkstemp(prefix=".servers-", dir=cache.parent)
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(json.dumps(sorted(seen)))
+        os.replace(tmp, cache)
+        return True
+    except OSError:
+        if tmp is not None:
+            Path(tmp).unlink(missing_ok=True)
+        return False
 
 
 def known_servers(cache: Path) -> list[str]:

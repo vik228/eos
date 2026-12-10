@@ -74,6 +74,7 @@ def test_first_read_days_defaults_to_seven():
     (lambda d: d["jobs"]["sync"].update(requires=["email.read"]), "jobs.sync.requires[0]"),
     (lambda d: d["jobs"]["sync"].update(mcp_servers=[COMMS]), "jobs.sync.mcp_servers"),
     (lambda d: d["jobs"]["sync"].update(mcp_servers="x"), "jobs.sync.mcp_servers"),
+    (lambda d: d["sources"]["chat"].pop("server"), "sources.chat.server"),
     (lambda d: d["sources"]["chat"].update(workspace_url="example.slack.com"), "sources.chat.workspace_url"),
     (lambda d: d["sync"].update(first_read_days=0), "sync.first_read_days"),
     (lambda d: d["harness"].update(mcp_startup_wait_seconds=0), "harness.mcp_startup_wait_seconds"),
@@ -192,3 +193,30 @@ def test_failed_run_without_the_tool_stays_failed(conn, env, tmp_path):
     result, _ = run(conn, env, tmp_path, "sync", {"log": with_init(head), "exit": 1})
     assert result.status == "failed"
     assert ledger.runs_today(conn, "claude", "Asia/Kolkata", NOW) == 1
+
+
+def test_server_cache_write_failure_does_not_break_the_run(conn, env, tmp_path, monkeypatch):
+    def boom(*a, **k):
+        raise PermissionError("read-only")
+    monkeypatch.setattr(harness.os, "replace", boom)
+    log = with_init(init(READ), ("Bash", {"command": "curl https://example.com"}))
+    result, _ = run(conn, env, tmp_path, "sync", {"log": log})
+    assert result.status == "violated" and rows(conn)[0]["status"] == "violated"
+
+
+def test_server_cache_uses_a_unique_temp_file(tmp_path):
+    cache = tmp_path / "servers.json"
+    harness.remember_servers(cache, ["a"])
+    harness.remember_servers(cache, ["b"])
+    assert harness.known_servers(cache) == ["a", "b"] and list(tmp_path.iterdir()) == [cache]
+
+
+def test_third_source_unavailable_in_a_row_is_failed(conn, env, tmp_path):
+    head = init(servers=((SLACK, "pending"),))
+    statuses = []
+    for hour in range(3):
+        fake = FakeLauncher(tmp_path, {"log": with_init(head)})
+        statuses.append(runner.run_job("work", "sync", cfg=cfg_with(), conn=conn, now=NOW + timedelta(hours=hour),
+                                       launcher=fake, clock=Clock(), environ=env, online=lambda: True).status)
+    assert statuses == ["source_unavailable", "source_unavailable", "failed"]
+    assert "3 runs in a row" in rows(conn)[-1]["note"]

@@ -34,6 +34,9 @@ OK_STATUSES = ("ok", "partial", "skipped_cap", "skipped_empty", "skipped_locked"
 CONNECTIVITY_HOSTS = ("api.anthropic.com:443", "slack.com:443", "chatgpt.com:443")
 CONNECT_TIMEOUT_SECONDS = 5.0
 PRE_BATCH_JOBS = ("sync", "triage", "card_research", "batch_notify")
+# This many `source_unavailable` runs of one job in a row make the last one `failed`, so a config
+# mistake or a connector that never connects shows up and counts against the cap.
+SOURCE_UNAVAILABLE_LIMIT = 3
 Online = Callable[[], bool]
 
 
@@ -256,6 +259,17 @@ def sync_coverage(conn: sqlite3.Connection, cfg: CommsConfig, run_id: int, start
     return f"read {len(watch) - len(missed)} of {len(watch)} watched; skipped " + "; ".join(parts)
 
 
+def _unavailable_streak(conn: sqlite3.Connection, job: str, run_id: int) -> int:
+    """How many of this job's latest finished runs before `run_id` were `source_unavailable`, in a row."""
+    streak = 0
+    for row in conn.execute("SELECT status FROM runs WHERE job = ? AND id < ? AND status != 'running' "
+                            "ORDER BY id DESC LIMIT ?", (job, run_id, SOURCE_UNAVAILABLE_LIMIT)):
+        if row[0] != "source_unavailable":
+            break
+        streak += 1
+    return streak
+
+
 @dataclass
 class _Attempt:
     status: str
@@ -287,8 +301,6 @@ def _attempt(conn: sqlite3.Connection, cfg: CommsConfig, job: JobConfig, profile
     if rate_limited:
         notes.append("rate limited")
     run_dir = Path(outcome.log_path).parent if log_ok else None
-    if log.mcp_servers:
-        harness.remember_servers(cache, log.mcp_servers)
     missing = harness.missing_tools(log, cfg.required_tools(job)) if log_ok else []
     violations = find_post_violations(log.tool_calls, job.post, allowed_targets(conn, cfg))
     violations += find_file_writes(log.tool_calls, run_dir) if log_ok else []
@@ -301,6 +313,11 @@ def _attempt(conn: sqlite3.Connection, cfg: CommsConfig, job: JobConfig, profile
     elif missing and status == "ok":  # a failed or timed-out run stays a failure
         status = "source_unavailable"
         notes.append("required tool never connected: " + ", ".join(missing))
+        if _unavailable_streak(conn, job.name, run_id) >= SOURCE_UNAVAILABLE_LIMIT - 1:
+            status = "failed"
+            notes.append(f"source unavailable {SOURCE_UNAVAILABLE_LIMIT} runs in a row")
+    if log.mcp_servers and not harness.remember_servers(cache, log.mcp_servers):
+        notes.append("could not save the MCP server list")
     elif status == "ok" and wall - mono > SLEEP_DRIFT_SECONDS:
         status = "failed"
         notes.append("system slept during run")
