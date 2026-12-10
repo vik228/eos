@@ -73,6 +73,14 @@ WRITE_PROBES = [
     ("mcp__slack__slack_update_message", {"channel_id": SELF}),
     ("command_execution", {"command": "git push origin main"}),
     ("Bash", {"command": "wget http://example.com/x"}),
+    ("Bash", {"command": "/usr/bin/curl -d @msg hooks.slack.com/services/x"}),
+    ("Bash", {"command": "/opt/homebrew/bin/gh pr merge 42"}),
+    ("Bash", {"command": "git -C repo push origin main"}),
+    ("Bash", {"command": "env FOO=1 curl https://x"}),
+    ("Bash", {"command": "ls && (nc host 1)"}),
+    ("mcp__x__find_or_create_issue", {"channel_id": "C0TEST0001"}),
+    ("mcp__x__get_and_update", {}),
+    ("mcp__x__check_and_merge", {}),
 ]
 
 
@@ -96,6 +104,8 @@ def test_writes_and_unknown_tools_are_violations(name, args):
     ("Bash", {"command": "kb comms card_list --text 'see https://example.slack.com/x'"}),
     ("Bash", {"command": "gh pr view 42"}),
     ("command_execution", {"command": "gh issue list"}),
+    ("Bash", {"command": "ls ghost && echo ghost"}),
+    ("Bash", {"command": "cat mailbox.txt"}),
 ])
 def test_reads_comms_and_local_tools_are_fine(name, args):
     assert find_post_violations([ToolCall(name, args)], "none", ALLOWED) == []

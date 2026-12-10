@@ -53,10 +53,16 @@ daylight saving change. systemd timers carry the zone themselves.
 - `text_expiry` clears stored text after `text_window_days`: thread text and
   title, card bodies of those threads, and notification bodies older than the
   window. Id, state and permalink stay.
-- `self_channel` should be the channel id. A name works only after sync records
-  the channel: the sync job saves the self channel as a conversation row with
-  watch state `excluded` (its messages are never read), and threads of an
-  excluded conversation, or one named like `self_channel`, are ignored.
+- `self_channel` MUST be the channel id the source uses for your own channel
+  (for example `C0TEST0001`). A name is not accepted for matching. Post targets
+  come only from this config value (a leading `#` is stripped), never from stored
+  rows. `comms_conversation_upsert` marks a row `excluded` only when its id equals
+  `self_channel`; a matching name does nothing, and an existing row keeps its
+  watch state. Threads whose conversation id equals `self_channel`, or whose
+  stored row is `excluded`, are ignored.
+- The shell check on agent tool calls is a best-effort deny list (curl, wget, nc,
+  ssh, scp, mail, gh writes, git push, at any path). An interpreter such as
+  `python -c` with urllib cannot be caught by a regex.
 - A thread needs a known conversation: call `comms_conversation_upsert` first.
 - `harness.daily_caps` keys must be agents named in `harness.primary` or
   `harness.fallback`, and a job with `harness: fallback` needs `harness.fallback`.

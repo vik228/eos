@@ -4,8 +4,8 @@ version: 1
 profile: work
 
 self_channel: "C0TEST0001"         # the only place a scheduled job may post.
-                                   # Use the channel id. A name works only after sync has
-                                   # recorded that channel (its row is stored as excluded).
+                                   # MUST be the channel id the source uses for your own channel
+                                   # (e.g. C0TEST0001). A name is not accepted for matching.
 
 sources:
   chat:

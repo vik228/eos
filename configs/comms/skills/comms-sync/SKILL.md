@@ -14,7 +14,7 @@ You never post anywhere. No messages, no reactions, no replies. Never reply, rea
 Use the comms_* MCP tools. If the MCP is not connected, use `kb comms <verb> --json`. Never open the SQLite file.
 
 ## Inputs
-The run context gives the profile, the watch list, whether filtered DMs are on, the self channel name, the never_store categories and each conversation's cursor (`comms_conversations`).
+The run context gives the profile, the watch list, whether filtered DMs are on, the self channel id, the never_store categories and each conversation's cursor (`comms_conversations`).
 
 ## What to read
 - Only conversations in the watch list, plus DMs when direct messages are `filtered`.

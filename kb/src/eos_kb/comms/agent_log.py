@@ -22,9 +22,13 @@ SEND_VERBS = frozenset({"send", "post"})
 LOCAL_TOOLS = frozenset({"Read", "Write", "Edit", "NotebookEdit", "Glob", "Grep", "TodoWrite", "Task", "Agent",
                          "WebSearch", "WebFetch", "ToolSearch", "Skill"})
 SHELL_TOOLS = frozenset({"Bash", "command_execution"})
+# The shell check is a best-effort deny list. An interpreter such as `python -c` with urllib
+# cannot be caught by a regex; the real guard is the post-run review of the tool calls.
+_CMD_START = r"(?:^|[\s;&|(`'\"])"
 _NETWORK_RE = re.compile(
-    r"(?<![\w./-])(?:curl|wget|nc|ssh|scp|sendmail|mail)\s|https?://|git\s+push\b|chat\.postMessage")
-_GH_RE = re.compile(r"(?<![\w./-])gh(?:\s+(\S+))?(?:\s+(\S+))?")
+    _CMD_START + r"(?:\S*/)?(?:curl|wget|nc|ssh|scp|sendmail|mail)\b|https?://|\bgit\b[^;&|\n]*\bpush\b"
+    r"|chat\.postMessage")
+_GH_RE = re.compile(_CMD_START + r"(?:\S*/)?gh(?=\s)(?:\s+(\S+))?(?:\s+(\S+))?")
 _GH_READ = {("pr", "view"), ("pr", "list"), ("pr", "diff"), ("pr", "checks"),
             ("issue", "view"), ("issue", "list")}
 _SHELL_JOIN = re.compile(r"[;&|`\n]|\$\(")
@@ -150,9 +154,13 @@ def _words(name: str) -> list[str]:
 
 
 def _verb(name: str) -> str | None:
-    """The first word of the tool name's last segment that is a known verb, or None."""
-    for word in _words(name):
-        if word in READ_VERBS or word in WRITE_VERBS:
+    """The verb of a tool name: any write word wins; a read verb counts only with no write word."""
+    words = _words(name)
+    for word in words:
+        if word in WRITE_VERBS:
+            return word
+    for word in words:
+        if word in READ_VERBS:
             return word
     return None
 

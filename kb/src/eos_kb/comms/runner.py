@@ -131,12 +131,11 @@ def _jev_hints(conn: sqlite3.Connection, cfg: CommsConfig, profile: str,
 
 
 def allowed_targets(conn: sqlite3.Connection, cfg: CommsConfig) -> set[str]:
-    """The self channel as configured, plus the ids of stored conversations that are the self channel."""
-    own = cfg.self_channel.strip().lstrip("#")
-    found = {cfg.self_channel, own}
-    rows = conn.execute("SELECT id FROM conversations WHERE id = ? OR name = ?", (cfg.self_channel, own)).fetchall()
-    found.update(str(row[0]) for row in rows)
-    return found
+    """Post targets come only from trusted config: the self channel id, without a leading '#'.
+
+    Stored rows are agent-writable and are never consulted here.
+    """
+    return {cfg.self_channel.strip().lstrip("#")}
 
 
 def _urgent(conn: sqlite3.Connection, cfg: CommsConfig, now: datetime) -> list[dict[str, str]]:

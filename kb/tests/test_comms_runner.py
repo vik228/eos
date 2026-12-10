@@ -457,25 +457,26 @@ def context_of(request):
     return json.loads(request.prompt.split("```json\n")[1].split("\n```")[0])
 
 
-def test_allowed_targets_include_self_channel_rows(conn):
+def test_allowed_targets_come_only_from_config(conn):
     cfg = make_cfg()
     with conn:
         conn.execute("INSERT INTO conversations(id, source, name, watch_state) VALUES (?,?,?,?)",
                      ("D0TEST0042", "slack", "self-dm", "excluded"))
     assert runner.allowed_targets(conn, cfg) == {SELF}
+    cfg = replace(cfg, self_channel="#" + SELF)
+    assert runner.allowed_targets(conn, cfg) == {SELF}
     cfg = replace(cfg, self_channel="self-dm")
-    assert runner.allowed_targets(conn, cfg) == {"self-dm", "D0TEST0042"}
+    assert runner.allowed_targets(conn, cfg) == {"self-dm"}
 
 
-def test_light_check_posts_to_stored_self_channel_id(conn, env, tmp_path):
+def test_post_to_stored_row_with_self_name_is_violated(conn, env, tmp_path):
     with conn:
         conn.execute("INSERT INTO conversations(id, source, name, watch_state) VALUES (?,?,?,?)",
                      ("D0TEST0042", "slack", "self-dm", "excluded"))
-    cfg = make_cfg()
-    cfg = replace(cfg, self_channel="self-dm")
+    cfg = replace(make_cfg(), self_channel="self-dm")
     log = claude_log(("mcp__slack__slack_send_message", {"channel_id": "D0TEST0042", "text": "x"}))
     result, _ = run(conn, env, tmp_path, "light_check", {"log": log}, cfg=cfg)
-    assert result.status == "ok"
+    assert result.status == "violated"
 
 
 def test_light_check_context_has_urgent_to_announce(conn, env, tmp_path, fake_notify):

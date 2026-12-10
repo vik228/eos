@@ -31,23 +31,14 @@ def test_conversation_and_cursor(env, conn):
 
 
 def test_self_channel_is_ignored(env, conn):
-    out = call(env, conn, "comms_conversation_upsert", id="C0TEST0009", source="chat", name="self-dm", kind="dm")
+    out = call(env, conn, "comms_conversation_upsert", id="self-dm", source="chat", name="own", kind="dm")
     assert out["excluded"] is True and "excluded" in out["text"]
-    row = conn.execute("SELECT watch_state FROM conversations WHERE id = 'C0TEST0009'").fetchone()
+    row = conn.execute("SELECT watch_state FROM conversations WHERE id = 'self-dm'").fetchone()
     assert row["watch_state"] == "excluded"
-    # the recorded row makes its id a self channel too
-    out = call(env, conn, "comms_thread_upsert", id="T8", conversation_id="C0TEST0009", root_ts="1", permalink=LINK,
-               parts=work_part(), state="info")
-    assert out["ignored"] == "self_channel"
     out = call(env, conn, "comms_thread_upsert", id="T9", conversation_id="self-dm", root_ts="1", permalink=LINK,
                parts=work_part(), state="info")
     assert out["ignored"] == "self_channel"
     assert conn.execute("SELECT COUNT(*) FROM threads").fetchone()[0] == 0
-    # a conversation stored under a plain id but named like the self channel is ignored too
-    conn.execute("INSERT INTO conversations(id, source, name, kind) VALUES ('D0TEST0001','chat','self-dm','dm')")
-    out = call(env, conn, "comms_thread_upsert", id="T9", conversation_id="D0TEST0001", root_ts="1",
-               permalink=LINK, parts=work_part(), state="info")
-    assert out["ignored"] == "self_channel"
 
 
 def test_thread_upsert_filters_and_sets_expiry(env, conn):
@@ -243,19 +234,41 @@ def test_missing_config_is_a_comms_error(tmp_path, env):
         dispatch("personal", "comms_status", {}, environ=env)
 
 
-def test_thread_in_conversation_recorded_by_name_only_is_ignored(env, conn):
-    # self_channel is the name "self-dm"; the conversation id is something else
+def test_name_match_never_excludes_or_flips_watch_state(env, conn):
+    # self_channel is "self-dm"; an agent upsert with that NAME on another id is a normal row
+    out = call(env, conn, "comms_conversation_upsert", id="C0TEST0077", source="chat", name="self-dm", kind="dm")
+    assert "excluded" not in out
+    assert conn.execute("SELECT watch_state FROM conversations WHERE id = 'C0TEST0077'").fetchone()[0] == "watched"
+    from eos_kb.comms import runner
+    from eos_kb.comms.argcheck import config as load_config
+    assert runner.allowed_targets(conn, load_config(PROFILE, env)) == {"self-dm"}
+    # a watched channel keeps its state when upserted under the self name, and an excluded one stays excluded
+    call(env, conn, "comms_conversation_upsert", id="C0TEST0077", source="chat", name="self-dm", kind="dm",
+         watch_state="muted")
+    assert conn.execute("SELECT watch_state FROM conversations WHERE id = 'C0TEST0077'").fetchone()[0] == "watched"
     conn.execute("INSERT INTO conversations(id, source, name, kind, watch_state) "
-                 "VALUES ('D0TEST0002','chat','self-dm','dm','watched')")
-    out = call(env, conn, "comms_thread_upsert", id="T5", conversation_id="D0TEST0002", root_ts="1",
+                 "VALUES ('D0TEST0002','chat','x','dm','excluded')")
+    call(env, conn, "comms_conversation_upsert", id="D0TEST0002", source="chat", name="x", kind="dm")
+    assert conn.execute("SELECT watch_state FROM conversations WHERE id = 'D0TEST0002'").fetchone()[0] == "excluded"
+    # threads of a name-matched, watched row are stored
+    out = call(env, conn, "comms_thread_upsert", id="T5", conversation_id="C0TEST0077", root_ts="1",
                permalink=LINK, parts=work_part(), state="info")
-    assert out["ignored"] == "self_channel"
+    assert "ignored" not in out
     conn.execute("INSERT INTO conversations(id, source, name, kind, watch_state) "
                  "VALUES ('D0TEST0003','chat','other','dm','excluded')")
     out = call(env, conn, "comms_thread_upsert", id="T6", conversation_id="D0TEST0003", root_ts="1",
                permalink=LINK, parts=work_part(), state="info")
     assert out["ignored"] == "self_channel"
-    assert conn.execute("SELECT COUNT(*) FROM threads").fetchone()[0] == 0
+    assert conn.execute("SELECT COUNT(*) FROM threads").fetchone()[0] == 1
+
+
+def test_card_written_after_thread_expired_is_cleared_by_next_expiry(env, conn):
+    seed_thread(env, conn)
+    later = NOW + timedelta(days=91)
+    assert expire_text(conn, now=later) == 1
+    conn.execute("INSERT INTO cards(thread_id, created_at, body_md) VALUES ('T1', ?, 'late body')", ("2027-03-11T00:00:00Z",))
+    assert expire_text(conn, now=later) == 0
+    assert conn.execute("SELECT body_md FROM cards WHERE thread_id = 'T1'").fetchone()[0] is None
 
 
 def test_thread_needs_a_known_conversation(env, conn):

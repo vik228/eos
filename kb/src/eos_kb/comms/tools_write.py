@@ -31,6 +31,10 @@ def _stamp(value: object, key: str) -> str | None:
     return iso(parsed)
 
 
+def _self_id(self_channel: str) -> str:
+    return self_channel.strip().lstrip("#")
+
+
 def comms_conversation_upsert(profile: str, *, environ: Mapping[str, str] | None = None,
                               conn: sqlite3.Connection | None = None, now: datetime | None = None,
                               id: str = "", source: str = "", name: str = "", kind: str = "",
@@ -40,14 +44,17 @@ def comms_conversation_upsert(profile: str, *, environ: Mapping[str, str] | None
     cfg = config(profile, environ)
     if text_arg(source, "source") not in cfg.sources:
         raise CommsError(f"source must be one of: {', '.join(cfg.sources)}", "source")
-    is_self = cid == cfg.self_channel or name == cfg.self_channel
+    is_self = cid == _self_id(cfg.self_channel)
     if is_self:
         watch_state = "excluded"
     with store(profile, environ, conn) as db, db:
+        # A name never marks a row excluded, and an existing row keeps its watch_state
+        # unless it is the configured self channel id.
+        update_state = ", watch_state=excluded.watch_state" if is_self else ""
         db.execute(
             "INSERT INTO conversations(id, source, name, kind, watch_state) VALUES (?, ?, ?, ?, ?) "
             "ON CONFLICT(id) DO UPDATE SET source=excluded.source, name=excluded.name, "
-            "kind=excluded.kind, watch_state=excluded.watch_state", (cid, source, name, kind, watch_state))
+            "kind=excluded.kind" + update_state, (cid, source, name, kind, watch_state))
     if is_self:
         return {"text": f"Conversation {cid} saved as excluded: it is the self channel, never read.",
                 "id": cid, "excluded": True}
@@ -67,9 +74,8 @@ def comms_cursor_put(profile: str, *, environ: Mapping[str, str] | None = None,
 
 
 def _is_self_channel(db: sqlite3.Connection, cid: str, self_channel: str) -> bool:
-    row = db.execute("SELECT name, watch_state FROM conversations WHERE id = ?", (cid,)).fetchone()
-    return cid == self_channel or (row is not None and (row["name"] == self_channel
-                                                        or row["watch_state"] == "excluded"))
+    row = db.execute("SELECT watch_state FROM conversations WHERE id = ?", (cid,)).fetchone()
+    return cid == _self_id(self_channel) or (row is not None and row["watch_state"] == "excluded")
 
 
 def comms_thread_upsert(profile: str, *, environ: Mapping[str, str] | None = None,
