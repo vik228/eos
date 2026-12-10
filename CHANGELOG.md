@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- Comms connectors (#55): URL text in `kb comms` arguments no longer marks a
+  run `violated` (real network writes still do, and `kb comms ... <(curl ...)`
+  is now caught); jobs declare `requires`, and a clean run whose required tool
+  never connected is `source_unavailable` (no cap used, retried next slot,
+  `failed` on the third in a row); Claude runs wait for connecting MCP servers
+  (`harness.mcp_startup_wait_seconds`); `jobs.<job>.mcp_servers` blocks every
+  other known MCP server per run; `items_touched` counts `kb comms` CLI saves;
+  new `sync.first_read_days` and `sources.<name>.workspace_url`.
 - Comms runner follow-ups: schedule files carry the install shell's `PATH` and
   `HOME`; a `sync` that skips watched conversations is `partial` with the
   skipped ids and reasons (new `comms_sync_skip` tool, schema 3), shown by
