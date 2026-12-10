@@ -400,7 +400,7 @@ def _catch_up_batch(conn: sqlite3.Connection, cfg: CommsConfig, profile: str, no
     if job is None or job.runner != "agent" or not pending_offline_batch(conn, cfg, now) or not online():
         return None
     with _job_lock(lock_path(conn, profile, job.name, environ)) as acquired:
-        if not acquired:
+        if not acquired or not pending_offline_batch(conn, cfg, now):  # another job may have sent it
             return None
         return _run_agent(conn, cfg, job, profile, now, launcher, clock, environ, lambda: True)
 
@@ -473,8 +473,13 @@ def run_pre_batch(profile: str, *, cfg: CommsConfig, conn: sqlite3.Connection, n
                 remaining = (target - started).total_seconds() - (timer.wall() - wall0)
                 if remaining > 0:
                     getattr(timer, "sleep", time.sleep)(remaining)
-            result = run_job(profile, name, cfg=cfg, conn=conn, now=now, launcher=launcher, clock=timer,
-                             environ=env, online=online, catch_up=False)
+            try:
+                result = run_job(profile, name, cfg=cfg, conn=conn, now=now, launcher=launcher, clock=timer,
+                                 environ=env, online=online, catch_up=False)
+            except Exception as exc:  # noqa: BLE001 - one broken step must not cost the batch
+                note = f"step error: {exc}"
+                result = RunResult(name, "failed", note,
+                                   [ledger.record_outcome(conn, name, "failed", now=now or utc_now(), note=note)])
             results.append(result)
             if result.status == "violated":
                 break

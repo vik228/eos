@@ -10,6 +10,7 @@ stores, such as large tool results it saves to its own session folder.
 from __future__ import annotations
 
 import re
+import shlex
 from pathlib import Path
 from typing import Iterable
 
@@ -18,12 +19,16 @@ from .agent_log import ToolCall
 # The comms write tools that save a thread, and the argument that names it.
 _THREAD_ARG = {"comms_thread_upsert": "id", "comms_triage_put": "thread_id", "comms_card_put": "thread_id",
                "comms_guess_put": "thread_id"}
-_FILE_TOOLS = ("Write", "Edit", "NotebookEdit")
+_FILE_TOOLS = ("Write", "Edit", "MultiEdit", "NotebookEdit")
 _SHELL_TOOLS = ("Bash", "command_execution")
 _HEREDOC = re.compile(r"<<-?\s*(['\"]?)(\w+)\1[^\n]*\n.*?\n\s*\2\s*(?:\n|$)", re.DOTALL)
-_QUOTED = re.compile(r"'[^']*'|\"(?:\\.|[^\"\\])*\"")
+_QUOTED = re.compile(r"'([^']*)'|\"((?:\\.|[^\"\\])*)\"")
+_TESTS = re.compile(r"\[\[.*?\]\]|\$?\(\(.*?\)\)", re.DOTALL)  # `>` there compares, it does not write
 _REDIRECT = re.compile(r"(?:&>>?|\d*>>?|>\|)\s*([^\s;&|<>()]+)")
 _TEE = re.compile(r"(?:^|[\s;&|(])tee((?:\s+-\S+)*)\s+([^\s;&|<>()]+)")
+# Codex logs every command as `/bin/zsh -lc '<script>'`: the script is what runs.
+_WRAPPED = re.compile(r"^\s*(?:\S*/)?(?:ba|z|da)?sh\s+-l?c\s+(.+)$", re.DOTALL)
+_SLOT = re.compile(r"\x00(\d+)\x00")
 
 
 def _tool_name(name: str) -> str:
@@ -53,12 +58,31 @@ def _inside(path: str, run_dir: Path) -> bool:
         return False
 
 
+def _unwrap(command: str) -> str:
+    for _ in range(3):
+        match = _WRAPPED.match(command)
+        if not match:
+            break
+        try:
+            parts = shlex.split(match.group(1))
+        except ValueError:
+            break
+        if not parts:
+            break
+        command = parts[0]
+    return command
+
+
 def _shell_targets(command: str) -> list[str]:
-    text = _HEREDOC.sub("\n", command + "\n")
-    text = _QUOTED.sub("''", text)
-    targets = [m.group(1) for m in _REDIRECT.finditer(text)]
-    targets += [m.group(2) for m in _TEE.finditer(text)]
-    return targets
+    text = _HEREDOC.sub("\n", _unwrap(command) + "\n")
+    quoted: list[str] = []
+
+    def slot(match: re.Match[str]) -> str:
+        quoted.append(match.group(1) if match.group(1) is not None else match.group(2))
+        return f"\x00{len(quoted) - 1}\x00"
+    text = _TESTS.sub(" ", _QUOTED.sub(slot, text))
+    raw = [m.group(1) for m in _REDIRECT.finditer(text)] + [m.group(2) for m in _TEE.finditer(text)]
+    return [_SLOT.sub(lambda m: quoted[int(m.group(1))], target) for target in raw]
 
 
 def find_file_writes(calls: Iterable[ToolCall], run_dir: Path | None) -> list[str]:

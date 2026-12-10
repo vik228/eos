@@ -257,3 +257,69 @@ def test_cli_runs_pre_batch(monkeypatch, capsys):
     code = cli._run(type("A", (), {"job": "pre_batch", "dry": False})(), make_cfg())
     out = capsys.readouterr().out
     assert code == 0 and calls == ["work"] and "sync: partial" in out and "triage: ok" in out
+
+
+# Review fixes.
+
+@pytest.mark.parametrize("command", [
+    "/bin/zsh -lc 'echo digest > /tmp/leak.txt'",
+    '/bin/bash -c "cat notes | tee /tmp/leak.txt"',
+    "zsh -lc 'printf x >> out.txt'",
+])
+def test_codex_wrapped_shell_write_outside_the_run_dir_is_violated(conn, env, tmp_path, command):
+    item = {"id": "c", "type": "command_execution", "command": command}
+    log = [json.dumps({"type": "item.completed", "item": item}),
+           json.dumps({"type": "turn.completed", "usage": {"input_tokens": 1, "output_tokens": 1}})]
+    result, _ = run(conn, env, tmp_path, "light_check", {"log": log})
+    assert result.status == "violated"
+
+
+def test_quoted_targets_inside_the_run_dir_and_comparisons_are_allowed(conn, env, tmp_path):
+    log = claude_log(("Bash", {"command": f"cat > \"{tmp_path}/handoff.json\" <<'EOF'\n{{}}\nEOF"}),
+                     ("Bash", {"command": f"echo x | tee -a '{tmp_path}/h.json'"}),
+                     ("Bash", {"command": "[[ 3 > 2 ]] && echo $(( 4 > 1 ))"}),
+                     ("command_execution", {"command": f"/bin/zsh -lc 'echo ok > {tmp_path}/n.txt'"}))
+    result, _ = run(conn, env, tmp_path, "light_check", {"log": log})
+    assert result.status == "ok", rows(conn)[0]["note"]
+
+
+def test_quoted_target_outside_is_named_in_the_note(conn, env, tmp_path):
+    run(conn, env, tmp_path, "light_check", {"log": claude_log(("Bash", {"command": "echo x > '/tmp/a b.txt'"}))})
+    assert "/tmp/a b.txt" in rows(conn)[0]["note"]
+
+
+def test_multiedit_outside_the_run_dir_is_violated(conn, env, tmp_path):
+    result, _ = run(conn, env, tmp_path, "light_check", {"log": claude_log(("MultiEdit", {"file_path": "/tmp/x", "edits": []}))})
+    assert result.status == "violated"
+
+
+def test_pre_batch_step_error_is_recorded_and_the_sequence_goes_on(conn, env, tmp_path, monkeypatch):
+    real = runner._skill_text
+
+    def broken(job, environ):
+        if job.name == "triage":
+            raise runner.CommsError("skill: cannot read x", "jobs.triage.skill")
+        return real(job, environ)
+    monkeypatch.setattr(runner, "_skill_text", broken)
+    fake = FakeLauncher(tmp_path, {"before": lambda r: synced(conn, *WATCH)}, {},
+                        {"log": claude_log(("mcp__slack__slack_send_message", {"channel_id": SELF}))})
+    results = runner.run_pre_batch("work", cfg=make_cfg(), conn=conn, now=NOW, launcher=fake, clock=SleepClock(),
+                                   environ=env, online=lambda: True)
+    assert [(r.job, r.status) for r in results] == [("sync", "ok"), ("triage", "failed"),
+                                                     ("card_research", "ok"), ("batch_notify", "ok")]
+    assert ("triage", "failed") in [(r["job"], r["status"]) for r in rows(conn)]
+
+
+def test_catch_up_rechecks_pending_inside_the_lock(conn, env, tmp_path, monkeypatch):
+    run(conn, env, tmp_path, "batch_notify", online=False)
+    calls = []
+    real = runner.pending_offline_batch
+
+    def pending(c, cfg, now):
+        calls.append(now)
+        if len(calls) == 2:  # another job sent the batch while we waited for the lock
+            ledger.record_outcome(c, "batch_notify", "ok", now=now)
+        return real(c, cfg, now)
+    monkeypatch.setattr(runner, "pending_offline_batch", pending)
+    _, fake = run(conn, env, tmp_path, "light_check", now=NOW + timedelta(hours=1))
+    assert [r.job for r in fake.requests] == ["light_check"] and len(calls) == 2
