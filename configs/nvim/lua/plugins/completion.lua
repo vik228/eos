@@ -42,4 +42,16 @@ return {
       opts.condition = supermaven_off_for_buffer
     end,
   },
+  {
+    "saghen/blink.cmp",
+    optional = true,
+    opts = {
+      cmdline = {
+        keymap = {
+          ["<Up>"] = { "select_prev", "fallback" },
+          ["<Down>"] = { "select_next", "fallback" },
+        },
+      },
+    },
+  },
 }

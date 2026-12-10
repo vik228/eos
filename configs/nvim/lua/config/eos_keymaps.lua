@@ -80,6 +80,11 @@ local function toggle_explorer()
 end
 
 local function format_buffer()
+  local ok, conform = pcall(require, "conform")
+  if ok then
+    conform.format({ async = true, lsp_format = "fallback" })
+    return
+  end
   vim.lsp.buf.format({ async = true })
 end
 

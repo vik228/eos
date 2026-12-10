@@ -68,6 +68,7 @@ link_file "$HOME/.config/nvim/lua/plugins/eos.lua" "$ROOT/configs/nvim/lua/plugi
 link_file "$HOME/.config/nvim/lua/plugins/completion.lua" "$ROOT/configs/nvim/lua/plugins/completion.lua"
 link_file "$HOME/.config/nvim/lua/plugins/notebooks.lua" "$ROOT/configs/nvim/lua/plugins/notebooks.lua"
 link_file "$HOME/.config/nvim/lua/plugins/save.lua" "$ROOT/configs/nvim/lua/plugins/save.lua"
+link_file "$HOME/.config/nvim/lua/plugins/fga.lua" "$ROOT/configs/nvim/lua/plugins/fga.lua"
 
 "$ROOT/scripts/install-agent-instructions"
 "$ROOT/scripts/install-work-knowledge-indexes"

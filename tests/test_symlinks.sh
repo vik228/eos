@@ -40,6 +40,7 @@ check_link "$HOME/.config/nvim/lua/config/options.lua" "$ROOT/configs/nvim/lua/c
 check_link "$HOME/.config/nvim/lua/plugins/eos.lua" "$ROOT/configs/nvim/lua/plugins/eos.lua"
 check_link "$HOME/.config/nvim/lua/plugins/notebooks.lua" "$ROOT/configs/nvim/lua/plugins/notebooks.lua"
 check_link "$HOME/.config/nvim/lua/plugins/save.lua" "$ROOT/configs/nvim/lua/plugins/save.lua"
+check_link "$HOME/.config/nvim/lua/plugins/fga.lua" "$ROOT/configs/nvim/lua/plugins/fga.lua"
 check_link "$HOME/.codex/AGENTS.md" "$generated/agents/AGENTS.md"
 check_link "$HOME/.codex-work/AGENTS.md" "$generated/agents/AGENTS.md"
 check_link "$HOME/.codex-personal/AGENTS.md" "$generated/agents/AGENTS.md"

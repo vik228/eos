@@ -1,0 +1,156 @@
+#!/usr/bin/env python3
+"""Comment-preserving OpenFGA DSL 1.1 formatter for .fga and .openfga files."""
+
+from __future__ import annotations
+
+import argparse
+import re
+import sys
+from pathlib import Path
+
+_WS_RE = re.compile(r"\s+")
+
+
+def _leading_spaces(raw: str) -> int:
+    expanded = raw.expandtabs(2)
+    return len(expanded) - len(expanded.lstrip(" "))
+
+
+def format_fga(text: str) -> str:
+    """Format OpenFGA DSL text with canonical 2-space indentation while keeping comments."""
+    if not text:
+        return ""
+
+    out_lines: list[str] = []
+    state = "top"
+    brace_depth = 0
+    in_define = False
+
+    for raw in text.splitlines():
+        stripped = raw.rstrip(" \t").lstrip(" \t")
+        if not stripped:
+            out_lines.append("")
+            in_define = False
+            continue
+
+        orig_indent = _leading_spaces(raw)
+
+        if stripped.startswith("#"):
+            if orig_indent == 0:
+                indent = 0
+            elif state == "condition":
+                indent = 2 * max(1, brace_depth)
+            elif state == "relations":
+                indent = 4 if orig_indent >= 3 else 2
+            elif state in {"model", "type"}:
+                indent = 2
+            else:
+                indent = 0
+            out_lines.append((" " * indent) + stripped)
+            continue
+
+        if state == "condition" and brace_depth > 0:
+            if stripped.startswith("}"):
+                brace_depth = max(0, brace_depth - 1)
+                indent = 2 * brace_depth
+                after_leading = stripped[1:]
+                brace_depth = max(0, brace_depth + after_leading.count("{") - after_leading.count("}"))
+            else:
+                indent = 2 * brace_depth
+                brace_depth = max(0, brace_depth + stripped.count("{") - stripped.count("}"))
+            out_lines.append((" " * indent) + stripped)
+            if brace_depth == 0:
+                state = "top"
+            continue
+
+        normalized = _WS_RE.sub(" ", stripped)
+        if normalized == "model" or normalized.startswith("model "):
+            out_lines.append("model")
+            state = "model"
+            in_define = False
+            continue
+        if normalized.startswith("module "):
+            out_lines.append(stripped)
+            state = "top"
+            in_define = False
+            continue
+        if normalized.startswith("type ") or normalized.startswith("extend type "):
+            out_lines.append(stripped)
+            state = "type"
+            in_define = False
+            continue
+        if normalized.startswith("condition "):
+            out_lines.append(stripped)
+            delta = stripped.count("{") - stripped.count("}")
+            if delta > 0:
+                state = "condition"
+                brace_depth = delta
+            else:
+                state = "top"
+                brace_depth = 0
+            in_define = False
+            continue
+
+        if state == "model" and normalized.startswith("schema "):
+            out_lines.append("  " + stripped)
+            in_define = False
+            continue
+
+        if state in {"type", "relations"}:
+            if normalized == "relations" or normalized.startswith("relations ") or normalized.startswith("relations#"):
+                out_lines.append("  " + stripped)
+                state = "relations"
+                in_define = False
+                continue
+            if normalized.startswith("define "):
+                out_lines.append("    " + stripped)
+                state = "relations"
+                in_define = True
+                continue
+            if state == "relations":
+                indent = 6 if in_define else 4
+                out_lines.append((" " * indent) + stripped)
+                continue
+
+        # Fallback: preserve original leading indentation with trailing whitespace removed.
+        out_lines.append((" " * orig_indent) + stripped)
+
+    return "\n".join(out_lines) + "\n"
+
+
+def _parse_args(argv: list[str]) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Format OpenFGA (.fga) DSL files cleanly.")
+    parser.add_argument("-w", "--write", action="store_true", help="Write formatted output back to files in place.")
+    parser.add_argument("--check", action="store_true", help="Exit nonzero if any input is not formatted.")
+    parser.add_argument("files", nargs="*", help="Files to format (defaults to stdin).")
+    return parser.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = _parse_args(sys.argv[1:] if argv is None else argv)
+    if not args.files:
+        raw = sys.stdin.read()
+        formatted = format_fga(raw)
+        if args.check:
+            return 0 if formatted == raw else 1
+        sys.stdout.write(formatted)
+        return 0
+
+    changed = False
+    for raw_path in args.files:
+        path = Path(raw_path)
+        original = path.read_text(encoding="utf-8")
+        formatted = format_fga(original)
+        if formatted != original:
+            changed = True
+            if args.write:
+                path.write_text(formatted, encoding="utf-8")
+        if not args.write and not args.check:
+            sys.stdout.write(formatted)
+    if args.check and changed:
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

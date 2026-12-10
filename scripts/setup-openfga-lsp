@@ -1,0 +1,60 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+install_dir="${EOS_OPENFGA_LSP_DIR:-$HOME/.local/share/eos/openfga-lsp}"
+repo_url="https://github.com/openfga/vscode-ext"
+update=0
+
+for arg in "$@"; do
+  case "$arg" in
+    --update) update=1 ;;
+    -h|--help)
+      cat <<EOF
+usage: setup-openfga-lsp [--update]
+
+Clone and compile the official OpenFGA language server (openfga/vscode-ext) into:
+  $install_dir
+EOF
+      exit 0
+      ;;
+    *)
+      echo "Unknown option: $arg" >&2
+      exit 2
+      ;;
+  esac
+done
+
+for tool in git node npm; do
+  if ! command -v "$tool" >/dev/null 2>&1; then
+    echo "setup-openfga-lsp requires '$tool' on PATH." >&2
+    exit 1
+  fi
+done
+
+if [[ ! -d "$install_dir/.git" ]]; then
+  mkdir -p "$(dirname "$install_dir")"
+  git clone --depth 1 "$repo_url" "$install_dir"
+fi
+
+server_js="$install_dir/server/out/server.node.js"
+if [[ "$update" == "1" || ! -f "$server_js" ]]; then
+  if [[ "$update" == "1" ]]; then
+    git -C "$install_dir" pull --ff-only
+  fi
+  (
+    cd "$install_dir"
+    if [[ -f package-lock.json ]]; then
+      npm ci
+    else
+      npm install
+    fi
+    npm run compile
+  )
+fi
+
+if [[ ! -f "$server_js" ]]; then
+  echo "OpenFGA LSP build finished, but server entrypoint is missing: $server_js" >&2
+  exit 1
+fi
+
+echo "OpenFGA LSP ready: $server_js"
