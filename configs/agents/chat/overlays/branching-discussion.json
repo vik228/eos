@@ -1,0 +1,21 @@
+{
+  "_comment": "Chat edition changes. Each entry replaces the single source line that starts with `match`. Render fails if a match is missing or ambiguous, so a source rewrite of these rules is caught.",
+  "replace_lines": [
+    {
+      "match": "1. Open a session doc in a durable location",
+      "replace": "1. Before the first question, open a session doc and tell the user where it is: a markdown file in the chat workspace when the surface has one, otherwise a compact register block in the conversation that you re-post when it changes. It holds the question register, the return stack, and the learnings ledger. Never write it to a knowledge base on your own; whether and where it is saved is the user's decision."
+    },
+    {
+      "match": "8. At session end, hand the doc to `knowledge-management`",
+      "replace": "8. At session end, ask the user whether to save the register and to which knowledge base. Only on a yes: save it with the KB connector's log tool, and queue each durable item with its propose tool. Never promote a stable change."
+    },
+    {
+      "match": "10. Propose the amendment through the KB proposal flow",
+      "replace": "10. Propose the amendment to the EOS source of this skill through the KB proposal flow, and only when the user agrees. Never edit this chat copy; it is generated."
+    },
+    {
+      "match": "19. Edit the session doc with the Edit tool",
+      "replace": "19. When the session doc is a file, edit it with an exact-match edit tool, which errors on mismatch, and re-read the register after a batch of edits. A silent no-op edit loses register entries without warning."
+    }
+  ]
+}

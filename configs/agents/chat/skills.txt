@@ -1,0 +1,4 @@
+# Skills shipped to chat surfaces (Claude chat, ChatGPT, Gemini app).
+# One skill directory name per line. Skills that need a local machine,
+# a repository or the kb CLI stay out of this list.
+branching-discussion

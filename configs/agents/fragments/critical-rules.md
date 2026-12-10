@@ -10,6 +10,7 @@
 - Use plain dash characters, never the em dash character.
 - Never add agent attribution to commits or pull requests.
 - Prefer correctness, robustness, scalability, and maintainability over development cost.
+<!-- chat-core-end: rules above this marker hold without tools and also ship as the chat push core (scripts/render-chat-targets). -->
 - Use the shared knowledge base as the only durable agent memory.
 - Investigate and reproduce bugs before implementing fixes.
 - Stable knowledge-base changes require explicit user approval.

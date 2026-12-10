@@ -74,10 +74,16 @@ if [[ "${1:-}" == "--check" ]]; then
       exit 1
     }
   done
+  "$ROOT/scripts/render-chat-targets" --check
 else
   mkdir -p "$OUTPUT_DIR"
   render Codex "$OUTPUT_DIR/AGENTS.md"
   render Claude "$OUTPUT_DIR/CLAUDE.md"
   render Gemini "$OUTPUT_DIR/GEMINI.md"
+  # Chat surfaces are rendered from the canonical sources only, never from
+  # local user context, so they are skipped for redirected output.
+  if [[ "$OUTPUT_DIR" == "$AGENT_DIR" ]]; then
+    EOS_ROOT="$ROOT" "$ROOT/scripts/render-chat-targets"
+  fi
 fi
 echo "agent instructions rendered"

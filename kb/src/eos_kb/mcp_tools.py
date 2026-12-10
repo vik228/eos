@@ -13,6 +13,7 @@ from typing import Any
 import yaml
 
 from .brief import generate_brief
+from .chat_rules import ChatRulesError, eos_rules as eos_rules_fn, eos_skill as eos_skill_fn
 from .digest import generate_digest
 from .jev_retrieval import jev_context
 from .remote_agents import (
@@ -640,6 +641,28 @@ _AGENT_DESTRUCTIVE: dict[str, bool] = {
 
 TOOL_DEFINITIONS: list[dict[str, Any]] = [
     {
+        "name": "eos_rules",
+        "annotations": _READ_ONLY_IDEMPOTENT,
+        "description": (
+            "Return the user's current EOS global rules for this chat, the active profile, and the chat skills "
+            "with their shas. Call once at the start of every chat, before the first reply, and follow the result."
+        ),
+        "inputSchema": {"type": "object", "properties": {}},
+    },
+    {
+        "name": "eos_skill",
+        "annotations": _READ_ONLY_IDEMPOTENT,
+        "description": (
+            "Return the current chat edition of an EOS skill by name. Use it when a request matches a skill listed "
+            "by eos_rules and no installed copy exists, or the installed copy's eos-sha differs."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {"name": {"type": "string", "description": "Skill name, e.g. branching-discussion."}},
+            "required": ["name"],
+        },
+    },
+    {
         "name": "kb_context",
         "annotations": _READ_ONLY_IDEMPOTENT,
         "description": (
@@ -910,6 +933,13 @@ def tool_definitions_for_profile(profile: str) -> list[dict[str, Any]]:
 
 def dispatch_tool(kb_root: Path, profile: str, name: str, arguments: dict[str, Any] | None) -> dict[str, Any]:
     args = arguments or {}
+    if name in ("eos_rules", "eos_skill"):
+        try:
+            if name == "eos_rules":
+                return eos_rules_fn(profile)
+            return eos_skill_fn(str(args.get("name") or ""))
+        except ChatRulesError as exc:
+            raise McpToolError(str(exc)) from exc
     if name == "kb_context":
         return tool_kb_context(
             kb_root,

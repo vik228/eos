@@ -20,6 +20,7 @@ from starlette.responses import HTMLResponse, JSONResponse, RedirectResponse, Re
 from starlette.routing import Route
 
 from .mcp_oauth import GoogleExchangeFn, GoogleOAuthBroker, GoogleOAuthConfig, OAuthError
+from .chat_rules import SERVER_INSTRUCTIONS
 from .mcp_tools import McpToolError, dispatch_tool, tool_definitions_for_profile
 
 SUPPORTED_PROTOCOL_VERSIONS = ("2025-06-18", "2025-03-26", "2024-11-05")
@@ -262,6 +263,7 @@ def create_app(
                         "protocolVersion": negotiated,
                         "capabilities": {"tools": {"listChanged": False}},
                         "serverInfo": {"name": f"eos-kb-{profile}", "version": "0.1.0"},
+                        "instructions": SERVER_INSTRUCTIONS,
                     },
                 ),
                 headers={"Mcp-Session-Id": session_id},
