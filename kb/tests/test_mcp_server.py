@@ -399,6 +399,8 @@ def test_tools_list_exposes_read_only_and_mutation_annotations(tmp_path: Path) -
         "agent_status",
         "agent_logs",
         "agent_wait",
+        "eos_rules",
+        "eos_skill",
     }
     expected_mutable = {
         "kb_log",
@@ -431,3 +433,34 @@ def test_tools_list_exposes_read_only_and_mutation_annotations(tmp_path: Path) -
         assert {n for n, t in by_name.items() if t["annotations"]["readOnlyHint"]} == expected_read_only
         assert {n for n, t in by_name.items() if not t["annotations"]["readOnlyHint"]} == expected_mutable
         assert {n for n, t in by_name.items() if t["annotations"]["destructiveHint"]} == {"agent_stop"}
+
+
+def test_initialize_and_eos_rules_over_mcp(tmp_path: Path) -> None:
+    client, _, _ = _make_client(tmp_path, google_email="work@example.com")
+    _, tokens = _authorize_and_get_tokens(client, profile="work")
+    headers = {"Authorization": f"Bearer {tokens['access_token']}"}
+
+    init = client.post(
+        "/mcp/work",
+        headers=headers,
+        json={"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18"}},
+    )
+    instructions = init.json()["result"]["instructions"]
+    assert "eos_rules" in instructions and len(instructions) <= 512
+
+    rules = client.post(
+        "/mcp/work",
+        headers=headers,
+        json={"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "eos_rules", "arguments": {}}},
+    ).json()["result"]
+    assert rules["isError"] is False
+    text = rules["content"][0]["text"]
+    assert text.startswith("Active profile: work.")
+    assert "branching-discussion" in text and "Rules that need tools" in text
+
+    missing = client.post(
+        "/mcp/work",
+        headers=headers,
+        json={"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "eos_skill", "arguments": {"name": "nope"}}},
+    ).json()["result"]
+    assert missing["isError"] is True and "Unknown chat skill" in missing["content"][0]["text"]
