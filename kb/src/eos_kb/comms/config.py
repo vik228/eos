@@ -1,0 +1,381 @@
+from __future__ import annotations
+
+import os
+import re
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Mapping
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+import yaml
+
+from eos_kb.paths import eos_root
+from eos_kb.remote_agents import ALLOWED_AGENTS_BY_PROFILE
+
+from .errors import CommsConfigError
+
+KNOWN_JOBS = ("sync", "light_check", "triage", "card_research", "batch_notify", "case_extract",
+              "watch_refresh", "sitting_prep", "text_expiry", "store_check")
+SLICE1_AGENT_JOBS = ("sync", "light_check", "triage", "card_research", "batch_notify")
+CODE_JOBS = ("sitting_prep", "text_expiry")
+FILTER_KINDS = ("leave", "compensation", "performance_of_person", "role_change_of_person",
+                     "health", "family", "personal_finance")
+SIZES = ("small", "mid", "large")
+SITTING_DEFAULTS = {
+    "trigger_items": 20, "max_age_days": 7, "max_items": 20, "max_per_day": 1,
+    "expire_unlabelled_days": 21, "cross_side_trigger_observations": 5, "cross_side_max_days": 30,
+}
+_DAYS = "mon|tue|wed|thu|fri|sat|sun"
+_EVERY_RE = re.compile(r"^every (\d+)m$")
+_TIME_RE = re.compile(r"^([01]\d|2[0-3]):[0-5]\d$")
+_WEEKLY_RE = re.compile(rf"^weekly(?: ({_DAYS}) ([01]\d|2[0-3]):[0-5]\d)?$")
+
+
+@dataclass(frozen=True)
+class SourceConfig:
+    name: str
+    kind: str = "connector"
+    watch: tuple[str, ...] = ()
+    direct_messages: str = "none"
+    mode: str = "full"
+    jev: str = "never"
+
+
+@dataclass(frozen=True)
+class FilterConfig:
+    never_store: tuple[str, ...]
+    terms: dict[str, tuple[str, ...]]
+    on_unsure: str = "drop_message"
+
+
+@dataclass(frozen=True)
+class LanesConfig:
+    urgent_judge: str = "agent"
+
+
+@dataclass(frozen=True)
+class DeliveryConfig:
+    batch_times: tuple[str, ...]
+    timezone: str
+    empty_batch: str = "skip"
+
+
+@dataclass(frozen=True)
+class SittingConfig:
+    trigger_items: int = 20
+    max_age_days: int = 7
+    max_items: int = 20
+    max_per_day: int = 1
+    expire_unlabelled_days: int = 21
+    cross_side_trigger_observations: int = 5
+    cross_side_max_days: int = 30
+
+
+@dataclass(frozen=True)
+class SharedConfig:
+    allow_list: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class HarnessSpec:
+    agent: str
+    small: str | None = None
+    mid: str | None = None
+    large: str | None = None
+
+
+@dataclass(frozen=True)
+class HarnessConfig:
+    primary: HarnessSpec
+    fallback: HarnessSpec | None
+    daily_caps: dict[str, int] = field(default_factory=dict)
+
+    def model_for(self, which: str, size: str | None) -> str | None:
+        spec = self.primary if which == "primary" else self.fallback
+        if spec is None or size is None:
+            return None
+        return getattr(spec, size, None)
+
+
+@dataclass(frozen=True)
+class JobConfig:
+    name: str
+    schedule: str
+    runner: str
+    size: str | None = None
+    skill: str | None = None
+    harness: str = "primary"
+    post: str = "none"
+    kb_write: str = "none"
+    timeout_minutes: int = 20
+    fallback: bool = True
+
+
+@dataclass(frozen=True)
+class CommsConfig:
+    version: int
+    profile: str
+    self_channel: str
+    sources: dict[str, SourceConfig]
+    filters: FilterConfig
+    text_window_days: int
+    lanes: LanesConfig
+    delivery: DeliveryConfig
+    sitting: SittingConfig
+    shared: SharedConfig
+    harness: HarnessConfig
+    jobs: dict[str, JobConfig]
+    path: Path | None = None
+
+
+def _fail(key: str, message: str) -> CommsConfigError:
+    return CommsConfigError(f"{key}: {message}", key)
+
+
+def _join(prefix: str, name: str) -> str:
+    return f"{prefix}.{name}" if prefix else name
+
+
+def _mapping(value: object, key: str, allowed: tuple[str, ...], required: tuple[str, ...] = ()) -> dict[str, Any]:
+    if not isinstance(value, dict):
+        raise _fail(key, "must be a mapping")
+    for name in value:
+        if name not in allowed:
+            raise _fail(_join(key, str(name)), "unknown key")
+    for name in required:
+        if name not in value:
+            raise _fail(_join(key, name), "is required")
+    return value
+
+
+def _string(value: object, key: str) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise _fail(key, "must be a non-empty string")
+    return value.strip()
+
+
+def _positive_int(value: object, key: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        raise _fail(key, "must be a positive integer")
+    return value
+
+
+def _choice(value: object, key: str, allowed: tuple[str, ...]) -> str:
+    if not isinstance(value, str) or value not in allowed:
+        raise _fail(key, f"must be one of: {', '.join(allowed)}")
+    return value
+
+
+def _string_list(value: object, key: str) -> tuple[str, ...]:
+    if not isinstance(value, list):
+        raise _fail(key, "must be a list")
+    return tuple(_string(item, f"{key}[{i}]") for i, item in enumerate(value))
+
+
+def _parse_sources(value: object) -> dict[str, SourceConfig]:
+    if value is None:
+        return {}
+    if not isinstance(value, dict):
+        raise _fail("sources", "must be a mapping")
+    result: dict[str, SourceConfig] = {}
+    for name, raw in value.items():
+        key = f"sources.{name}"
+        data = _mapping(raw, key, ("kind", "watch", "direct_messages", "mode", "jev"))
+        result[str(name)] = SourceConfig(
+            name=str(name),
+            kind=_choice(data.get("kind", "connector"), f"{key}.kind", ("connector",)),
+            watch=_string_list(data.get("watch", []), f"{key}.watch"),
+            direct_messages=_choice(data.get("direct_messages", "none"), f"{key}.direct_messages",
+                                    ("none", "filtered")),
+            mode=_choice(data.get("mode", "full"), f"{key}.mode", ("full", "trigger_only")),
+            jev=_choice(data.get("jev", "never"), f"{key}.jev", ("allowed", "never")),
+        )
+    return result
+
+
+def _parse_filters(value: object) -> FilterConfig:
+    data = _mapping(value, "filters", ("never_store", "on_unsure"), ("never_store", "on_unsure"))
+    on_unsure = _choice(data["on_unsure"], "filters.on_unsure", ("drop_message",))
+    entries = data["never_store"]
+    if not isinstance(entries, list) or not entries:
+        raise _fail("filters.never_store", "must be a non-empty list")
+    categories: list[str] = []
+    terms: dict[str, tuple[str, ...]] = {}
+    for i, entry in enumerate(entries):
+        key = f"filters.never_store[{i}]"
+        if isinstance(entry, str):
+            category, words = entry, ()
+        elif isinstance(entry, dict) and len(entry) == 1:
+            category, raw_words = next(iter(entry.items()))
+            words = _string_list(raw_words, key)
+        else:
+            raise _fail(key, "must be a category or a one-key mapping of category to terms")
+        _choice(category, key, FILTER_KINDS)
+        if category not in categories:
+            categories.append(category)
+        if words:
+            terms[category] = terms.get(category, ()) + words
+    return FilterConfig(tuple(categories), terms, on_unsure)
+
+
+def _parse_delivery(value: object) -> DeliveryConfig:
+    data = _mapping(value, "delivery", ("batch_times", "timezone", "empty_batch"),
+                    ("batch_times", "timezone"))
+    times = _string_list(data["batch_times"], "delivery.batch_times")
+    if not times:
+        raise _fail("delivery.batch_times", "must not be empty")
+    for i, item in enumerate(times):
+        if not _TIME_RE.match(item):
+            raise _fail(f"delivery.batch_times[{i}]", "must be HH:MM")
+    zone = _string(data["timezone"], "delivery.timezone")
+    try:
+        ZoneInfo(zone)
+    except (ZoneInfoNotFoundError, ValueError, OSError) as exc:
+        raise _fail("delivery.timezone", "is not a valid time zone") from exc
+    return DeliveryConfig(times, zone, _choice(data.get("empty_batch", "skip"), "delivery.empty_batch", ("skip",)))
+
+
+def _parse_sitting(value: object) -> SittingConfig:
+    if value is None:
+        return SittingConfig()
+    data = _mapping(value, "sitting", tuple(SITTING_DEFAULTS))
+    return SittingConfig(**{name: _positive_int(data.get(name, default), f"sitting.{name}")
+                            for name, default in SITTING_DEFAULTS.items()})
+
+
+def _parse_spec(value: object, key: str, profile: str) -> HarnessSpec:
+    data = _mapping(value, key, ("agent", *SIZES), ("agent",))
+    agent = _string(data["agent"], f"{key}.agent")
+    allowed = ALLOWED_AGENTS_BY_PROFILE.get(profile, frozenset())
+    if agent not in allowed:
+        raise _fail(f"{key}.agent", f"'{agent}' is not allowed on profile '{profile}'")
+    models = {size: _string(data[size], f"{key}.{size}") for size in SIZES if data.get(size) is not None}
+    return HarnessSpec(agent=agent, **models)
+
+
+def _parse_harness(value: object, profile: str) -> HarnessConfig:
+    data = _mapping(value, "harness", ("primary", "fallback", "daily_caps"), ("primary",))
+    primary = _parse_spec(data["primary"], "harness.primary", profile)
+    fallback = _parse_spec(data["fallback"], "harness.fallback", profile) if data.get("fallback") else None
+    caps_raw = data.get("daily_caps", {})
+    if not isinstance(caps_raw, dict):
+        raise _fail("harness.daily_caps", "must be a mapping")
+    caps = {str(name): _positive_int(cap, f"harness.daily_caps.{name}") for name, cap in caps_raw.items()}
+    named = {primary.agent} | ({fallback.agent} if fallback else set())
+    for name in caps:
+        if name not in named:
+            raise _fail(f"harness.daily_caps.{name}", "must be an agent named in harness.primary or harness.fallback")
+    return HarnessConfig(primary, fallback, caps)
+
+
+def _check_schedule(value: object, key: str) -> str:
+    text = _string(value, key)
+    match = _EVERY_RE.match(text)
+    if match:
+        if not 5 <= int(match.group(1)) <= 720:
+            raise _fail(key, "'every Nm' needs N from 5 to 720")
+        return text
+    if text in ("before_batch", "batch_times", "hourly") or _WEEKLY_RE.match(text):
+        return text
+    if text.startswith("daily ") and _TIME_RE.match(text[6:]):
+        return text
+    raise _fail(key, "is not a valid schedule")
+
+
+def _parse_job(name: str, raw: object) -> JobConfig:
+    key = f"jobs.{name}"
+    data = _mapping(raw, key, ("schedule", "runner", "size", "skill", "harness", "post", "kb_write",
+                               "timeout_minutes", "fallback"), ("schedule", "runner"))
+    runner = _choice(data["runner"], f"{key}.runner", ("agent", "code"))
+    size = _choice(data["size"], f"{key}.size", SIZES) if data.get("size") is not None else None
+    skill = _string(data["skill"], f"{key}.skill") if data.get("skill") is not None else None
+    default_post = "self_channel_only" if name in ("light_check", "batch_notify") else "none"
+    post = _choice(data.get("post", default_post), f"{key}.post", ("self_channel_only", "none"))
+    kb_default = "propose" if name == "case_extract" else "none"
+    kb_write = _choice(data.get("kb_write", kb_default), f"{key}.kb_write", ("propose", "none"))
+    fallback = data.get("fallback", True)
+    if not isinstance(fallback, bool):
+        raise _fail(f"{key}.fallback", "must be true or false")
+    if runner == "code" and (size or skill or post == "self_channel_only"):
+        raise _fail(key, "a code job cannot have size, skill or post: self_channel_only")
+    if runner == "agent" and not (size and skill):
+        raise _fail(key, "an agent job needs size and skill")
+    return JobConfig(
+        name=name, schedule=_check_schedule(data["schedule"], f"{key}.schedule"), runner=runner,
+        size=size, skill=skill, harness=_choice(data.get("harness", "primary"), f"{key}.harness",
+                                                ("primary", "fallback")),
+        post=post, kb_write=kb_write,
+        timeout_minutes=_positive_int(data.get("timeout_minutes", 20), f"{key}.timeout_minutes"),
+        fallback=fallback,
+    )
+
+
+def _parse_jobs(value: object) -> dict[str, JobConfig]:
+    if not isinstance(value, dict) or not value:
+        raise _fail("jobs", "must be a non-empty mapping")
+    for name in value:
+        if name not in KNOWN_JOBS:
+            raise _fail(f"jobs.{name}", "unknown job")
+    return {name: _parse_job(name, raw) for name, raw in value.items()}
+
+
+def parse_config(data: object, *, profile: str | None = None) -> CommsConfig:
+    top = ("version", "profile", "self_channel", "sources", "filters", "text_window_days", "lanes",
+           "delivery", "sitting", "shared", "harness", "jobs")
+    required = ("version", "profile", "self_channel", "filters", "delivery", "harness", "jobs")
+    root = _mapping(data, "", top, required)
+    if root["version"] != 1 or isinstance(root["version"], bool):
+        raise _fail("version", "must be 1")
+    name = _string(root["profile"], "profile")
+    if profile is not None and name != profile:
+        raise _fail("profile", f"is '{name}' but profile '{profile}' was requested")
+    lanes = _mapping(root.get("lanes", {}), "lanes", ("urgent_judge",))
+    shared = _mapping(root.get("shared", {}), "shared", ("allow_list",))
+    harness, jobs = _parse_harness(root["harness"], name), _parse_jobs(root["jobs"])
+    for job_name, job in jobs.items():
+        if job.harness == "fallback" and harness.fallback is None:
+            raise _fail(f"jobs.{job_name}.harness", "is fallback but harness.fallback is not configured")
+    return CommsConfig(
+        version=1, profile=name, self_channel=_string(root["self_channel"], "self_channel"),
+        sources=_parse_sources(root.get("sources")), filters=_parse_filters(root["filters"]),
+        text_window_days=_positive_int(root.get("text_window_days", 90), "text_window_days"),
+        lanes=LanesConfig(_choice(lanes.get("urgent_judge", "agent"), "lanes.urgent_judge", ("agent",))),
+        delivery=_parse_delivery(root["delivery"]), sitting=_parse_sitting(root.get("sitting")),
+        shared=SharedConfig(_string_list(shared.get("allow_list", []), "shared.allow_list")),
+        harness=harness, jobs=jobs,
+    )
+
+
+def _expand(value: str, home: str) -> Path:
+    if value == "~" or value.startswith("~/"):
+        value = home + value[1:]
+    return Path(value.replace("$HOME", home)).expanduser()
+
+
+def comms_config_path(profile: str, environ: Mapping[str, str] | None = None) -> Path:
+    env = os.environ if environ is None else environ
+    home = env.get("HOME", str(Path.home()))
+    configured = env.get("EOS_PROFILE_ROOT")
+    root = _expand(configured, home) if configured else Path(home) / ".config" / "eos" / "profiles"
+    return root / profile / "comms.yaml"
+
+
+def ensure_outside_repo(path: Path, environ: Mapping[str, str] | None) -> None:
+    env = os.environ if environ is None else environ
+    root = Path(env["EOS_ROOT"]).expanduser() if env.get("EOS_ROOT") else eos_root()
+    if Path(path).expanduser().resolve().is_relative_to(root.resolve()):
+        raise CommsConfigError(f"path: {path} is inside the EOS repo", "path")
+
+
+def load_config(profile: str, *, path: Path | None = None,
+                environ: Mapping[str, str] | None = None) -> CommsConfig:
+    target = Path(path) if path is not None else comms_config_path(profile, environ)
+    ensure_outside_repo(target, environ)
+    try:
+        data = yaml.safe_load(target.read_text(encoding="utf-8"))
+    except OSError as exc:
+        raise CommsConfigError(f"path: cannot read {target}: {exc.strerror}", "path") from exc
+    except yaml.YAMLError as exc:
+        raise CommsConfigError(f"path: {target} is not valid YAML", "path") from exc
+    config = parse_config(data, profile=profile)
+    return CommsConfig(**{**config.__dict__, "path": target})

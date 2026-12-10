@@ -1,0 +1,233 @@
+from __future__ import annotations
+
+import fcntl
+import os
+import sqlite3
+from contextlib import contextmanager
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Mapping
+
+from eos_kb.paths import eos_root
+
+from .errors import StoreError
+
+_MIGRATION_1 = """
+CREATE TABLE schema_version(version INTEGER PRIMARY KEY, applied_at TEXT);
+CREATE TABLE conversations(id TEXT PRIMARY KEY, source TEXT, name TEXT, kind TEXT, cursor TEXT,
+    last_synced_at TEXT, watch_state TEXT);
+CREATE TABLE threads(id TEXT PRIMARY KEY, conversation_id TEXT, root_ts TEXT, permalink TEXT,
+    state TEXT, lane TEXT, urgent INTEGER NOT NULL DEFAULT 0, stakes_level TEXT, stakes_reason TEXT,
+    owner TEXT, last_activity_at TEXT, text TEXT, text_expires_at TEXT,
+    filtered_parts INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE cards(id INTEGER PRIMARY KEY, thread_id TEXT, run_id INTEGER, created_at TEXT,
+    body_md TEXT, pointers_json TEXT, status TEXT);
+CREATE TABLE guesses(id INTEGER PRIMARY KEY, thread_id TEXT, predicted_call TEXT,
+    backing_cases_json TEXT, confidence REAL, real_call TEXT, score TEXT, scored_by TEXT,
+    scored_at TEXT);
+CREATE TABLE labels(id INTEGER PRIMARY KEY, subject_kind TEXT, subject_id TEXT, kind TEXT,
+    value TEXT, source TEXT, created_at TEXT);
+CREATE TABLE observations(id INTEGER PRIMARY KEY, text TEXT, category TEXT, case_ref TEXT,
+    count INTEGER NOT NULL DEFAULT 1, first_seen_at TEXT, last_seen_at TEXT);
+CREATE TABLE case_index(case_id TEXT PRIMARY KEY, path TEXT, topic TEXT, people_json TEXT,
+    keywords_json TEXT, confirmation TEXT, latest_subdecision_id TEXT, updated_at TEXT);
+CREATE TABLE subdecision_index(id TEXT PRIMARY KEY, case_id TEXT, question TEXT, call TEXT,
+    valid_from TEXT, superseded_by TEXT);
+CREATE TABLE sitting_queue(id INTEGER PRIMARY KEY, kind TEXT, subject_id TEXT, priority INTEGER,
+    created_at TEXT, expires_at TEXT, done_at TEXT);
+CREATE TABLE notifications(id INTEGER PRIMARY KEY, kind TEXT, sent_at TEXT, item_ids_json TEXT,
+    channel TEXT);
+CREATE TABLE runs(id INTEGER PRIMARY KEY, job TEXT, harness TEXT, model TEXT, started_at TEXT,
+    ended_at TEXT, exit INTEGER, tokens_in INTEGER, tokens_out INTEGER, note TEXT);
+CREATE TABLE shadow(id INTEGER PRIMARY KEY, case_kind TEXT, agent_would_confirm INTEGER,
+    user_decision TEXT, decided_at TEXT);
+"""
+
+_MIGRATION_2 = """
+ALTER TABLE threads ADD COLUMN author TEXT;
+ALTER TABLE threads ADD COLUMN title TEXT;
+ALTER TABLE threads ADD COLUMN blocked INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE threads ADD COLUMN author_rank INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE threads ADD COLUMN created_at TEXT;
+ALTER TABLE threads ADD COLUMN triaged_at TEXT;
+ALTER TABLE threads ADD COLUMN resolved_at TEXT;
+ALTER TABLE threads ADD COLUMN resolution TEXT;
+ALTER TABLE runs ADD COLUMN status TEXT;
+ALTER TABLE runs ADD COLUMN agent_run_id TEXT;
+ALTER TABLE runs ADD COLUMN items_touched INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE runs ADD COLUMN attempt INTEGER NOT NULL DEFAULT 1;
+ALTER TABLE notifications ADD COLUMN body TEXT;
+CREATE TABLE drafts(id INTEGER PRIMARY KEY, thread_id TEXT, card_id TEXT, draft TEXT,
+    approved_text TEXT, created_at TEXT);
+CREATE INDEX idx_threads_lane_state ON threads(lane, state);
+CREATE INDEX idx_threads_text_expires_at ON threads(text_expires_at);
+CREATE INDEX idx_runs_job_started_at ON runs(job, started_at);
+CREATE INDEX idx_cards_thread_id ON cards(thread_id);
+"""
+
+MIGRATIONS: tuple[tuple[int, str], ...] = ((1, _MIGRATION_1), (2, _MIGRATION_2))
+
+
+def utc_now() -> datetime:
+    return datetime.now(timezone.utc).replace(microsecond=0)
+
+
+def iso(dt: datetime) -> str:
+    if dt.tzinfo is None:
+        raise ValueError("datetime must be timezone-aware")
+    return dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _env(environ: Mapping[str, str] | None) -> Mapping[str, str]:
+    return os.environ if environ is None else environ
+
+
+def _repo_root(environ: Mapping[str, str]) -> Path:
+    configured = environ.get("EOS_ROOT")
+    return (Path(configured).expanduser() if configured else eos_root()).resolve()
+
+
+def _refuse_inside_repo(path: Path, environ: Mapping[str, str], key: str) -> None:
+    if path.expanduser().resolve().is_relative_to(_repo_root(environ)):
+        raise StoreError(f"{key}: {path} is inside the EOS repo", key)
+
+
+def store_path(profile: str, environ: Mapping[str, str] | None = None) -> Path:
+    env = _env(environ)
+    home = str(Path(env.get("HOME", str(Path.home()))).expanduser())
+    configured = env.get("EOS_COMMS_STATE_ROOT")
+    if configured:
+        if configured == "~" or configured.startswith("~/"):
+            configured = home + configured[1:]
+        root = Path(configured.replace("$HOME", home)).expanduser()
+    else:
+        root = Path(home) / ".local" / "share" / "eos" / "comms"
+    path = root / profile / "comms.sqlite3"
+    _refuse_inside_repo(path, env, "store_path")
+    return path
+
+
+def schema_version(conn: sqlite3.Connection) -> int:
+    exists = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='schema_version'"
+    ).fetchone()
+    if not exists:
+        return 0
+    row = conn.execute("SELECT MAX(version) FROM schema_version").fetchone()
+    return int(row[0] or 0)
+
+
+def _statements(script: str) -> list[str]:
+    out: list[str] = []
+    buf = ""
+    for line in script.splitlines(keepends=True):
+        buf += line
+        if sqlite3.complete_statement(buf):
+            out.append(buf.strip())
+            buf = ""
+    if buf.strip():
+        out.append(buf.strip())
+    return out
+
+
+def migrate(conn: sqlite3.Connection) -> int:
+    latest = MIGRATIONS[-1][0]
+    for version, script in MIGRATIONS:
+        if conn.in_transaction:
+            conn.rollback()
+        conn.execute("BEGIN IMMEDIATE")  # write lock first, then re-read the version inside it
+        try:
+            current = schema_version(conn)
+            if current > latest:
+                raise StoreError(f"store is at schema version {current}, newer than known {latest}",
+                                 "schema_version")
+            if version <= current:
+                conn.execute("ROLLBACK")
+                continue
+            for statement in _statements(script):
+                conn.execute(statement)
+            conn.execute("INSERT INTO schema_version(version, applied_at) VALUES (?, ?)",
+                         (version, iso(utc_now())))
+            conn.execute("COMMIT")
+        except StoreError:
+            if conn.in_transaction:
+                conn.execute("ROLLBACK")
+            raise
+        except sqlite3.Error as exc:
+            if conn.in_transaction:
+                conn.execute("ROLLBACK")
+            raise StoreError(f"migration {version} failed: {exc}", "schema_version") from exc
+    return schema_version(conn)
+
+
+@contextmanager
+def _file_lock(path: Path):
+    lock_path = path.with_name(path.name + ".lock")
+    fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)
+
+
+def connect(path: Path) -> sqlite3.Connection:
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    with _file_lock(path):
+        conn = sqlite3.connect(path, timeout=15)
+        conn.row_factory = sqlite3.Row
+        try:
+            conn.execute("PRAGMA busy_timeout = 15000")
+            conn.execute("PRAGMA journal_mode = WAL")
+            conn.execute("PRAGMA foreign_keys = ON")
+            migrate(conn)
+        except Exception:
+            conn.close()
+            raise
+        os.chmod(path, 0o600)
+    return conn
+
+
+def open_store(profile: str, environ: Mapping[str, str] | None = None) -> sqlite3.Connection:
+    return connect(store_path(profile, environ))
+
+
+def _table_names(conn: sqlite3.Connection) -> list[str]:
+    rows = conn.execute(
+        "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name"
+    ).fetchall()
+    return [row[0] for row in rows]
+
+
+def backup(conn: sqlite3.Connection, dest_dir: Path, *, now: datetime | None = None,
+           environ: Mapping[str, str] | None = None) -> Path:
+    dest_dir = Path(dest_dir)
+    _refuse_inside_repo(dest_dir, _env(environ), "backup_dir")
+    dest_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    stamp = (now or utc_now()).astimezone(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    target = dest_dir / f"comms-{stamp}.sqlite3"
+    target.unlink(missing_ok=True)
+    dest = sqlite3.connect(target)
+    try:
+        conn.backup(dest)
+    finally:
+        dest.close()
+    os.chmod(target, 0o600)
+    return target
+
+
+def verify_backup(path: Path) -> dict:
+    try:
+        conn = sqlite3.connect(f"{Path(path).resolve().as_uri()}?mode=ro", uri=True)
+    except sqlite3.Error as exc:
+        raise StoreError(f"cannot open backup: {exc}", "backup") from exc
+    try:
+        integrity = conn.execute("PRAGMA integrity_check").fetchone()[0]
+        counts = {name: conn.execute(f'SELECT COUNT(*) FROM "{name}"').fetchone()[0]
+                  for name in _table_names(conn)}
+        return {"integrity": integrity, "version": schema_version(conn), "tables": counts}
+    except sqlite3.Error as exc:
+        raise StoreError(f"backup is not a valid store: {exc}", "backup") from exc
+    finally:
+        conn.close()

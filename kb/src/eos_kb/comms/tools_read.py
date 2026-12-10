@@ -1,0 +1,136 @@
+"""Read-only comms tools. None of them change the store or send anything."""
+
+from __future__ import annotations
+
+import sqlite3
+from datetime import datetime
+from typing import Any, Mapping
+from zoneinfo import ZoneInfo
+
+from .argcheck import bool_arg, choice_arg, config, int_arg, moment, store
+from .errors import CommsError
+from .lanes import LANES, STATES
+from .pending import item_line, ranked_by_lane
+from .store import iso
+
+
+def comms_pending(profile: str, *, environ: Mapping[str, str] | None = None,
+                  conn: sqlite3.Connection | None = None, now: datetime | None = None,
+                  lane: str | None = None, limit: int = 20) -> dict[str, Any]:
+    lane = choice_arg(lane, "lane", LANES, optional=True)
+    limit = int_arg(limit, "limit", minimum=1, maximum=200)
+    at = moment(now)
+    with store(profile, environ, conn) as db:
+        grouped = ranked_by_lane(db, lane)
+    lines: list[str] = []
+    items: dict[str, list[dict[str, Any]]] = {}
+    for name, rows in grouped.items():
+        items[name] = rows[:limit]
+        lines += [item_line(r, at, ids=True) for r in rows[:limit]]
+    total = sum(len(v) for v in grouped.values())
+    head = f"{total} pending." if total else "Nothing pending."
+    return {"text": "\n".join([head, *lines]), "lanes": items, "total": total}
+
+
+def comms_card(profile: str, *, environ: Mapping[str, str] | None = None,
+               conn: sqlite3.Connection | None = None, now: datetime | None = None,
+               id: int = 0) -> dict[str, Any]:
+    card_id = int_arg(id, "id", minimum=1)
+    with store(profile, environ, conn) as db:
+        row = db.execute(
+            "SELECT c.*, t.permalink, t.lane, t.state, t.title, t.author, r.agent_run_id "
+            "FROM cards c LEFT JOIN threads t ON t.id = c.thread_id "
+            "LEFT JOIN runs r ON r.id = c.run_id WHERE c.id = ?", (card_id,)).fetchone()
+    if row is None:
+        raise CommsError(f"unknown card: {card_id}", "id")
+    card = dict(row)
+    meta = (f"Card #{card_id} - thread {card['thread_id']} - status {card['status']} - "
+            f"run {card['run_id']}" + (f" - agent run {card['agent_run_id']}" if card["agent_run_id"] else ""))
+    return {"text": f"{meta}\n\n{card['body_md'] or '(card text expired)'}", "card": card,
+            "run_id": card["run_id"], "agent_run_id": card["agent_run_id"]}
+
+
+def comms_sitting(profile: str, *, environ: Mapping[str, str] | None = None,
+                  conn: sqlite3.Connection | None = None, now: datetime | None = None) -> dict[str, Any]:
+    at = iso(moment(now))
+    with store(profile, environ, conn) as db:
+        rows = [dict(r) for r in db.execute(
+            "SELECT * FROM sitting_queue WHERE done_at IS NULL AND (expires_at IS NULL OR expires_at > ?) "
+            "ORDER BY priority DESC, created_at, id", (at,))]
+    lines = [f"- {r['kind']} {r['subject_id']} (priority {r['priority']})" for r in rows]
+    return {"text": "\n".join([f"{len(rows)} in the sitting queue.", *lines]), "items": rows}
+
+
+def _today_start(zone: str, now: datetime) -> str:
+    local = now.astimezone(ZoneInfo(zone))
+    return iso(local.replace(hour=0, minute=0, second=0, microsecond=0))
+
+
+def comms_status(profile: str, *, environ: Mapping[str, str] | None = None,
+                 conn: sqlite3.Connection | None = None, now: datetime | None = None) -> dict[str, Any]:
+    cfg = config(profile, environ)
+    since = _today_start(cfg.delivery.timezone, moment(now))
+    with store(profile, environ, conn) as db:
+        last = [dict(r) for r in db.execute(
+            "SELECT r.* FROM runs r JOIN (SELECT job, MAX(id) AS mid FROM runs GROUP BY job) m "
+            "ON r.id = m.mid ORDER BY r.job")]
+        used = {r["harness"]: r["n"] for r in db.execute(
+            "SELECT harness, COUNT(*) AS n FROM runs WHERE started_at >= ? "
+            "AND COALESCE(status, '') NOT LIKE 'skipped%' GROUP BY harness", (since,))}
+    caps = {h: {"used": used.get(h, 0), "cap": cap} for h, cap in cfg.harness.daily_caps.items()}
+    for harness, n in used.items():
+        caps.setdefault(harness, {"used": n, "cap": None})
+    lines = [f"- {r['job']}: {r['status'] or r['exit']} at {r['started_at']} ({r['harness']})" for r in last]
+    lines += [f"- cap {h}: {v['used']}/{v['cap'] if v['cap'] is not None else 'none'}" for h, v in caps.items()]
+    return {"text": "\n".join(["Last run per job and caps used today.", *lines]), "last_runs": last, "caps": caps}
+
+
+def comms_threads(profile: str, *, environ: Mapping[str, str] | None = None,
+                  conn: sqlite3.Connection | None = None, now: datetime | None = None,
+                  state: str | None = None, lane: str | None = None,
+                  untriaged: bool = False, needs_card: bool = False, limit: int = 50) -> dict[str, Any]:
+    state = choice_arg(state, "state", STATES, optional=True)
+    lane = choice_arg(lane, "lane", LANES, optional=True)
+    untriaged = bool_arg(untriaged, "untriaged")
+    needs_card = bool_arg(needs_card, "needs_card")
+    limit = int_arg(limit, "limit", minimum=1, maximum=500)
+    where, params = ["1=1"], []
+    for column, value in (("state", state), ("lane", lane)):
+        if value:
+            where.append(f"{column} = ?")
+            params.append(value)
+    if untriaged:
+        where.append("triaged_at IS NULL")
+    if needs_card:
+        where.append("lane IS NOT NULL AND state != 'closed' AND resolved_at IS NULL AND NOT EXISTS "
+                     "(SELECT 1 FROM cards c WHERE c.thread_id = threads.id AND c.status = 'open')")
+    with store(profile, environ, conn) as db:
+        rows = [dict(r) for r in db.execute(
+            f"SELECT * FROM threads WHERE {' AND '.join(where)} ORDER BY COALESCE(created_at, last_activity_at), id LIMIT ?",
+            (*params, limit))]
+    blocks = []
+    for r in rows:
+        head = (f"- {r['id']} [{r['state']}/{r['lane'] or 'no lane'}] {r['title'] or ''} "
+                f"({r['author'] or 'unknown'}) conversation {r['conversation_id']} {r['permalink']}")
+        blocks.append(head + (f"\n  text: {r['text']}" if r["text"] else "\n  text: (none stored)"))
+    return {"text": "\n".join([f"{len(rows)} threads.", *blocks]), "threads": rows}
+
+
+def comms_conversations(profile: str, *, environ: Mapping[str, str] | None = None,
+                        conn: sqlite3.Connection | None = None, now: datetime | None = None) -> dict[str, Any]:
+    with store(profile, environ, conn) as db:
+        rows = [dict(r) for r in db.execute("SELECT * FROM conversations ORDER BY source, name, id")]
+    lines = [f"- {r['id']} {r['source']}/{r['name']} ({r['kind']}, {r['watch_state']}) cursor: {r['cursor'] or 'none'}"
+             for r in rows]
+    return {"text": "\n".join([f"{len(rows)} conversations.", *lines]), "conversations": rows}
+
+
+def comms_labels(profile: str, *, environ: Mapping[str, str] | None = None,
+                 conn: sqlite3.Connection | None = None, now: datetime | None = None,
+                 last: int = 10) -> dict[str, Any]:
+    last = int_arg(last, "last", minimum=1, maximum=500)
+    with store(profile, environ, conn) as db:
+        rows = [dict(r) for r in db.execute("SELECT * FROM labels ORDER BY id DESC LIMIT ?", (last,))]
+    blocks = [f"- #{r['id']} {r['source']}/{r['kind']} on {r['subject_kind']} {r['subject_id']}\n{r['value']}"
+              for r in rows]
+    return {"text": "\n".join([f"{len(rows)} labels, newest first.", *blocks]), "labels": rows}

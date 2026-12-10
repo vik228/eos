@@ -1,0 +1,98 @@
+"""Batch and urgent message text, and the notification rows that record what was posted."""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+from datetime import datetime
+from typing import Any, Mapping
+
+from .argcheck import choice_arg, config, list_arg, moment, store, text_arg
+from .config import CommsConfig
+from .errors import CommsError
+from .lanes import LANES
+from .pending import item_line, ranked_by_lane
+from .store import iso
+
+KINDS = ("batch", "urgent")
+
+
+def batch_message(conn: sqlite3.Connection, cfg: CommsConfig, *, now: datetime) -> tuple[str | None, list[str]]:
+    grouped = ranked_by_lane(conn)
+    total = sum(len(rows) for rows in grouped.values())
+    if total == 0:
+        return None, []
+    n = {lane: len(grouped[lane]) for lane in LANES}
+    head = f"{total} pending. Asks: {n['asks']}. Decisions: {n['decisions']}. Waiting on others: {n['waiting']}."
+    lines = [item_line(row, now) for lane in LANES for row in grouped[lane]]
+    ids = [str(row["card_id"]) for lane in LANES for row in grouped[lane]]
+    return "\n".join([head, *lines]), ids
+
+
+def _announced(conn: sqlite3.Connection) -> set[str]:
+    seen: set[str] = set()
+    for row in conn.execute("SELECT item_ids_json FROM notifications WHERE kind = 'urgent'"):
+        seen.update(str(i) for i in json.loads(row["item_ids_json"] or "[]"))
+    return seen
+
+
+def urgent_messages(conn: sqlite3.Connection, cfg: CommsConfig, *, now: datetime) -> list[tuple[str, str]]:
+    seen = _announced(conn)
+    rows = conn.execute(
+        "SELECT id, title, author, permalink FROM threads WHERE urgent = 1 AND state != 'closed' "
+        "AND resolved_at IS NULL ORDER BY COALESCE(created_at, last_activity_at), id")
+    return [(r["id"], f"Urgent: {r['title'] or r['id']} ({r['author'] or 'unknown'}) {r['permalink']}")
+            for r in rows if r["id"] not in seen]
+
+
+def record_notification(conn: sqlite3.Connection, kind: str, item_ids: list[str], channel: str,
+                        body: str, *, now: datetime) -> int:
+    with conn:
+        cur = conn.execute(
+            "INSERT INTO notifications(kind, sent_at, item_ids_json, channel, body) VALUES (?,?,?,?,?)",
+            (kind, iso(now), json.dumps([str(i) for i in item_ids]), channel, body))
+    return int(cur.lastrowid)
+
+
+def comms_batch_preview(profile: str, *, environ: Mapping[str, str] | None = None,
+                        conn: sqlite3.Connection | None = None, now: datetime | None = None) -> dict[str, Any]:
+    cfg, at = config(profile, environ), moment(now)
+    with store(profile, environ, conn) as db:
+        message, ids = batch_message(db, cfg, now=at)
+    if message is None:
+        return {"text": "Nothing pending. Post nothing and record nothing.", "message": None, "card_ids": []}
+    text = (f"Card ids: {', '.join(ids)}\nPost exactly the message in the block below, unchanged, "
+            f"to the self channel only.\n```\n{message}\n```")
+    return {"text": text, "message": message, "card_ids": ids, "channel": cfg.self_channel}
+
+
+def comms_notification_record(profile: str, *, environ: Mapping[str, str] | None = None,
+                              conn: sqlite3.Connection | None = None, now: datetime | None = None,
+                              kind: str = "", item_ids: Any = None, channel: str = "",
+                              body: str = "") -> dict[str, Any]:
+    kind = choice_arg(kind, "kind", KINDS)
+    ids = list_arg(item_ids if item_ids is not None else [], "item_ids")
+    channel, body = text_arg(channel, "channel"), text_arg(body, "body")
+    if not ids:
+        raise CommsError("item_ids must not be empty; an empty batch is never posted", "item_ids")
+    cfg = config(profile, environ)
+    if channel != cfg.self_channel:
+        raise CommsError("channel must be the self channel; nothing is ever posted anywhere else", "channel")
+    with store(profile, environ, conn) as db:
+        nid = record_notification(db, kind, ids, channel, body, now=moment(now))
+    return {"text": f"Notification #{nid} recorded ({kind}, {len(ids)} item(s)).", "notification_id": nid}
+
+
+def comms_urgent_preview(profile: str, *, environ: Mapping[str, str] | None = None,
+                         conn: sqlite3.Connection | None = None, now: datetime | None = None) -> dict[str, Any]:
+    cfg, at = config(profile, environ), moment(now)
+    with store(profile, environ, conn) as db:
+        pairs = urgent_messages(db, cfg, now=at)
+    if not pairs:
+        return {"text": "No urgent thread to announce. Post nothing.", "messages": [], "thread_ids": []}
+    lines = [f"{tid}: {message}" for tid, message in pairs]
+    text = (f"{len(pairs)} urgent thread(s) to announce. Post each message (the text after the thread id) "
+            f"to the self channel only, one short message each, then call comms_notification_record "
+            f"with kind urgent.\n" + "\n".join(lines))
+    return {"text": text, "messages": [{"thread_id": t, "message": m} for t, m in pairs],
+            "thread_ids": [t for t, _ in pairs], "channel": cfg.self_channel}

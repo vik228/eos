@@ -1,0 +1,208 @@
+"""Read an agent output log (JSON lines): tool calls, token counts, rate-limit signs, post checks."""
+
+from __future__ import annotations
+
+import json
+import re
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+_RATE_LIMIT_RE = re.compile(r"rate[ _-]?limit|\b429\b|usage[ _-]?limit", re.IGNORECASE)
+_TARGET_KEYS = ("channel_id", "channel", "conversation_id", "to", "recipient", "user_id")
+_SEGMENT_SPLIT = re.compile(r"__|\.|/")
+_CAMEL = re.compile(r"(?<=[a-z0-9])(?=[A-Z])")
+READ_VERBS = frozenset({"get", "list", "read", "search", "fetch", "describe", "view", "query", "find",
+                        "lookup", "show", "check", "whoami", "count"})
+WRITE_VERBS = frozenset({"send", "post", "schedule", "reply", "forward", "react", "add", "create", "update",
+                         "edit", "delete", "remove", "set", "put", "upload", "share", "comment", "invite",
+                         "archive", "merge", "approve", "close", "move", "trash", "label", "mark", "apply",
+                         "publish", "write", "transition"})
+SEND_VERBS = frozenset({"send", "post"})
+LOCAL_TOOLS = frozenset({"Read", "Write", "Edit", "NotebookEdit", "Glob", "Grep", "TodoWrite", "Task", "Agent",
+                         "WebSearch", "WebFetch", "ToolSearch", "Skill"})
+SHELL_TOOLS = frozenset({"Bash", "command_execution"})
+# The shell check is a best-effort deny list. An interpreter such as `python -c` with urllib
+# cannot be caught by a regex; the real guard is the post-run review of the tool calls.
+_CMD_START = r"(?:^|[\s;&|(`'\"])"
+_NETWORK_RE = re.compile(
+    _CMD_START + r"(?:\S*/)?(?:curl|wget|nc|ssh|scp|sendmail|mail)\b|https?://|\bgit\b[^;&|\n]*\bpush\b"
+    r"|chat\.postMessage")
+_GH_RE = re.compile(_CMD_START + r"(?:\S*/)?gh(?=\s)(?:\s+(\S+))?(?:\s+(\S+))?")
+_GH_READ = {("pr", "view"), ("pr", "list"), ("pr", "diff"), ("pr", "checks"),
+            ("issue", "view"), ("issue", "list")}
+_SHELL_JOIN = re.compile(r"[;&|`\n]|\$\(")
+
+
+@dataclass(frozen=True)
+class ToolCall:
+    name: str
+    args: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class AgentLog:
+    tool_calls: tuple[ToolCall, ...] = ()
+    tokens_in: int | None = None
+    tokens_out: int | None = None
+    rate_limited: bool = False
+
+
+def _int(value: Any) -> int:
+    return value if isinstance(value, int) and not isinstance(value, bool) else 0
+
+
+def _dict(value: Any) -> dict[str, Any]:
+    return value if isinstance(value, dict) else {}
+
+
+class _Collector:
+    def __init__(self) -> None:
+        self.calls: list[ToolCall] = []
+        self.seen_items: set[str] = set()
+        self.tokens_in: int | None = None
+        self.tokens_out: int | None = None
+        self.codex_in = 0
+        self.codex_out = 0
+        self.codex_usage = False
+        self.rate_limited = False
+
+    def claude_assistant(self, event: dict[str, Any]) -> None:
+        for block in _dict(event.get("message")).get("content") or []:
+            if isinstance(block, dict) and block.get("type") == "tool_use":
+                self.calls.append(ToolCall(str(block.get("name", "")), _dict(block.get("input"))))
+
+    def claude_result(self, event: dict[str, Any]) -> None:
+        usage = _dict(event.get("usage"))
+        if usage:
+            self.tokens_in = _int(usage.get("input_tokens"))
+            self.tokens_out = _int(usage.get("output_tokens"))
+        if event.get("is_error") or str(event.get("subtype", "")).startswith("error"):
+            self.check_limit(json.dumps(event))
+
+    def codex_item(self, event: dict[str, Any]) -> None:
+        item = _dict(event.get("item"))
+        kind = item.get("type")
+        if kind not in ("mcp_tool_call", "command_execution"):
+            return
+        key = str(item.get("id") or "")
+        if key:
+            if key in self.seen_items:
+                return
+            self.seen_items.add(key)
+        if kind == "mcp_tool_call":
+            name = f"mcp__{item.get('server', '')}__{item.get('tool', '')}"
+            self.calls.append(ToolCall(name, _dict(item.get("arguments"))))
+        else:
+            self.calls.append(ToolCall("command_execution", {"command": str(item.get("command", ""))}))
+
+    def codex_turn(self, event: dict[str, Any]) -> None:
+        usage = _dict(event.get("usage"))
+        if usage:
+            self.codex_usage = True
+            self.codex_in += _int(usage.get("input_tokens"))
+            self.codex_out += _int(usage.get("output_tokens"))
+
+    def check_limit(self, text: str) -> None:
+        if _RATE_LIMIT_RE.search(text):
+            self.rate_limited = True
+
+    def event(self, event: dict[str, Any]) -> None:
+        kind = event.get("type")
+        if kind == "assistant":
+            self.claude_assistant(event)
+        elif kind == "result":
+            self.claude_result(event)
+        elif kind in ("item.started", "item.completed"):
+            self.codex_item(event)
+        elif kind == "turn.completed":
+            self.codex_turn(event)
+        elif kind in ("error", "turn.failed"):
+            self.check_limit(json.dumps(event))
+
+
+def parse_log(path: Path) -> AgentLog:
+    collector = _Collector()
+    try:
+        text = Path(path).read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return AgentLog()
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        if not line.startswith("{"):
+            collector.check_limit(line)
+            continue
+        try:
+            event = json.loads(line)
+        except json.JSONDecodeError:
+            collector.check_limit(line)
+            continue
+        if isinstance(event, dict):
+            collector.event(event)
+    tokens_in, tokens_out = collector.tokens_in, collector.tokens_out
+    if collector.codex_usage:
+        tokens_in = (tokens_in or 0) + collector.codex_in
+        tokens_out = (tokens_out or 0) + collector.codex_out
+    return AgentLog(tuple(collector.calls), tokens_in, tokens_out, collector.rate_limited)
+
+
+def _words(name: str) -> list[str]:
+    segment = _SEGMENT_SPLIT.split(name)[-1]
+    return [w for w in _CAMEL.sub("_", segment).lower().split("_") if w]
+
+
+def _verb(name: str) -> str | None:
+    """The verb of a tool name: any write word wins; a read verb counts only with no write word."""
+    words = _words(name)
+    for word in words:
+        if word in WRITE_VERBS:
+            return word
+    for word in words:
+        if word in READ_VERBS:
+            return word
+    return None
+
+
+def _norm(value: Any) -> str | None:
+    return value.strip().lstrip("#") if isinstance(value, str) else None
+
+
+def _shell_violation(command: str) -> bool:
+    text = command.strip()
+    if text.startswith("kb comms") and not _SHELL_JOIN.search(text):
+        return False
+    if _NETWORK_RE.search(text):
+        return True
+    return any((m.group(1), m.group(2)) not in _GH_READ for m in _GH_RE.finditer(text))
+
+
+def _write_allowed(call: ToolCall, verb: str | None, post_rule: str, allowed: set[str]) -> bool:
+    if post_rule != "self_channel_only" or verb not in SEND_VERBS:
+        return False
+    targets = [_norm(call.args[key]) for key in _TARGET_KEYS if key in call.args]
+    return bool(targets) and all(t is not None and t in allowed for t in targets)
+
+
+def find_post_violations(tool_calls: Any, post_rule: str, allowed_targets: set[str]) -> list[str]:
+    """Describe every tool call that is not a read, a comms tool or an allowed send (fail closed)."""
+    allowed = {t.strip().lstrip("#") for t in allowed_targets}
+    found: list[str] = []
+    for call in tool_calls:
+        if call.name in LOCAL_TOOLS:
+            continue
+        if call.name in SHELL_TOOLS:
+            command = call.args.get("command")
+            if not isinstance(command, str) or _shell_violation(command):
+                found.append(f"{call.name}: shell command may write to a source or the network")
+            continue
+        words = _words(call.name)
+        if words and words[0] == "comms":
+            continue
+        verb = _verb(call.name)
+        if verb in READ_VERBS:
+            continue
+        if not _write_allowed(call, verb, post_rule, allowed):
+            found.append(f"{call.name}: write outside what the post rule allows")
+    return found

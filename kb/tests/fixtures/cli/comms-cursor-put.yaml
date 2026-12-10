@@ -1,0 +1,16 @@
+schema_version: 1
+command: comms
+command_path: ["comms","cursor-put"]
+owner: Comms
+argv: ["comms","cursor-put"]
+cases:
+  success:
+    placeholder: true
+  validation_failure:
+    placeholder: true
+  recovery:
+    placeholder: true
+    recovery: not_applicable
+  output_shape:
+    placeholder: true
+    formats: [text, json]

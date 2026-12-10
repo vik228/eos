@@ -1,0 +1,43 @@
+#!/usr/bin/env bash
+# Open-source guard for comms files: no private data, no real-looking Slack ids or permalinks.
+# Usage: eos-comms-guard [root]
+set -euo pipefail
+
+ROOT="$(cd "${1:-$(dirname "${BASH_SOURCE[0]}")/..}" && pwd)"
+
+scan_files=()
+while IFS= read -r file; do
+  [[ -f "$ROOT/$file" ]] && scan_files+=("$ROOT/$file")
+done < <(git -C "$ROOT" ls-files --cached --others --exclude-standard -- \
+  configs/comms kb/src/eos_kb/comms kb/tests/fixtures/comms \
+  'kb/tests/test_comms_*.py' 'tests/test_comms_*.sh' 'docs/superpowers/specs/*comms*')
+
+if [[ ${#scan_files[@]} -eq 0 ]]; then
+  exit 0
+fi
+
+fail=0
+
+private_pattern="/Users/"'vikaspandey|vikas\.pandey@'"gocomet"'\.com|vik\.iiitmg@'"gmail"'\.com|Go'"Comet"'|Go'"Nimbus"'|Uni'"lever"
+if rg -n "$private_pattern" "${scan_files[@]}"; then
+  echo "eos-comms-guard: private identity or organization data" >&2
+  fail=1
+fi
+
+# Whole words shaped like Slack ids that contain a digit; only C0TEST, D0TEST, G0TEST, U0TEST are fake.
+id_pattern='\b(?=[CDGU][A-Z0-9]{8,}\b)(?=[A-Z0-9]*[0-9])[CDGU][A-Z0-9]{8,}\b'
+hits="$(rg -n -o -P "$id_pattern" "${scan_files[@]}" | rg -v -P ':[CDGU]0TEST[A-Z0-9]*$' || true)"
+if [[ -n "$hits" ]]; then
+  echo "$hits"
+  echo "eos-comms-guard: Slack-style id that is not a C0TEST/D0TEST/G0TEST/U0TEST fake" >&2
+  fail=1
+fi
+
+links="$(rg -n -P 'https?://(?!example\.slack\.com(/|\b))[A-Za-z0-9-]+\.slack\.com/' "${scan_files[@]}" || true)"
+if [[ -n "$links" ]]; then
+  echo "$links"
+  echo "eos-comms-guard: workspace permalink other than example.slack.com" >&2
+  fail=1
+fi
+
+exit "$fail"
