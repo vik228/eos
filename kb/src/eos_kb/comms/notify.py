@@ -14,9 +14,11 @@ from .config import CommsConfig
 from .errors import CommsError
 from .lanes import LANES
 from .pending import item_line, ranked_by_lane
+from .shared_due import match_due
 from .store import iso
 
 KINDS = ("batch", "urgent")
+MATCH_DUE_LINE = "Cross-side match ready: run `kb shared match` at a terminal."
 
 
 def _norm(text: str) -> str:
@@ -64,6 +66,10 @@ def batch_message(conn: sqlite3.Connection, cfg: CommsConfig, *, now: datetime) 
     head = f"{total} pending. Asks: {n['asks']}. Decisions: {n['decisions']}. Waiting on others: {n['waiting']}."
     lines = [item_line(row, now) for lane in LANES for row in grouped[lane]]
     ids = [str(row["card_id"]) for lane in LANES for row in grouped[lane]]
+    # The due line rides on a batch with pending items only. A sitting-only or empty batch does not carry
+    # it; the signal is still in comms_status.
+    if match_due(conn, cfg, now)["due"]:
+        lines.append(MATCH_DUE_LINE)
     return scrub_guesses(conn, "\n".join([head, *lines, *ready_line])), ids
 
 

@@ -16,6 +16,7 @@ LOW_RANK_SAMPLE_RATE = 0.1
 OPEN_PROPOSAL_STATES = ("captured", "ready_for_review", "accepted")
 _OPEN_SQL = ",".join(f"'{s}'" for s in OPEN_PROPOSAL_STATES)
 RANK_ANSWERS = ("higher", "fine")
+SEEN = "seen"
 
 
 @dataclass(frozen=True)
@@ -146,6 +147,9 @@ def _action(kind: str, subject: str) -> str:
         return "answer match or contradict"
     if kind == "low_rank_sample":
         return "label whether it should have ranked higher (answer higher or fine)"
+    if kind == "claim_contradiction":
+        return ("show the claim and the contradicting case to the user (comms_seed_claims); never pick a side. "
+                "Answer seen once the user has read it")
     return "no action here; confirm with kb review/kb promote if you want to check it"
 
 
@@ -177,6 +181,9 @@ def answer(conn: sqlite3.Connection, item_id: int, value: str, now: datetime) ->
         if value not in ("match", "contradict"):
             raise CommsError("value must be match or contradict", "value")
         guesses.score_guess(conn, int(item["subject_id"]), None, value, "user", now)
+    elif kind == "claim_contradiction":
+        if value != SEEN:
+            raise CommsError("value must be seen; the contradiction itself stays open for the user", "value")
     elif kind == "low_rank_sample":
         if value not in RANK_ANSWERS:
             raise CommsError("value must be higher or fine", "value")

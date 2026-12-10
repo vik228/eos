@@ -224,6 +224,20 @@ def _string_list(value: object, key: str) -> tuple[str, ...]:
     return tuple(_string(item, f"{key}[{i}]") for i, item in enumerate(value))
 
 
+_CATEGORY_RE = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
+
+
+def _allow_list(value: object) -> tuple[str, ...]:
+    """Shared-layer categories. Each one is a directory name in the shared root, so it must be a plain slug."""
+    items = _string_list(value, "shared.allow_list")
+    for i, item in enumerate(items):
+        if not _CATEGORY_RE.match(item):
+            raise _fail(f"shared.allow_list[{i}]", "must be a lowercase slug (a-z, 0-9, _)")
+    if len(set(items)) != len(items):
+        raise _fail("shared.allow_list", "has a duplicate category")
+    return items
+
+
 def _watch_list(value: object, key: str) -> tuple[WatchEntry, ...]:
     if not isinstance(value, list):
         raise _fail(key, "must be a list")
@@ -460,7 +474,7 @@ def parse_config(data: object, *, profile: str | None = None) -> CommsConfig:
         text_window_days=_positive_int(root.get("text_window_days", 90), "text_window_days"),
         lanes=LanesConfig(_choice(lanes.get("urgent_judge", "agent"), "lanes.urgent_judge", ("agent",))),
         delivery=_parse_delivery(root["delivery"]), sitting=_parse_sitting(root.get("sitting")),
-        shared=SharedConfig(_string_list(shared.get("allow_list", []), "shared.allow_list")),
+        shared=SharedConfig(_allow_list(shared.get("allow_list", []))),
         harness=harness, jobs=jobs,
         sync=SyncConfig(_positive_int(sync.get("first_read_days", 7), "sync.first_read_days")),
     )

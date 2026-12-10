@@ -401,6 +401,7 @@ def test_tools_list_exposes_read_only_and_mutation_annotations(tmp_path: Path) -
         "agent_wait",
         "eos_rules",
         "eos_skill",
+        "shared_profile",
         "comms_pending",
         "comms_card",
         "comms_sitting",
@@ -413,6 +414,7 @@ def test_tools_list_exposes_read_only_and_mutation_annotations(tmp_path: Path) -
         "comms_case_search",
         "comms_shadow_report",
         "comms_guess_report",
+        "comms_seed_claims",
     }
     expected_mutable = {
         "comms_conversation_upsert",
@@ -430,6 +432,8 @@ def test_tools_list_exposes_read_only_and_mutation_annotations(tmp_path: Path) -
         "comms_observation_put",
         "comms_guess_score",
         "comms_sitting_answer",
+        "comms_seed_record",
+        "comms_claim_evidence",
         "kb_log",
         "kb_propose",
         "agent_start",
@@ -491,3 +495,15 @@ def test_initialize_and_eos_rules_over_mcp(tmp_path: Path) -> None:
         json={"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "eos_skill", "arguments": {"name": "nope"}}},
     ).json()["result"]
     assert missing["isError"] is True and "Unknown chat skill" in missing["content"][0]["text"]
+
+
+def test_shared_profile_without_shared_root_is_an_error(tmp_path: Path) -> None:
+    client, _, _ = _make_client(tmp_path, google_email="work@example.com")
+    _, tokens = _authorize_and_get_tokens(client, profile="work")
+    result = client.post(
+        "/mcp/work",
+        headers={"Authorization": f"Bearer {tokens['access_token']}"},
+        json={"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "shared_profile", "arguments": {}}},
+    ).json()["result"]
+    assert result["isError"] is True
+    assert "shared root is not configured" in result["content"][0]["text"]

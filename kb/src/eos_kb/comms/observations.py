@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import sqlite3
 from datetime import datetime
-from typing import Any
+from typing import Any, Iterable
 
 from .casefile import SLUG
 from .config import CommsConfig
@@ -48,6 +48,29 @@ def observation_put(conn: sqlite3.Connection, text: str, category: str, case_ref
     return {"observation_id": oid, "count": conn.execute("SELECT count FROM observations WHERE id = ?",
                                                           (oid,)).fetchone()[0],
             "pattern": is_pattern(conn, oid), "confirmed_cases": sorted(cases)}
+
+
+def confirmed_case_ids(conn: sqlite3.Connection, case_ids: Iterable[str]) -> set[str]:
+    """The given case ids that the case index holds as confirmed. Unconfirmed and self-confirmed never count."""
+    wanted = sorted({str(case_id) for case_id in case_ids if str(case_id).strip()})
+    if not wanted:
+        return set()
+    marks = ",".join("?" for _ in wanted)
+    rows = conn.execute(f"SELECT case_id FROM case_index WHERE confirmation = 'confirmed' AND case_id IN ({marks})",
+                        wanted).fetchall()
+    return {str(row[0]) for row in rows}
+
+
+def backed_observations(conn: sqlite3.Connection, categories: Iterable[str]) -> list[sqlite3.Row]:
+    """Observations in the given categories linked to at least one confirmed case, oldest first."""
+    wanted = sorted(set(categories))
+    if not wanted:
+        return []
+    marks = ",".join("?" for _ in wanted)
+    return conn.execute(
+        f"SELECT o.* FROM observations o WHERE o.category IN ({marks}) AND EXISTS ("
+        " SELECT 1 FROM observation_cases oc JOIN case_index ci ON ci.case_id = oc.case_id"
+        " WHERE oc.observation_id = o.id AND ci.confirmation = 'confirmed') ORDER BY o.id", wanted).fetchall()
 
 
 def pattern_cases(conn: sqlite3.Connection, observation_id: int) -> set[str]:
