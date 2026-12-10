@@ -379,3 +379,12 @@ def test_sync_skip_reason_with_configured_term_is_refused(env, conn):
     with pytest.raises(CommsError) as exc:
         call(env, conn, "comms_sync_skip", run_id=7, conversation_id="C0TEST0102", reason=f"{word} thread")
     assert exc.value.key == "reason" and word not in str(exc.value)
+
+
+def test_every_dispatched_result_carries_text(env, conn):
+    """The MCP reply is built from "text"; a data-only result (comms_observation_put) must still have it."""
+    conn.execute("INSERT INTO case_index(case_id, confirmation) VALUES ('case-one', 'confirmed')")
+    conn.commit()
+    out = dispatch(PROFILE, "comms_observation_put",
+                   {"text": "checks first", "category": "reasoning_style", "case_ref": "case-one"}, environ=env)
+    assert json.loads(out["text"])["confirmed_cases"] == ["case-one"] and out["observation_id"] == 1

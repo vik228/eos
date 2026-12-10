@@ -15,6 +15,7 @@ import yaml
 from .brief import generate_brief
 from .chat_rules import ChatRulesError, eos_rules as eos_rules_fn, eos_skill as eos_skill_fn
 from .comms.errors import CommsError
+from .comms.shared_read import shared_profile as shared_profile_fn
 from .comms.mcp_defs import COMMS_TOOL_DEFINITIONS
 from .comms.tools import dispatch as comms_dispatch
 from .digest import generate_digest
@@ -920,6 +921,20 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
         },
     },
     *COMMS_TOOL_DEFINITIONS,
+    {
+        "name": "shared_profile",
+        "annotations": _READ_ONLY_IDEMPOTENT,
+        "description": (
+            "Read the shared layer: patterns that the user reviewed and allowed for every profile. "
+            "Returns only the categories this profile is allowed to read. Read-only."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "category": {"type": "string", "description": "Optional category to read (must be on this profile's allow list)."},
+            },
+        },
+    },
 ]
 
 
@@ -935,8 +950,25 @@ def tool_definitions_for_profile(profile: str) -> list[dict[str, Any]]:
     return tools
 
 
-def dispatch_tool(kb_root: Path, profile: str, name: str, arguments: dict[str, Any] | None) -> dict[str, Any]:
+def dispatch_tool(
+    kb_root: Path,
+    profile: str,
+    name: str,
+    arguments: dict[str, Any] | None,
+    *,
+    shared_root: Path | None = None,
+) -> dict[str, Any]:
     args = arguments or {}
+    if name == "shared_profile":
+        if shared_root is None:
+            raise McpToolError("shared root is not configured")
+        category = args.get("category")
+        try:
+            return shared_profile_fn(
+                profile, shared_root=shared_root, category=None if category is None else str(category)
+            )
+        except CommsError as exc:
+            raise McpToolError(str(exc)) from exc
     if name.startswith("comms_"):
         try:
             return comms_dispatch(profile, name, args, kb_root=kb_root)

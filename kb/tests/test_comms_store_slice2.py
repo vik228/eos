@@ -31,9 +31,9 @@ def test_fts5_available():
     conn.execute("CREATE VIRTUAL TABLE t USING fts5(body)")
 
 
-def test_fresh_store_reaches_version_4(tmp_path):
+def test_fresh_store_includes_version_4(tmp_path):
     conn = store.connect(tmp_path / "comms.sqlite3")
-    assert store.schema_version(conn) == 4 == store.MIGRATIONS[-1][0]
+    assert store.schema_version(conn) == store.MIGRATIONS[-1][0] >= 4 == store.MIGRATIONS[3][0]
     assert NEW_TABLES <= tables(conn)
     for table, cols in NEW_COLUMNS.items():
         assert cols <= columns(conn, table), table
@@ -54,7 +54,7 @@ def test_version_3_store_migrates_keeping_rows(tmp_path):
     raw.execute("INSERT INTO sitting_queue(kind, subject_id) VALUES ('guess_unclear', '1')")
     raw.close()
     conn = store.connect(path)
-    assert store.schema_version(conn) == 4
+    assert store.schema_version(conn) == store.MIGRATIONS[-1][0] >= 4
     assert tuple(conn.execute("SELECT lane, conflicts_with FROM threads WHERE id='T-asha'").fetchone()) == ("asks", None)
     assert tuple(conn.execute("SELECT case_kind, agent_would_confirm, proposal_id, source FROM shadow").fetchone()) \
         == ("explicit", 1, None, None)

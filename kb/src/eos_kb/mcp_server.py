@@ -8,6 +8,7 @@ import os
 import secrets
 import urllib.parse
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -19,6 +20,8 @@ from starlette.requests import Request
 from starlette.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
 from starlette.routing import Route
 
+from .comms.errors import CommsError
+from .comms.shared_entry import check_disjoint, shared_root_path
 from .mcp_oauth import GoogleExchangeFn, GoogleOAuthBroker, GoogleOAuthConfig, OAuthError
 from .chat_rules import SERVER_INSTRUCTIONS
 from .mcp_tools import McpToolError, dispatch_tool, tool_definitions_for_profile
@@ -37,6 +40,16 @@ class McpServerConfig:
     bridge_secret: str = ""
     host: str = "127.0.0.1"
     port: int = 8765
+    shared_root: Path | None = None
+
+
+def _check_shared_root(config: "McpServerConfig") -> None:
+    if config.shared_root is None:
+        return
+    try:
+        check_disjoint(config.shared_root, config.kb_roots.values())
+    except CommsError as exc:
+        raise RuntimeError(str(exc)) from exc
 
 
 def _parse_email_list(raw: str | None) -> frozenset[str]:
@@ -70,7 +83,11 @@ def load_config_from_env(environ: dict[str, str] | None = None) -> McpServerConf
         raise RuntimeError(
             "At least one of EOS_MCP_PERSONAL_EMAILS or EOS_MCP_WORK_EMAILS must be set in the environment."
         )
-    return McpServerConfig(
+    try:
+        shared_root = shared_root_path(env)
+    except CommsError as exc:
+        raise RuntimeError(str(exc)) from exc
+    config = McpServerConfig(
         base_url=base_url,
         kb_roots={"personal": personal_kb, "work": work_kb},
         google_client_id=client_id,
@@ -80,7 +97,10 @@ def load_config_from_env(environ: dict[str, str] | None = None) -> McpServerConf
         bridge_secret=env.get("EOS_MCP_BRIDGE_SECRET", "").strip(),
         host=env.get("EOS_MCP_HOST", "127.0.0.1"),
         port=int(env.get("EOS_MCP_PORT", "8765")),
+        shared_root=shared_root,
     )
+    _check_shared_root(config)
+    return config
 
 
 def _jsonrpc_result(msg_id: Any, result: dict[str, Any]) -> dict[str, Any]:
@@ -96,6 +116,7 @@ def create_app(
     *,
     google_exchange: GoogleExchangeFn | None = None,
 ) -> Starlette:
+    _check_shared_root(config)
     broker = GoogleOAuthBroker(
         GoogleOAuthConfig(
             base_url=config.base_url,
@@ -281,7 +302,10 @@ def create_app(
             kb_root = config.kb_roots[profile]
             try:
                 result = await anyio.to_thread.run_sync(
-                    dispatch_tool, kb_root, profile, str(tool_name or ""), arguments
+                    partial(
+                        dispatch_tool, kb_root, profile, str(tool_name or ""), arguments,
+                        shared_root=config.shared_root,
+                    )
                 )
                 return JSONResponse(
                     _jsonrpc_result(
@@ -332,7 +356,10 @@ def create_app(
             return JSONResponse({"ok": False, "error": "arguments must be a JSON object"}, status_code=400)
         try:
             result = await anyio.to_thread.run_sync(
-                dispatch_tool, config.kb_roots["personal"], "personal", action, raw_args or {}
+                partial(
+                    dispatch_tool, config.kb_roots["personal"], "personal", action, raw_args or {},
+                    shared_root=config.shared_root,
+                )
             )
         except McpToolError as exc:
             return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)

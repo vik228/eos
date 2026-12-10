@@ -13,6 +13,7 @@ from .argcheck import bool_arg, choice_arg, config, int_arg, moment, store
 from .errors import CommsError
 from .lanes import LANES, STATES
 from .pending import item_line, ranked_by_lane
+from .shared_due import match_due
 from .store import iso
 
 
@@ -101,6 +102,7 @@ def comms_status(profile: str, *, environ: Mapping[str, str] | None = None,
             "SELECT harness, COUNT(*) AS n FROM runs WHERE started_at >= ? "
             "AND COALESCE(status, '') NOT LIKE 'skipped%' "
             "AND COALESCE(status, '') NOT IN ('not_built', 'source_unavailable') GROUP BY harness", (since,))}
+        cross = match_due(db, cfg, moment(now))
     caps = {h: {"used": used.get(h, 0), "cap": cap} for h, cap in cfg.harness.daily_caps.items()}
     for harness, n in used.items():
         caps.setdefault(harness, {"used": n, "cap": None})
@@ -108,7 +110,10 @@ def comms_status(profile: str, *, environ: Mapping[str, str] | None = None,
              + (f": {r['note']}" if r["status"] in ("partial", "failed", "violated", "timeout", "skipped_offline", "source_unavailable")
                 and r["note"] else "") for r in last]
     lines += [f"- cap {h}: {v['used']}/{v['cap'] if v['cap'] is not None else 'none'}" for h, v in caps.items()]
-    return {"text": "\n".join(["Last run per job and caps used today.", *lines]), "last_runs": last, "caps": caps}
+    lines.append(f"- cross-side match: {'DUE - run `kb shared match` at a terminal' if cross['due'] else 'not due'} "
+                 f"({cross['reason']})")
+    return {"text": "\n".join(["Last run per job and caps used today.", *lines]), "last_runs": last, "caps": caps,
+            "cross_side_match": cross}
 
 
 def comms_threads(profile: str, *, environ: Mapping[str, str] | None = None,

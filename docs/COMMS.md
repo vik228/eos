@@ -6,10 +6,11 @@ It never replies for you. Design: `docs/superpowers/specs/2026-12-10-comms-kb-de
 
 This build is slice 1 (config, store, the `comms_*` tools, the runner and
 schedules, and the jobs `sync`, `light_check`, `triage`, `card_research`,
-`batch_notify` and `text_expiry`) plus slice 2: the case library, the decisions
+`batch_notify` and `text_expiry`), slice 2: the case library, the decisions
 lane, guesses and scoring, the sitting, and shadow-mode autonomy (see "Slice 2"
-below). `watch_refresh`, `store_check` and the shared layer are not built yet;
-their jobs report `not_built`.
+below), and slice 3: the shared layer and the seed interview (see "Shared layer"
+below). `watch_refresh` and `store_check` are not built yet; their jobs report
+`not_built`.
 
 ## Files and where they live
 
@@ -19,6 +20,7 @@ their jobs report `not_built`.
 | Your config | `${EOS_PROFILE_ROOT:-$HOME/.config/eos/profiles}/<profile>/comms.yaml` | never |
 | Store | `${EOS_COMMS_STATE_ROOT:-$HOME/.local/share/eos/comms}/<profile>/comms.sqlite3` | never |
 | Job skills | `configs/comms/skills/<skill>/SKILL.md` | yes |
+| Shared root | `${EOS_SHARED_KNOWLEDGE_ROOT:-$HOME/.local/share/eos/shared-knowledge}/<category>/<slug>.md` | never |
 
 `eos-comms validate` refuses a config inside the EOS checkout, and the store
 refuses a path inside it.
@@ -286,6 +288,76 @@ confirmed for patterns or the shared layer.
   promote` marks the run `violated`, and so does `kb_propose` or
   `comms_case_propose` (or `kb comms case-propose`) from a job with `kb_write:
   none`. Like the file check, this reads the log; it is not a sandbox.
+
+## Shared layer
+
+A third knowledge root for what is true of you in every profile: how you
+reason, how you write, what you are learning. Everything else stays in the
+profile it came from.
+
+- **Read.** Every profile's MCP endpoint has one read tool, `shared_profile
+  (category?)`. No tool on any endpoint writes the shared root. The server
+  refuses to start when the shared root overlaps a profile knowledge root.
+- **Allow list.** `shared.allow_list` in the profile's `comms.yaml`. One list,
+  both directions: a profile promotes into, and reads from, only its listed
+  categories. Anything else is refused with the key. A profile without a
+  `comms.yaml` has the shared layer closed.
+- **Entry.** Only `kb promote` writes the shared root. Add a `shared_candidate`
+  block to a normal `kb propose` input. It stays in the origin KB's own
+  proposal queue (`.eos/proposals/`), which no MCP tool reads, until you review
+  and promote it. Promote writes `result_content` to the origin KB and the
+  sanitised entry to the shared root; if the origin write fails the entry is
+  removed. The promoting session must belong to the origin profile, and the
+  origin profile is the one whose knowledge root the proposal lives in
+  (`EOS_WORK_KNOWLEDGE_ROOT` or `EOS_PERSONAL_KNOWLEDGE_ROOT`); a candidate in
+  any other KB is refused. `title`, `applies_when` and `not_applies_when` must
+  be single lines.
+- **You at a terminal.** Accepting and promoting a shared candidate needs you
+  at a terminal: no agent session (an agent marker in the environment refuses)
+  and a TTY on stdin and stdout. Rejecting is open to anyone. This guards
+  against agents acting through EOS tools; it is not an OS boundary, because a
+  local process running as the same user can still write the shared root
+  directly.
+
+```yaml
+shared_candidate:
+  category: reasoning_style            # must be on the origin profile's allow list
+  title: Checks a stated constraint before pushing back
+  original: "<origin text; stays in the origin KB>"
+  sanitised:
+    pattern: Verifies the other side's stated constraint in code or docs first.
+    applies_when: a design review where a constraint is asserted without a source
+    not_applies_when: the constraint already cites a source
+    example: Someone said a table could not change; the tests showed it could.
+  removed: ["<each name, repo, product or client you removed>"]   # none may remain in the sanitised text
+  basis: cases                         # cases | stated
+  case_refs: [case-a, case-b]          # confirmed cases only; one topic is one case
+  cross_matches: []                    # match ids from `kb shared match`, one case each; same category, confirmed case
+  # basis: stated -> claim_ids: [1, 2]  (seed interview answers of the same category)
+```
+
+A `cases` candidate needs two or more confirmed cases (`case_index.confirmation
+= confirmed`, filled by `eos-comms reindex` from the promoted case files;
+`self_confirmed` and `unconfirmed` do not count).
+
+- **Cross-side matching.** `kb shared match <profile-a> <profile-b>` runs only
+  at your own terminal: it refuses without a TTY and inside an agent session.
+  It prints both sides' observations that are allow-listed and linked to at
+  least one confirmed case (`observation_cases`) and records the pairs you
+  mark (`--pair A12:B7`, or typed in). Labels are
+  `A<observation id>` and `B<observation id>`, not list positions, so a pair
+  given after the lists changed cannot pair a different observation. Each
+  side stores the match id and the other profile's name, never the other
+  side's text. It is not an MCP tool or a `kb comms` verb. `comms_status`
+  shows `cross_side_match` when a match is due, and a batch with cards carries
+  one line about it.
+- **Seed interview.** The chat skill `configs/comms/skills/comms-seed-interview`
+  asks one structured interview per allow-listed category and stores each
+  answer with `comms_seed_record` as `stated`. Mining later adds `observed`
+  support or a contradiction with `comms_claim_evidence` (confirmed case
+  only). A contradiction is queued for the sitting and shown by
+  `comms_seed_claims`. No tool or command resolves, edits or deletes a claim
+  or a contradiction.
 
 ## Backup and restore test
 

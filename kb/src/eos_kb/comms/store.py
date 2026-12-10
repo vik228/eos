@@ -115,8 +115,26 @@ ALTER TABLE guesses ADD COLUMN case_kind TEXT;
 ALTER TABLE threads ADD COLUMN conflicts_with TEXT;
 """
 
+# Shared layer (slice 3). seed_claims: interview answers, always stored as stated.
+# claim_evidence: later mining support or contradiction, never resolved by an agent.
+# observation_matches: one row per side of a cross-side match the user marked at a terminal;
+# it holds no text from the other side. shared_match_runs: when this side last took part in a match.
+_MIGRATION_5 = """
+CREATE TABLE seed_claims(id INTEGER PRIMARY KEY, category TEXT NOT NULL, question TEXT,
+    statement TEXT NOT NULL, scope TEXT, support TEXT NOT NULL DEFAULT 'stated' CHECK(support = 'stated'),
+    created_at TEXT NOT NULL);
+CREATE TABLE claim_evidence(id INTEGER PRIMARY KEY, claim_id INTEGER NOT NULL REFERENCES seed_claims(id),
+    relation TEXT NOT NULL CHECK(relation IN ('observed', 'contradicts')), case_ref TEXT NOT NULL,
+    note TEXT, created_at TEXT NOT NULL);
+CREATE INDEX idx_claim_evidence_claim_id ON claim_evidence(claim_id);
+CREATE TABLE observation_matches(id INTEGER PRIMARY KEY, match_id TEXT NOT NULL UNIQUE,
+    observation_id INTEGER NOT NULL REFERENCES observations(id), other_profile TEXT NOT NULL,
+    matched_at TEXT NOT NULL);
+CREATE TABLE shared_match_runs(id INTEGER PRIMARY KEY, ran_at TEXT NOT NULL, other_profile TEXT NOT NULL);
+"""
+
 MIGRATIONS: tuple[tuple[int, str], ...] = (
-    (1, _MIGRATION_1), (2, _MIGRATION_2), (3, _MIGRATION_3), (4, _MIGRATION_4))
+    (1, _MIGRATION_1), (2, _MIGRATION_2), (3, _MIGRATION_3), (4, _MIGRATION_4), (5, _MIGRATION_5))
 
 
 def utc_now() -> datetime:
