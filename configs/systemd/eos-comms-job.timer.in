@@ -1,0 +1,9 @@
+[Unit]
+Description=Timer for __DESCRIPTION__
+
+[Timer]
+__TIMER_LINES__
+Unit=__SERVICE_UNIT__
+
+[Install]
+WantedBy=timers.target

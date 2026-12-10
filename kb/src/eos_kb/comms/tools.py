@@ -1,0 +1,48 @@
+"""Comms tools. The MCP server and `kb comms` both call these functions.
+
+No tool here sends a message to anyone. Sending an approved reply is done by the
+chat's own connector after the user says so.
+"""
+
+from __future__ import annotations
+
+import inspect
+import sqlite3
+from typing import Any, Callable, Mapping
+
+from .errors import CommsError, StoreError
+from .notify import comms_batch_preview, comms_notification_record
+from .tools_read import (comms_card, comms_conversations, comms_labels, comms_pending, comms_sitting,
+                         comms_status, comms_threads)
+from .tools_write import (comms_card_put, comms_conversation_upsert, comms_cursor_put, comms_draft_record,
+                          comms_guess_put, comms_label, comms_resolve, comms_thread_upsert, comms_triage_put)
+
+READ_TOOLS: tuple[str, ...] = ("comms_pending", "comms_card", "comms_sitting", "comms_status", "comms_threads",
+                               "comms_conversations", "comms_labels", "comms_batch_preview")
+TOOL_FUNCTIONS: dict[str, Callable[..., dict[str, Any]]] = {
+    fn.__name__: fn for fn in (
+        comms_pending, comms_card, comms_sitting, comms_status, comms_threads, comms_conversations,
+        comms_labels, comms_batch_preview, comms_conversation_upsert, comms_cursor_put, comms_thread_upsert,
+        comms_triage_put, comms_card_put, comms_guess_put, comms_label, comms_draft_record, comms_resolve,
+        comms_notification_record)
+}
+_INTERNAL = ("environ", "conn", "now", "profile")
+
+
+def dispatch(profile: str, name: str, args: Mapping[str, Any] | None = None, *,
+             environ: Mapping[str, str] | None = None) -> dict[str, Any]:
+    fn = TOOL_FUNCTIONS.get(name)
+    if fn is None:
+        raise CommsError(f"unknown comms tool: {name}")
+    args = dict(args or {})
+    for key in _INTERNAL:
+        if key in args:
+            raise CommsError(f"{key} is not a tool argument", key)
+    try:
+        inspect.signature(fn).bind(profile, environ=environ, **args)
+    except TypeError as exc:
+        raise CommsError(f"bad arguments for {name}: {exc}") from exc
+    try:
+        return fn(profile, environ=environ, **args)
+    except sqlite3.Error as exc:
+        raise StoreError(f"store error in {name}: {exc}", "store") from exc

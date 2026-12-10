@@ -1,0 +1,67 @@
+# Example only, with made-up values. The real file lives at
+# ${EOS_PROFILE_ROOT:-$HOME/.config/eos/profiles}/<profile>/comms.yaml and never in the repo.
+version: 1
+profile: work
+
+self_channel: "self-dm"            # the only place a scheduled job may post
+
+sources:
+  chat:
+    kind: connector
+    watch: ["platform", "data", "infra"]     # allow list, never "everything"
+    direct_messages: filtered      # none | filtered
+    jev: never                     # allowed | never
+  email:
+    kind: connector
+    mode: trigger_only             # an email only points to the real item
+
+filters:
+  never_store:
+    - leave
+    - compensation
+    - performance_of_person
+    - role_change_of_person
+    - health
+    - family
+    - personal_finance
+  on_unsure: drop_message          # fail closed
+
+text_window_days: 90
+
+lanes:
+  urgent_judge: agent
+
+delivery:
+  batch_times: ["10:00", "14:00", "18:00"]
+  timezone: "Asia/Kolkata"
+  empty_batch: skip
+
+sitting:
+  trigger_items: 20
+  max_age_days: 7
+  max_items: 20
+  max_per_day: 1
+  expire_unlabelled_days: 21
+  cross_side_trigger_observations: 5
+  cross_side_max_days: 30
+
+shared:
+  allow_list: [reasoning_style, communication_style, learning_interests, technical_skills]
+
+harness:
+  primary:  { agent: claude, small: "small-model", mid: "mid-model", large: "large-model" }
+  fallback: { agent: codex }
+  daily_caps: { claude: 200, codex: 20 }
+
+jobs:
+  sync:           { schedule: "before_batch", runner: agent, size: small, skill: comms-sync }
+  light_check:    { schedule: "every 30m",    runner: agent, size: small, skill: comms-light-check }
+  triage:         { schedule: "before_batch", runner: agent, size: small, skill: comms-triage }
+  card_research:  { schedule: "before_batch", runner: agent, size: mid,   skill: comms-card }
+  batch_notify:   { schedule: "batch_times",  runner: agent, size: small, skill: comms-notify }
+  case_extract:   { schedule: "daily 02:00",  runner: agent, size: large, skill: comms-case-extract }
+  watch_refresh:  { schedule: "weekly",       runner: agent, size: small, skill: comms-watch-refresh }
+  sitting_prep:   { schedule: "hourly",       runner: code }
+  text_expiry:    { schedule: "daily 03:00",  runner: code }
+  store_check:    { schedule: "daily 03:30",  runner: agent, size: small, skill: comms-store-check,
+                    harness: fallback }

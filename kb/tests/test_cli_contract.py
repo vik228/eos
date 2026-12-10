@@ -25,7 +25,7 @@ from eos_kb.freshness import audit_freshness
 
 FIXTURE_DIR = Path(__file__).parent / "fixtures" / "cli"
 CASE_NAMES = {"success", "validation_failure", "recovery", "output_shape"}
-LIVE_CONTRACT_OWNERS = {"Task 7", "Task 8", "Task 9", "Task 13"}
+LIVE_CONTRACT_OWNERS = {"Task 7", "Task 8", "Task 9", "Task 13", "Comms"}
 GOLDEN_FIELDS = {"argv", "exit_code", "stdout", "stderr"}
 TOP_LEVEL_FIELDS = {
     "schema_version",
@@ -103,6 +103,7 @@ def isolated_task4_cli_state(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setenv("EOS_KB_STATE_ROOT", str(tmp_path / "state"))
+    monkeypatch.delenv("EOS_COMMS_PROFILE", raising=False)
 
 
 def materialize_temp_paths(value: Any, tmp_path: Path) -> Any:

@@ -30,18 +30,25 @@ PUBLIC_COMMANDS = (
     "session",
     "bug",
     "migrate",
+    "comms",
 )
 
 NESTED_COMMANDS = {
     "session": ("start", "resume", "checkpoint", "end", "recover"),
     "bug": ("start", "record", "status", "block", "resume", "complete"),
     "migrate": ("inventory", "plan", "verify-plan", "apply", "rollback"),
+    "comms": (
+        "pending", "card", "sitting", "status", "threads", "conversations", "labels", "label",
+        "draft-record", "resolve", "thread-upsert", "triage-put", "card-put", "guess-put",
+        "conversation-upsert", "cursor-put", "batch-preview", "notification-record",
+    ),
 }
 
 
 @pytest.fixture(autouse=True)
 def isolated_kb_state(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("EOS_KB_STATE_ROOT", str(tmp_path / "state"))
+    monkeypatch.delenv("EOS_COMMS_PROFILE", raising=False)
 
 VALID_LEAF_INVOCATIONS = (
     ("init", ("init", "--kb", "/tmp/kb", "--project", "eos", "--json")),

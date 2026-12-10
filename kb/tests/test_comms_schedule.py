@@ -1,0 +1,136 @@
+from __future__ import annotations
+
+import os
+import plistlib
+import shutil
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+import pytest
+import yaml
+
+from eos_kb.comms import schedule
+from eos_kb.comms.config import JobConfig, parse_config
+
+REPO = Path(__file__).resolve().parents[2]
+UTC, IST = ZoneInfo("UTC"), ZoneInfo("Asia/Kolkata")
+
+
+def cfg():
+    data = yaml.safe_load((REPO / "configs" / "comms" / "comms.example.yaml").read_text())
+    return parse_config(data, profile="work")
+
+
+def job(text: str) -> JobConfig:
+    return JobConfig("sync", text, "agent", size="small", skill="comms-sync")
+
+
+def env(tmp_path: Path) -> dict[str, str]:
+    return {"EOS_ROOT": str(REPO), "HOME": str(tmp_path), "EOS_SKIP_LAUNCHCTL": "1"}
+
+
+def times(text: str, batch=("10:00", "14:00", "18:00")):
+    return [(t.hour, t.minute, t.weekday) for t in schedule.resolve_schedule(job(text), batch).calendar]
+
+
+def test_before_batch_is_twenty_minutes_earlier_with_midnight_wrap():
+    assert times("before_batch") == [(9, 40, None), (13, 40, None), (17, 40, None)]
+    assert times("before_batch", ("00:10", "00:20", "23:59")) == [(23, 50, None), (0, 0, None), (23, 39, None)]
+    assert times("batch_times") == [(10, 0, None), (14, 0, None), (18, 0, None)]
+
+
+def test_interval_and_fixed_schedules():
+    assert schedule.resolve_schedule(job("every 30m"), ()).interval_seconds == 1800
+    assert schedule.resolve_schedule(job("hourly"), ()).interval_seconds == 3600
+    assert times("daily 03:00", ()) == [(3, 0, None)]
+    assert times("weekly", ()) == [(9, 0, 0)]
+    assert times("weekly fri 16:30", ()) == [(16, 30, 4)]
+
+
+def test_timezone_conversion_to_local_zone():
+    entry = schedule.CalendarTime(10, 0)
+    assert schedule.to_local(entry, "Asia/Kolkata", UTC) == schedule.CalendarTime(4, 30)
+    assert schedule.to_local(entry, "Asia/Kolkata", IST) == schedule.CalendarTime(10, 0)
+    # crossing midnight moves the weekday for weekly entries
+    weekly = schedule.CalendarTime(1, 0, 0)
+    assert schedule.to_local(weekly, "Asia/Kolkata", UTC) == schedule.CalendarTime(19, 30, 6)
+
+
+def test_conversion_follows_ambient_local_zone():
+    local = schedule.local_zone()
+    got = schedule.to_local(schedule.CalendarTime(10, 0), "Asia/Kolkata", local)
+    expected = {"UTC": (4, 30), "Asia/Kolkata": (10, 0)}.get(os.environ.get("TZ", ""))
+    if expected:
+        assert (got.hour, got.minute) == expected
+
+
+def test_plist_parses_with_interval_and_calendar(tmp_path):
+    c = cfg()
+    text = schedule.render_plist(c, c.jobs["light_check"], schedule.resolve_schedule(c.jobs["light_check"], c.delivery.batch_times), env(tmp_path), UTC)
+    data = plistlib.loads(text.encode())
+    assert data["Label"] == "com.eos.comms.work.light_check" and data["StartInterval"] == 1800
+    assert data["ProgramArguments"] == [str(REPO / "scripts" / "eos-comms"), "--profile", "work", "run", "light_check"]
+    assert data["EnvironmentVariables"]["EOS_ROOT"] == str(REPO) and data["RunAtLoad"] is False
+    assert data["StandardOutPath"].endswith("Library/Logs/eos-comms/work-light_check.log")
+    text = schedule.render_plist(c, c.jobs["sync"], schedule.resolve_schedule(c.jobs["sync"], c.delivery.batch_times), env(tmp_path), UTC)
+    calendar = plistlib.loads(text.encode())["StartCalendarInterval"]
+    assert [(d["Hour"], d["Minute"]) for d in calendar] == [(4, 10), (8, 10), (12, 10)]
+
+
+def test_plist_values_are_xml_escaped(tmp_path):
+    e = {**env(tmp_path), "EOS_KB_PYTHON": "/tmp/a&b <x>/python"}
+    c = cfg()
+    data = plistlib.loads(schedule.render_plist(c, c.jobs["sync"], schedule.Schedule(interval_seconds=300), e, UTC).encode())
+    assert data["EnvironmentVariables"]["EOS_KB_PYTHON"] == "/tmp/a&b <x>/python"
+
+
+def test_systemd_files(tmp_path):
+    c = cfg()
+    service, timer = schedule.render_systemd(c, c.jobs["sync"], schedule.resolve_schedule(c.jobs["sync"], c.delivery.batch_times), env(tmp_path))
+    assert "Type=oneshot" in service and f'"{REPO}/scripts/eos-comms" "--profile" "work" "run" "sync"' in service
+    assert "OnCalendar=*-*-* 09:40:00 Asia/Kolkata" in timer and "OnCalendar=*-*-* 17:40:00 Asia/Kolkata" in timer
+    assert "Unit=eos-comms-work-sync.service" in timer and "WantedBy=timers.target" in timer
+    _, weekly = schedule.render_systemd(c, c.jobs["watch_refresh"], schedule.resolve_schedule(c.jobs["watch_refresh"], ()), env(tmp_path))
+    assert "OnCalendar=Mon *-*-* 09:00:00 Asia/Kolkata" in weekly
+    _, every = schedule.render_systemd(c, c.jobs["light_check"], schedule.resolve_schedule(c.jobs["light_check"], ()), env(tmp_path))
+    assert "OnUnitActiveSec=30min" in every
+
+
+def test_install_darwin_writes_runnable_jobs_only_and_cleans_stale(tmp_path):
+    c, e = cfg(), env(tmp_path)
+    directory = tmp_path / "Library" / "LaunchAgents"
+    directory.mkdir(parents=True)
+    stale = directory / "com.eos.comms.work.case_extract.plist"
+    other = directory / "com.eos.comms.personal.sync.plist"
+    stale.write_text("x"); other.write_text("x")
+    report = schedule.install(c, "darwin", e, UTC)
+    names = sorted(p.name for p in report.written)
+    assert names == sorted(f"com.eos.comms.work.{j}.plist" for j in
+                           ("sync", "light_check", "triage", "card_research", "batch_notify", "text_expiry"))
+    assert {n for n, _ in report.skipped} == {"case_extract", "watch_refresh", "sitting_prep", "store_check"}
+    assert not stale.exists() and other.exists() and report.removed == [stale]
+    for path in report.written:
+        plistlib.loads(path.read_bytes())
+    if shutil.which("plutil"):
+        assert os.system(f"plutil -lint {report.written[0]} >/dev/null") == 0
+    assert (tmp_path / "Library" / "Logs" / "eos-comms").is_dir()
+    assert sorted(p.name for p in schedule.uninstall(c, "darwin", e)) == names
+    assert not any(p.exists() for p in report.written) and other.exists()
+
+
+def test_install_and_uninstall_linux(tmp_path):
+    c, e = cfg(), env(tmp_path)
+    report = schedule.install(c, "linux", e)
+    base = tmp_path / ".config" / "systemd" / "user"
+    assert (base / "eos-comms-work-sync.timer").is_file() and (base / "eos-comms-work-sync.service").is_file()
+    assert not (base / "eos-comms-work-case_extract.timer").exists() and len(report.written) == 12
+    assert len(schedule.uninstall(c, "linux", e)) == 12 and not list(base.iterdir())
+
+
+def test_install_never_calls_launchctl_when_skipped(tmp_path, monkeypatch):
+    def boom(*a, **k):
+        raise AssertionError("must not run external commands")
+    monkeypatch.setattr(schedule.subprocess, "run", boom)
+    monkeypatch.setattr(schedule.shutil, "which", lambda name: None)
+    schedule.install(cfg(), "darwin", env(tmp_path), UTC)
+    schedule.install(cfg(), "linux", env(tmp_path))
