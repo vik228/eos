@@ -40,7 +40,7 @@ NESTED_COMMANDS = {
     "comms": (
         "pending", "card", "sitting", "status", "threads", "conversations", "labels", "label",
         "draft-record", "resolve", "thread-upsert", "triage-put", "card-put", "guess-put",
-        "conversation-upsert", "cursor-put", "batch-preview", "notification-record",
+        "conversation-upsert", "cursor-put", "batch-preview", "urgent-preview", "notification-record",
     ),
 }
 

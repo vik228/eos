@@ -46,7 +46,7 @@ def comms_card(profile: str, *, environ: Mapping[str, str] | None = None,
     card = dict(row)
     meta = (f"Card #{card_id} - thread {card['thread_id']} - status {card['status']} - "
             f"run {card['run_id']}" + (f" - agent run {card['agent_run_id']}" if card["agent_run_id"] else ""))
-    return {"text": f"{meta}\n\n{card['body_md']}", "card": card,
+    return {"text": f"{meta}\n\n{card['body_md'] or '(card text expired)'}", "card": card,
             "run_id": card["run_id"], "agent_run_id": card["agent_run_id"]}
 
 
@@ -88,10 +88,11 @@ def comms_status(profile: str, *, environ: Mapping[str, str] | None = None,
 def comms_threads(profile: str, *, environ: Mapping[str, str] | None = None,
                   conn: sqlite3.Connection | None = None, now: datetime | None = None,
                   state: str | None = None, lane: str | None = None,
-                  untriaged: bool = False, limit: int = 50) -> dict[str, Any]:
+                  untriaged: bool = False, needs_card: bool = False, limit: int = 50) -> dict[str, Any]:
     state = choice_arg(state, "state", STATES, optional=True)
     lane = choice_arg(lane, "lane", LANES, optional=True)
     untriaged = bool_arg(untriaged, "untriaged")
+    needs_card = bool_arg(needs_card, "needs_card")
     limit = int_arg(limit, "limit", minimum=1, maximum=500)
     where, params = ["1=1"], []
     for column, value in (("state", state), ("lane", lane)):
@@ -100,6 +101,9 @@ def comms_threads(profile: str, *, environ: Mapping[str, str] | None = None,
             params.append(value)
     if untriaged:
         where.append("triaged_at IS NULL")
+    if needs_card:
+        where.append("lane IS NOT NULL AND state != 'closed' AND resolved_at IS NULL AND NOT EXISTS "
+                     "(SELECT 1 FROM cards c WHERE c.thread_id = threads.id AND c.status = 'open')")
     with store(profile, environ, conn) as db:
         rows = [dict(r) for r in db.execute(
             f"SELECT * FROM threads WHERE {' AND '.join(where)} ORDER BY COALESCE(created_at, last_activity_at), id LIMIT ?",

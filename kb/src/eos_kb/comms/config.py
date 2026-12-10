@@ -261,6 +261,10 @@ def _parse_harness(value: object, profile: str) -> HarnessConfig:
     if not isinstance(caps_raw, dict):
         raise _fail("harness.daily_caps", "must be a mapping")
     caps = {str(name): _positive_int(cap, f"harness.daily_caps.{name}") for name, cap in caps_raw.items()}
+    named = {primary.agent} | ({fallback.agent} if fallback else set())
+    for name in caps:
+        if name not in named:
+            raise _fail(f"harness.daily_caps.{name}", "must be an agent named in harness.primary or harness.fallback")
     return HarnessConfig(primary, fallback, caps)
 
 
@@ -327,6 +331,10 @@ def parse_config(data: object, *, profile: str | None = None) -> CommsConfig:
         raise _fail("profile", f"is '{name}' but profile '{profile}' was requested")
     lanes = _mapping(root.get("lanes", {}), "lanes", ("urgent_judge",))
     shared = _mapping(root.get("shared", {}), "shared", ("allow_list",))
+    harness, jobs = _parse_harness(root["harness"], name), _parse_jobs(root["jobs"])
+    for job_name, job in jobs.items():
+        if job.harness == "fallback" and harness.fallback is None:
+            raise _fail(f"jobs.{job_name}.harness", "is fallback but harness.fallback is not configured")
     return CommsConfig(
         version=1, profile=name, self_channel=_string(root["self_channel"], "self_channel"),
         sources=_parse_sources(root.get("sources")), filters=_parse_filters(root["filters"]),
@@ -334,7 +342,7 @@ def parse_config(data: object, *, profile: str | None = None) -> CommsConfig:
         lanes=LanesConfig(_choice(lanes.get("urgent_judge", "agent"), "lanes.urgent_judge", ("agent",))),
         delivery=_parse_delivery(root["delivery"]), sitting=_parse_sitting(root.get("sitting")),
         shared=SharedConfig(_string_list(shared.get("allow_list", []), "shared.allow_list")),
-        harness=_parse_harness(root["harness"], name), jobs=_parse_jobs(root["jobs"]),
+        harness=harness, jobs=jobs,
     )
 
 

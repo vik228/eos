@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import sqlite3
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
 from .store import iso, utc_now
@@ -55,6 +55,18 @@ def record_outcome(conn: sqlite3.Connection, job: str, status: str, *, harness: 
     run_id = start_run(conn, job, harness, None, now=when, attempt=attempt, note=note)
     finish_run(conn, run_id, status, now=when, note=note)
     return run_id
+
+
+def mark_stale_running(conn: sqlite3.Connection, job: str, timeout_minutes: int, *,
+                       now: datetime) -> int:
+    """Mark `running` rows of this job older than its timeout as failed. Returns the count."""
+    rows = conn.execute("SELECT id, started_at FROM runs WHERE job = ? AND status = 'running'",
+                        (job,)).fetchall()
+    limit = timedelta(minutes=timeout_minutes)
+    stale = [r["id"] for r in rows if r["started_at"] and now - _parse(r["started_at"]) > limit]
+    for run_id in stale:
+        finish_run(conn, run_id, "failed", now=now, note="stale running row")
+    return len(stale)
 
 
 def _parse(value: str) -> datetime:

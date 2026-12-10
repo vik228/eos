@@ -1,18 +1,29 @@
 from __future__ import annotations
 
 import sqlite3
-from datetime import datetime
+from datetime import datetime, timedelta
 
 from .store import iso, utc_now
 
+DEFAULT_WINDOW_DAYS = 90
 
-def expire_text(conn: sqlite3.Connection, *, now: datetime | None = None) -> int:
-    """Clear stored text once its window has passed. Id, state and permalink stay."""
-    cutoff = iso(now or utc_now())
+
+def expire_text(conn: sqlite3.Connection, *, now: datetime | None = None,
+                window_days: int = DEFAULT_WINDOW_DAYS) -> int:
+    """Clear stored free text once its window has passed. Id, state and permalink stay.
+
+    Clears thread text and title, the body of cards of expired threads, and notification
+    bodies older than window_days (default 90; callers pass text_window_days).
+    Returns the number of threads expired.
+    """
+    at = now or utc_now()
     with conn:
-        cursor = conn.execute(
-            "UPDATE threads SET text = NULL WHERE text IS NOT NULL "
-            "AND text_expires_at IS NOT NULL AND text_expires_at <= ?",
-            (cutoff,),
-        )
-    return cursor.rowcount
+        expired = [r[0] for r in conn.execute(
+            "SELECT id FROM threads WHERE (text IS NOT NULL OR title IS NOT NULL) "
+            "AND text_expires_at IS NOT NULL AND text_expires_at <= ?", (iso(at),))]
+        for tid in expired:
+            conn.execute("UPDATE threads SET text = NULL, title = NULL WHERE id = ?", (tid,))
+            conn.execute("UPDATE cards SET body_md = NULL WHERE thread_id = ?", (tid,))
+        conn.execute("UPDATE notifications SET body = NULL WHERE body IS NOT NULL AND sent_at <= ?",
+                     (iso(at - timedelta(days=window_days)),))
+    return len(expired)

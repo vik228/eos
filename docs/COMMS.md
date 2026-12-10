@@ -47,8 +47,19 @@ daylight saving change. systemd timers carry the zone themselves.
   whose rule is `post: none`, marks the run `violated`.
 - Message text is stored only after the sensitivity filter. Unsure means the
   whole message is dropped. `threads.filtered_parts` counts the cuts.
-- `text_expiry` clears stored text after `text_window_days`; id, state and
-  permalink stay.
+- Free text goes through the filter too. A thread `title` that hits a configured
+  term is stored as NULL (counted in `filtered_parts`). A card `body_md` that hits
+  a term is refused with the category name, so the agent rewrites the card.
+- `text_expiry` clears stored text after `text_window_days`: thread text and
+  title, card bodies of those threads, and notification bodies older than the
+  window. Id, state and permalink stay.
+- `self_channel` should be the channel id. A name works only after sync records
+  the channel: the sync job saves the self channel as a conversation row with
+  watch state `excluded` (its messages are never read), and threads of an
+  excluded conversation, or one named like `self_channel`, are ignored.
+- A thread needs a known conversation: call `comms_conversation_upsert` first.
+- `harness.daily_caps` keys must be agents named in `harness.primary` or
+  `harness.fallback`, and a job with `harness: fallback` needs `harness.fallback`.
 - Jev is used only with the profile's own key (`TYPESAFE_API_KEY_<PROFILE>`)
   and only for sources with `jev: allowed`.
 - A draft that contains a stored guess is refused.

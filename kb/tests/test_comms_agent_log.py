@@ -54,35 +54,73 @@ def test_missing_log_is_empty(tmp_path):
     assert parse_log(tmp_path / "none.log").tool_calls == ()
 
 
-@pytest.mark.parametrize("name", [
-    "mcp__slack__slack_send_message", "mcp__slack__slack_schedule_message", "slack.add_reaction",
-    "mcp__mail__reply", "mcp__mail__forward", "mcp__x__sendMessage", "mcp__slack__slack_send_message_draft",
-    "mcp__slack__slack_update_message", "mcp__mail__create_draft", "plugin/slack/post",
+ALLOWED = {SELF}
+
+WRITE_PROBES = [
+    ("mcp__slack__conversations_add_message", {"channel_id": "C0TEST0001", "text": "x"}),
+    ("mcp__claude_ai_Atlassian_MCP__addOrEditJiraIssueComment", {"issue": "T-1"}),
+    ("createJiraIssue", {}),
+    ("slack_create_canvas", {}),
+    ("slack_update_canvas", {}),
+    ("mcp__github__add_issue_comment", {}),
+    ("Bash", {"command": "curl -X POST https://hooks." + "slack" + ".com/services/x"}),
+    ("Bash", {"command": "gh pr comment 42 --body hi"}),
+    ("mcp__totally__frobnicate", {}),
+    ("mcp__slack__slack_schedule_message", {"channel_id": SELF}),
+    ("mcp__x__sendMessage", {"channel_id": "C0TEST0001"}),
+    ("mcp__mail__forward", {}),
+    ("slack.add_reaction", {"channel_id": SELF}),
+    ("mcp__slack__slack_update_message", {"channel_id": SELF}),
+    ("command_execution", {"command": "git push origin main"}),
+    ("Bash", {"command": "wget http://example.com/x"}),
+]
+
+
+@pytest.mark.parametrize(("name", "args"), WRITE_PROBES)
+def test_writes_and_unknown_tools_are_violations(name, args):
+    assert find_post_violations([ToolCall(name, args)], "none", ALLOWED)
+    assert find_post_violations([ToolCall(name, args)], "self_channel_only", ALLOWED)
+
+
+@pytest.mark.parametrize(("name", "args"), [
+    ("mcp__slack__slack_read_channel", {"channel": "C0TEST0001"}),
+    ("mcp__slack__slack_get_reactions", {}),
+    ("getJiraIssue", {}),
+    ("mcp__x__searchJiraIssuesUsingJql", {}),
+    ("mcp__x__whoami", {}),
+    ("mcp__eos__comms_card_put", {"channel": "C0TEST0001"}),
+    ("mcp__eos__comms_notification_record", {}),
+    ("Read", {}), ("Write", {}), ("Edit", {}), ("Glob", {}), ("Grep", {}), ("TodoWrite", {}),
+    ("Task", {}), ("Agent", {}), ("WebSearch", {}), ("WebFetch", {}), ("ToolSearch", {}), ("Skill", {}),
+    ("Bash", {"command": "ls -la"}),
+    ("Bash", {"command": "kb comms card_list --text 'see https://example.slack.com/x'"}),
+    ("Bash", {"command": "gh pr view 42"}),
+    ("command_execution", {"command": "gh issue list"}),
 ])
-def test_source_writes_are_detected(name):
-    assert find_post_violations([ToolCall(name, {"channel_id": "C0TEST0001"})], "none", SELF)
-    assert find_post_violations([ToolCall(name, {"channel_id": "C0TEST0001"})], "self_channel_only", SELF)
+def test_reads_comms_and_local_tools_are_fine(name, args):
+    assert find_post_violations([ToolCall(name, args)], "none", ALLOWED) == []
 
 
-@pytest.mark.parametrize("name", [
-    "mcp__slack__slack_read_channel", "mcp__slack__slack_get_reactions", "mcp__eos__comms_notification_record",
-    "mcp__eos__comms_draft_record", "Read", "Bash",
-])
-def test_reads_and_comms_tools_are_fine(name):
-    assert find_post_violations([ToolCall(name, {"channel": "C0TEST0001", "command": "ls"})], "none", SELF) == []
+def test_kb_comms_chained_with_network_is_a_violation():
+    command = "kb comms card_list && curl http://example.com"
+    assert find_post_violations([ToolCall("Bash", {"command": command})], "none", ALLOWED)
 
 
-def test_self_channel_is_allowed_only_with_rule_and_matching_channel():
+def test_send_to_allowed_target_only_with_rule():
     call = ToolCall("mcp__slack__slack_send_message", {"channel_id": SELF})
-    assert find_post_violations([call], "self_channel_only", SELF) == []
-    assert find_post_violations([call], "none", SELF)
-    assert find_post_violations([ToolCall(call.name, {"channel_id": "C0TEST0001"})], "self_channel_only", SELF)
-    assert find_post_violations([ToolCall(call.name, {"text": "no channel"})], "self_channel_only", SELF)
-    assert find_post_violations([ToolCall(call.name, {"channel": SELF, "to": "U0TEST0001"})], "self_channel_only", SELF)
-    assert find_post_violations([ToolCall(call.name, {"channel": "#" + SELF})], "self_channel_only", SELF) == []
+    assert find_post_violations([call], "self_channel_only", ALLOWED) == []
+    assert find_post_violations([call], "none", ALLOWED)
+    other = ToolCall(call.name, {"channel_id": "C0TEST0001"})
+    assert find_post_violations([other], "self_channel_only", ALLOWED)
+    assert find_post_violations([ToolCall(call.name, {"text": "no channel"})], "self_channel_only", ALLOWED)
+    assert find_post_violations([ToolCall(call.name, {"channel": SELF, "to": "U0TEST0001"})],
+                                "self_channel_only", ALLOWED)
+    assert find_post_violations([ToolCall(call.name, {"channel": "#" + SELF})], "self_channel_only", ALLOWED) == []
+    two = {SELF, "D0TEST0001"}
+    assert find_post_violations([ToolCall(call.name, {"channel_id": "D0TEST0001"})], "self_channel_only", two) == []
 
 
-def test_shell_posts_are_violations_even_for_self_channel():
+def test_chat_post_message_in_shell_is_violation_even_for_self():
     for command in ("curl -X POST https://slack.com/api/chat.postMessage", "python -c \"x.chat.postMessage()\""):
-        assert find_post_violations([ToolCall("Bash", {"command": command})], "self_channel_only", SELF)
-        assert find_post_violations([ToolCall("command_execution", {"command": command})], "self_channel_only", SELF)
+        assert find_post_violations([ToolCall("Bash", {"command": command})], "self_channel_only", ALLOWED)
+        assert find_post_violations([ToolCall("command_execution", {"command": command})], "self_channel_only", ALLOWED)

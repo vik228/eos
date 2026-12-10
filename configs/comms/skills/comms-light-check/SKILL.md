@@ -18,9 +18,9 @@ The run context gives the profile, the self channel, the never_store categories 
 
 ## Steps
 1. Read recent mentions and DMs. Split each into parts and tag sensitive parts with a never_store category or `unsure`. Availability facts are `leave`. Opinions about a named person's performance are `performance_of_person`.
-2. Save each thread with `comms_thread_upsert` (parts only, never raw text). Save the cursor with `comms_cursor_put` after each conversation.
-3. Judge urgency. A thread is urgent when someone is blocked on the user now, or stakes are high and the thread is moving. Set it with `comms_triage_put` (urgent true, with a stakes reason).
-4. If one or more threads are urgent and have not been announced, post one short message to the self channel: one line per urgent thread with title, author and permalink. Then call `comms_notification_record` with kind `urgent`, those thread ids, the self channel and the posted text. Then stop. If nothing is urgent, post nothing.
+2. For each conversation, call `comms_conversation_upsert` first, then save each thread with `comms_thread_upsert` (parts only, never raw text). Save the cursor with `comms_cursor_put` after each conversation.
+3. Judge urgency. A thread is urgent when someone is blocked on the user now, or stakes are high and the thread is moving. Set it with `comms_triage_put` with thread_id, urgent true and a stakes reason. Do not pass lane: leaving it out keeps the thread open for the triage job.
+4. After flagging, call `comms_urgent_preview` (or use `urgent_to_announce` from the run context). It lists only urgent threads not yet announced. Post only those, one short message each, to the self channel. Then call `comms_notification_record` with kind `urgent`, the thread ids you posted, the self channel and the posted text. Then stop. If the preview is empty, post nothing.
 
 ## Limits
 Keep it quick and cheap. No research, no cards, no guesses. Not urgent means no post at all; the next batch covers it.

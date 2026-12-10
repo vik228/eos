@@ -3,7 +3,9 @@
 version: 1
 profile: work
 
-self_channel: "self-dm"            # the only place a scheduled job may post
+self_channel: "C0TEST0001"         # the only place a scheduled job may post.
+                                   # Use the channel id. A name works only after sync has
+                                   # recorded that channel (its row is stored as excluded).
 
 sources:
   chat:

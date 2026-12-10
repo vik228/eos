@@ -43,12 +43,17 @@ def parse_parts(raw: object) -> tuple[FilterPart, ...]:
     return tuple(parts)
 
 
-def _has_term(text: str, cfg: FilterConfig) -> bool:
-    for words in cfg.terms.values():
+def term_hit(text: str, cfg: FilterConfig) -> str | None:
+    """Return the category of the first configured term found in text, else None."""
+    for category, words in cfg.terms.items():
         for word in words:
             if re.search(rf"(?<!\w){re.escape(word)}(?!\w)", text, re.I):
-                return True
-    return False
+                return category
+    return None
+
+
+def _has_term(text: str, cfg: FilterConfig) -> bool:
+    return term_hit(text, cfg) is not None
 
 
 def apply_filter(parts: tuple[FilterPart, ...] | list[FilterPart], cfg: FilterConfig) -> FilterResult:

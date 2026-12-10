@@ -18,7 +18,7 @@ Use the comms_* MCP tools. If the MCP is not connected, use `kb comms <verb> --j
 
 ## Steps
 For each untriaged thread, call `comms_triage_put` with:
-- lane: `asks` when someone is waiting on the user, `waiting` when the user asked someone else. Threads that need nothing stay unlaned (state `info`) and get no lane.
+- lane: `asks` when someone is waiting on the user, `waiting` when the user asked someone else. For a thread that needs nothing, pass `lane` as null explicitly (state becomes `info`, triaged). Leaving `lane` out means "do not change the lane", which is not what you want here.
 - stakes_level (low, medium, high) and stakes_reason: one line covering two things, how hard it is to undo and how much breaks if it is wrong. A trivial config change can still be high stakes.
 - blocked: true when someone is blocked on the user (asks) or the user is blocked (waiting).
 - author_rank: a small integer for the author's role and weight, higher means more important. Use 0 when unknown.

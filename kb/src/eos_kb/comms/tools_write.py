@@ -10,10 +10,11 @@ from typing import Any, Mapping
 
 from .argcheck import (bool_arg, choice_arg, config, int_arg, list_arg, moment, store, text_arg, thread_row)
 from .errors import CommsError
-from .filter import apply_filter, parse_parts
+from .filter import apply_filter, parse_parts, term_hit
 from .lanes import LANES, STATES, apply_user_reply
 from .store import iso
 
+_UNSET: Any = object()  # lane not given, as opposed to lane=None
 OUTCOMES = ("replied", "done", "dismissed", "not_mine")
 STAKES = ("low", "medium", "high")
 
@@ -39,13 +40,17 @@ def comms_conversation_upsert(profile: str, *, environ: Mapping[str, str] | None
     cfg = config(profile, environ)
     if text_arg(source, "source") not in cfg.sources:
         raise CommsError(f"source must be one of: {', '.join(cfg.sources)}", "source")
-    if cid == cfg.self_channel or name == cfg.self_channel:
-        return {"text": "Ignored: the self channel is never synced.", "ignored": "self_channel"}
+    is_self = cid == cfg.self_channel or name == cfg.self_channel
+    if is_self:
+        watch_state = "excluded"
     with store(profile, environ, conn) as db, db:
         db.execute(
             "INSERT INTO conversations(id, source, name, kind, watch_state) VALUES (?, ?, ?, ?, ?) "
             "ON CONFLICT(id) DO UPDATE SET source=excluded.source, name=excluded.name, "
             "kind=excluded.kind, watch_state=excluded.watch_state", (cid, source, name, kind, watch_state))
+    if is_self:
+        return {"text": f"Conversation {cid} saved as excluded: it is the self channel, never read.",
+                "id": cid, "excluded": True}
     return {"text": f"Conversation {cid} saved.", "id": cid}
 
 
@@ -62,8 +67,9 @@ def comms_cursor_put(profile: str, *, environ: Mapping[str, str] | None = None,
 
 
 def _is_self_channel(db: sqlite3.Connection, cid: str, self_channel: str) -> bool:
-    row = db.execute("SELECT name FROM conversations WHERE id = ?", (cid,)).fetchone()
-    return cid == self_channel or (row is not None and row["name"] == self_channel)
+    row = db.execute("SELECT name, watch_state FROM conversations WHERE id = ?", (cid,)).fetchone()
+    return cid == self_channel or (row is not None and (row["name"] == self_channel
+                                                        or row["watch_state"] == "excluded"))
 
 
 def comms_thread_upsert(profile: str, *, environ: Mapping[str, str] | None = None,
@@ -80,9 +86,15 @@ def comms_thread_upsert(profile: str, *, environ: Mapping[str, str] | None = Non
     activity = _stamp(last_activity_at, "last_activity_at")
     cfg, at = config(profile, environ), moment(now)
     result = apply_filter(parse_parts(parts), cfg.filters)
+    extra_cut = 0
+    if title is not None and term_hit(title, cfg.filters) is not None:
+        title, extra_cut = None, 1
     with store(profile, environ, conn) as db, db:
         if _is_self_channel(db, cid, cfg.self_channel):
             return {"text": "Ignored: the self channel is never synced.", "ignored": "self_channel"}
+        if db.execute("SELECT 1 FROM conversations WHERE id = ?", (cid,)).fetchone() is None:
+            raise CommsError(f"unknown conversation: {cid}; call comms_conversation_upsert first",
+                             "conversation_id")
         old = db.execute("SELECT * FROM threads WHERE id = ?", (tid,)).fetchone()
         base = state or (old["state"] if old else None)
         if base is None:
@@ -94,7 +106,7 @@ def comms_thread_upsert(profile: str, *, environ: Mapping[str, str] | None = Non
             db.execute(
                 "INSERT INTO threads(id, conversation_id, root_ts, permalink, state, last_activity_at, text, "
                 "text_expires_at, filtered_parts, author, title, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
-                (tid, cid, root_ts, permalink, base, activity, result.text, expires, result.filtered_parts,
+                (tid, cid, root_ts, permalink, base, activity, result.text, expires, result.filtered_parts + extra_cut,
                  author, title, activity or iso(at)))
             kept = result.text
         else:
@@ -105,27 +117,46 @@ def comms_thread_upsert(profile: str, *, environ: Mapping[str, str] | None = Non
                 "last_activity_at=COALESCE(?, last_activity_at), text=?, text_expires_at=?, filtered_parts=?, "
                 "author=COALESCE(?, author), title=COALESCE(?, title) WHERE id=?",
                 (cid, root_ts, permalink, base, activity, kept, old["text_expires_at"] if expired else expires,
-                 old["filtered_parts"] if expired else result.filtered_parts, author, title, tid))
-    note = "whole message dropped" if result.dropped_whole else f"{result.filtered_parts} part(s) cut"
+                 old["filtered_parts"] if expired else result.filtered_parts + extra_cut, author, title, tid))
+    note = "whole message dropped" if result.dropped_whole else f"{result.filtered_parts + extra_cut} part(s) cut"
     return {"text": f"Thread {tid} saved as {base} ({note}).", "id": tid, "state": base,
-            "text_stored": kept is not None, "filtered_parts": result.filtered_parts,
+            "text_stored": kept is not None, "filtered_parts": result.filtered_parts + extra_cut, "title_dropped": bool(extra_cut),
             "dropped_whole": result.dropped_whole}
 
 
 def comms_triage_put(profile: str, *, environ: Mapping[str, str] | None = None,
                      conn: sqlite3.Connection | None = None, now: datetime | None = None,
-                     thread_id: str = "", lane: str | None = None, stakes_level: str | None = None,
-                     stakes_reason: str | None = None, urgent: bool = False, blocked: bool = False,
-                     owner: str | None = None, author_rank: int = 0) -> dict[str, Any]:
+                     thread_id: str = "", lane: Any = _UNSET, stakes_level: str | None = None,
+                     stakes_reason: str | None = None, urgent: Any = _UNSET, blocked: Any = _UNSET,
+                     owner: str | None = None, author_rank: Any = _UNSET) -> dict[str, Any]:
     tid = text_arg(thread_id, "thread_id")
-    lane = choice_arg(lane, "lane", LANES, optional=True)
+    lane_given = lane is not _UNSET
+    lane = choice_arg(None if not lane_given else lane, "lane", LANES, optional=True)
     stakes_level = choice_arg(stakes_level, "stakes_level", STAKES, optional=True)
     reason, owner = text_arg(stakes_reason, "stakes_reason", required=False), text_arg(owner, "owner", required=False)
-    urgent, blocked = bool_arg(urgent, "urgent"), bool_arg(blocked, "blocked")
-    rank = int_arg(author_rank, "author_rank", minimum=0, maximum=1000)
+    given = {k: v is not _UNSET for k, v in (("urgent", urgent), ("blocked", blocked), ("author_rank", author_rank))}
+    urgent = bool_arg(False if urgent is _UNSET else urgent, "urgent")
+    blocked = bool_arg(False if blocked is _UNSET else blocked, "blocked")
+    rank = int_arg(0 if author_rank is _UNSET else author_rank, "author_rank", minimum=0, maximum=1000)
     with store(profile, environ, conn) as db, db:
         row = thread_row(db, tid)
         state = row["state"]
+        if not lane_given:
+            # Only the fields that were given change. Lane, state and triaged_at stay as they are.
+            changes = {"stakes_level": stakes_level, "stakes_reason": reason, "owner": owner}
+            changes = {k: v for k, v in changes.items() if v is not None}
+            if given["urgent"]:
+                changes["urgent"] = int(urgent)
+            if given["blocked"]:
+                changes["blocked"] = int(blocked)
+            if given["author_rank"]:
+                changes["author_rank"] = rank
+            if changes:
+                db.execute(f"UPDATE threads SET {', '.join(f'{k}=?' for k in changes)} WHERE id=?",
+                           (*changes.values(), tid))
+            now_urgent = bool(db.execute("SELECT urgent FROM threads WHERE id=?", (tid,)).fetchone()[0])
+            return {"text": f"Thread {tid} flags updated{', urgent' if now_urgent else ''}; lane and state unchanged.",
+                    "thread_id": tid, "lane": row["lane"], "state": state, "urgent": now_urgent}
         if lane is None:
             state = "info"
         elif state == "info":
@@ -143,6 +174,9 @@ def comms_card_put(profile: str, *, environ: Mapping[str, str] | None = None,
                    thread_id: str = "", run_id: Any = None, body_md: str = "",
                    pointers: Any = None) -> dict[str, Any]:
     tid, body = text_arg(thread_id, "thread_id"), text_arg(body_md, "body_md")
+    hit = term_hit(body, config(profile, environ).filters)
+    if hit is not None:
+        raise CommsError(f"body_md contains a {hit} term; rewrite the card without sensitive content", "body_md")
     if isinstance(run_id, str) and run_id.strip().isdigit():
         run_id = int(run_id)
     if isinstance(run_id, bool) or not isinstance(run_id, (int, str)) or run_id in ("", 0):

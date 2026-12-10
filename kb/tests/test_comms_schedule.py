@@ -33,9 +33,19 @@ def times(text: str, batch=("10:00", "14:00", "18:00")):
     return [(t.hour, t.minute, t.weekday) for t in schedule.resolve_schedule(job(text), batch).calendar]
 
 
-def test_before_batch_is_twenty_minutes_earlier_with_midnight_wrap():
+def named_times(name: str, batch=("10:00", "14:00", "18:00")):
+    item = JobConfig(name, "before_batch", "agent", size="small", skill="x")
+    return [(t.hour, t.minute) for t in schedule.resolve_schedule(item, batch).calendar]
+
+
+def test_before_batch_is_staggered_sync_triage_card_research_with_midnight_wrap():
     assert times("before_batch") == [(9, 40, None), (13, 40, None), (17, 40, None)]
-    assert times("before_batch", ("00:10", "00:20", "23:59")) == [(23, 50, None), (0, 0, None), (23, 39, None)]
+    assert named_times("triage") == [(9, 45), (13, 45), (17, 45)]
+    assert named_times("card_research") == [(9, 50), (13, 50), (17, 50)]
+    assert named_times("other") == [(9, 40), (13, 40), (17, 40)]
+    assert named_times("sync", ("00:05",)) == [(23, 45)]
+    assert named_times("triage", ("00:05",)) == [(23, 50)]
+    assert named_times("card_research", ("00:05",)) == [(23, 55)]
     assert times("batch_times") == [(10, 0, None), (14, 0, None), (18, 0, None)]
 
 
@@ -134,3 +144,26 @@ def test_install_never_calls_launchctl_when_skipped(tmp_path, monkeypatch):
     monkeypatch.setattr(schedule.shutil, "which", lambda name: None)
     schedule.install(cfg(), "darwin", env(tmp_path), UTC)
     schedule.install(cfg(), "linux", env(tmp_path))
+
+
+def test_systemd_environment_dollar_is_literal_but_exec_start_is_escaped(tmp_path):
+    c = cfg()
+    environ = {**env(tmp_path), "EOS_KB_HOME": "/tmp/a$b%c"}
+    service, _ = schedule.render_systemd(
+        c, c.jobs["sync"], schedule.resolve_schedule(c.jobs["sync"], c.delivery.batch_times), environ)
+    assert 'Environment="EOS_KB_HOME=/tmp/a$b%%c"' in service
+    assert "$$" not in service
+    assert schedule._sd_quote("a$b") == '"a$$b"'
+
+
+def test_failed_plutil_lint_removes_tmp_file(tmp_path, monkeypatch):
+    import subprocess
+    monkeypatch.setattr(schedule.shutil, "which", lambda name: "/usr/bin/plutil")
+
+    def fail(command, check):
+        raise subprocess.CalledProcessError(1, command)
+    monkeypatch.setattr(schedule, "_run", fail)
+    target = tmp_path / "x.plist"
+    with pytest.raises(subprocess.CalledProcessError):
+        schedule._write(target, "bad", True)
+    assert not target.exists() and not (tmp_path / "x.plist.tmp").exists()

@@ -19,7 +19,7 @@ from eos_kb.comms.launch import LaunchOutcome, LaunchRequest
 
 REPO = Path(__file__).resolve().parents[2]
 NOW = datetime(2026, 12, 10, 12, 0, tzinfo=timezone.utc)
-SELF = "self-dm"
+SELF = "C0TEST0001"
 OTHER = "C0TEST0009"
 
 
@@ -62,6 +62,8 @@ def fake_notify(monkeypatch: pytest.MonkeyPatch) -> types.SimpleNamespace:
                 (kind, store.iso(now), json.dumps(item_ids), channel, body))
         return cur.lastrowid
 
+    state.urgent = []
+    module.urgent_messages = lambda conn, cfg, *, now: list(state.urgent)
     module.batch_message, module.record_notification = batch_message, record_notification
     monkeypatch.setitem(sys.modules, "eos_kb.comms.notify", module)
     return state
@@ -225,7 +227,7 @@ def test_post_outside_self_channel_is_violated(conn, env, tmp_path, log):
     result, _ = run(conn, env, tmp_path, "light_check", {"log": log})
     assert result.status == "violated" and result.exit_code == 1
     row = rows(conn)[0]
-    assert row["status"] == "violated" and ("write outside" in row["note"] or "chat API" in row["note"])
+    assert row["status"] == "violated" and ("write outside" in row["note"] or "shell command" in row["note"])
 
 
 def test_codex_form_violation_on_cap_fallback(conn, env, tmp_path):
@@ -449,3 +451,67 @@ def test_default_launcher_passes_skip_git_flag_for_codex_and_stops_on_timeout(tm
     monkeypatch.setattr(agents, "start_remote_agent", lambda profile, **kw: {"run_id": "r1", "pid": None})
     timed = launcher(LaunchRequest("work", "sync", "comms-sync", "p", "claude", None, 0.05, 1))
     assert timed.timed_out and calls["stopped"] == "r1"
+
+
+def context_of(request):
+    return json.loads(request.prompt.split("```json\n")[1].split("\n```")[0])
+
+
+def test_allowed_targets_include_self_channel_rows(conn):
+    cfg = make_cfg()
+    with conn:
+        conn.execute("INSERT INTO conversations(id, source, name, watch_state) VALUES (?,?,?,?)",
+                     ("D0TEST0042", "slack", "self-dm", "excluded"))
+    assert runner.allowed_targets(conn, cfg) == {SELF}
+    cfg = replace(cfg, self_channel="self-dm")
+    assert runner.allowed_targets(conn, cfg) == {"self-dm", "D0TEST0042"}
+
+
+def test_light_check_posts_to_stored_self_channel_id(conn, env, tmp_path):
+    with conn:
+        conn.execute("INSERT INTO conversations(id, source, name, watch_state) VALUES (?,?,?,?)",
+                     ("D0TEST0042", "slack", "self-dm", "excluded"))
+    cfg = make_cfg()
+    cfg = replace(cfg, self_channel="self-dm")
+    log = claude_log(("mcp__slack__slack_send_message", {"channel_id": "D0TEST0042", "text": "x"}))
+    result, _ = run(conn, env, tmp_path, "light_check", {"log": log}, cfg=cfg)
+    assert result.status == "ok"
+
+
+def test_light_check_context_has_urgent_to_announce(conn, env, tmp_path, fake_notify):
+    fake_notify.urgent = [("T1", "urgent one")]
+    _, fake = run(conn, env, tmp_path, "light_check")
+    assert context_of(fake.requests[0])["urgent_to_announce"] == [{"thread_id": "T1", "text": "urgent one"}]
+
+
+def test_violated_attempt_is_never_retried(conn, env, tmp_path):
+    bad = claude_log(("mcp__slack__slack_send_message", {"channel_id": OTHER}), error="rate limit")
+    result, fake = run(conn, env, tmp_path, "sync", {"log": bad, "exit": 1}, {"log": codex_log()})
+    assert result.status == "violated" and result.exit_code == 1
+    assert len(fake.requests) == 1 and len(rows(conn)) == 1
+
+
+def test_violation_on_retry_makes_result_violated(conn, env, tmp_path):
+    first = {"log": claude_log(error="rate limit"), "exit": 1}
+    second = {"log": codex_log(("slack", "slack_send_message", {"channel_id": OTHER}))}
+    result, _ = run(conn, env, tmp_path, "sync", first, second)
+    assert result.status == "violated" and len(rows(conn)) == 2
+
+
+def test_missing_agent_log_fails_the_run(conn, env, tmp_path):
+    def launcher(request):
+        return LaunchOutcome("agent-run-x", 0, False, tmp_path / "never-written.log")
+    result = runner.run_job("work", "sync", cfg=make_cfg(), conn=conn, now=NOW, launcher=launcher,
+                            clock=Clock(), environ=env)
+    assert result.status == "failed" and result.exit_code == 1
+    assert "no agent log, post check impossible" in rows(conn)[0]["note"]
+
+
+def test_stale_running_rows_are_failed_on_next_run(conn, env, tmp_path):
+    old = ledger.start_run(conn, "sync", "claude", None, now=NOW - timedelta(hours=3))
+    fresh = ledger.start_run(conn, "sync", "claude", None, now=NOW - timedelta(minutes=1))
+    other = ledger.start_run(conn, "triage", "claude", None, now=NOW - timedelta(hours=3))
+    run(conn, env, tmp_path, "sync")
+    status = {r["id"]: (r["status"], r["note"]) for r in rows(conn)}
+    assert status[old] == ("failed", "stale running row")
+    assert status[fresh][0] == "running" and status[other][0] == "running"

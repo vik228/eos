@@ -91,3 +91,17 @@ def test_config_path_uses_profile_root():
     env = {"HOME": "/home/x", "EOS_PROFILE_ROOT": "$HOME/p"}
     assert comms_config_path("work", env) == Path("/home/x/p/work/comms.yaml")
     assert comms_config_path("work", {"HOME": "/home/x"}) == Path("/home/x/.config/eos/profiles/work/comms.yaml")
+
+
+def test_daily_caps_must_name_configured_agents():
+    data = mutate(lambda d: d["harness"]["daily_caps"].update({"gemini": 5}))
+    fails(data, "harness.daily_caps.gemini")
+
+
+def test_fallback_job_needs_a_fallback_harness():
+    def drop(d):
+        d["harness"].pop("fallback")
+        d["harness"]["daily_caps"].pop("codex", None)
+    data = mutate(drop)
+    assert data["jobs"]["store_check"]["harness"] == "fallback"
+    fails(data, "jobs.store_check.harness")

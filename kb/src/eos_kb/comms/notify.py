@@ -81,3 +81,18 @@ def comms_notification_record(profile: str, *, environ: Mapping[str, str] | None
     with store(profile, environ, conn) as db:
         nid = record_notification(db, kind, ids, channel, body, now=moment(now))
     return {"text": f"Notification #{nid} recorded ({kind}, {len(ids)} item(s)).", "notification_id": nid}
+
+
+def comms_urgent_preview(profile: str, *, environ: Mapping[str, str] | None = None,
+                         conn: sqlite3.Connection | None = None, now: datetime | None = None) -> dict[str, Any]:
+    cfg, at = config(profile, environ), moment(now)
+    with store(profile, environ, conn) as db:
+        pairs = urgent_messages(db, cfg, now=at)
+    if not pairs:
+        return {"text": "No urgent thread to announce. Post nothing.", "messages": [], "thread_ids": []}
+    lines = [f"{tid}: {message}" for tid, message in pairs]
+    text = (f"{len(pairs)} urgent thread(s) to announce. Post each message (the text after the thread id) "
+            f"to the self channel only, one short message each, then call comms_notification_record "
+            f"with kind urgent.\n" + "\n".join(lines))
+    return {"text": text, "messages": [{"thread_id": t, "message": m} for t, m in pairs],
+            "thread_ids": [t for t, _ in pairs], "channel": cfg.self_channel}

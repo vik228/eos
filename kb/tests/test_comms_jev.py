@@ -69,9 +69,10 @@ def test_source_never_is_not_allowed() -> None:
 def test_triage_first_pass_hints(monkeypatch: pytest.MonkeyPatch, posts: list[dict]) -> None:
     monkeypatch.setenv("TYPESAFE_API_KEY_WORK", "w")
     hints = jev_gate.triage_first_pass(
-        _cfg(), "work", [{"id": "t1", "text": "Please review PR 42"}, {"id": "t2", "text": None}]
+        _cfg(), "work", [{"id": "t1", "source": "chat", "text": "Please review PR 42"}, {"id": "t2", "source": "chat", "text": None},
+               {"id": "t3", "text": "no source"}, {"id": "t4", "source": "email", "text": "other source"}]
     )
-    assert hints == {"t1": "asks"}
+    assert hints == {"t1": "asks"}  # t3 has no source and t4 a source that is not allowed: skipped
     assert len(posts) == 1
     assert posts[0]["key"] == "w"
     assert posts[0]["payload"]["state"] == "Please review PR 42"

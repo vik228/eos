@@ -409,6 +409,7 @@ def test_tools_list_exposes_read_only_and_mutation_annotations(tmp_path: Path) -
         "comms_conversations",
         "comms_labels",
         "comms_batch_preview",
+        "comms_urgent_preview",
     }
     expected_mutable = {
         "comms_conversation_upsert",

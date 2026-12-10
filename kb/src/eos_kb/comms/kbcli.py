@@ -29,6 +29,7 @@ VERBS: Final[dict[str, str]] = {
     "conversation-upsert": "comms_conversation_upsert",
     "cursor-put": "comms_cursor_put",
     "batch-preview": "comms_batch_preview",
+    "urgent-preview": "comms_urgent_preview",
     "notification-record": "comms_notification_record",
 }
 
@@ -53,6 +54,7 @@ def configure(verb: str, parser: argparse.ArgumentParser) -> None:
     if verb == "threads":
         parser.add_argument("--state", choices=("open_ask", "answered", "waiting_on_other", "closed", "info"))
         parser.add_argument("--untriaged", action="store_true", default=None)
+        parser.add_argument("--needs-card", dest="needs_card", action="store_true", default=None)
     if verb == "card":
         parser.add_argument("--id", dest="card_id", type=_positive)
     if verb == "labels":
@@ -71,7 +73,7 @@ def _tool_args(args: argparse.Namespace) -> dict[str, Any]:
         if not isinstance(loaded, dict):
             raise CommsError("--args-json must be a JSON object", "args_json")
         values.update(loaded)
-    for flag, key in (("lane", "lane"), ("limit", "limit"), ("state", "state"), ("untriaged", "untriaged"),
+    for flag, key in (("lane", "lane"), ("limit", "limit"), ("state", "state"), ("untriaged", "untriaged"), ("needs_card", "needs_card"),
                       ("card_id", "id"), ("last", "last")):
         value = getattr(args, flag, None)
         if value is not None:

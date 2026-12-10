@@ -130,6 +130,21 @@ def _jev_hints(conn: sqlite3.Connection, cfg: CommsConfig, profile: str,
         return {}
 
 
+def allowed_targets(conn: sqlite3.Connection, cfg: CommsConfig) -> set[str]:
+    """The self channel as configured, plus the ids of stored conversations that are the self channel."""
+    own = cfg.self_channel.strip().lstrip("#")
+    found = {cfg.self_channel, own}
+    rows = conn.execute("SELECT id FROM conversations WHERE id = ? OR name = ?", (cfg.self_channel, own)).fetchall()
+    found.update(str(row[0]) for row in rows)
+    return found
+
+
+def _urgent(conn: sqlite3.Connection, cfg: CommsConfig, now: datetime) -> list[dict[str, str]]:
+    from .notify import urgent_messages
+
+    return [{"thread_id": thread_id, "text": text} for thread_id, text in urgent_messages(conn, cfg, now=now)]
+
+
 def _batch(conn: sqlite3.Connection, cfg: CommsConfig, now: datetime) -> tuple[str | None, list[str]]:
     from .notify import batch_message
 
@@ -158,6 +173,8 @@ def _extras(conn: sqlite3.Connection, cfg: CommsConfig, job: JobConfig, profile:
             environ: Mapping[str, str] | None, batch: tuple[str | None, list[str]] | None) -> dict[str, Any]:
     if job.name == "triage":
         return {"jev_hints": _jev_hints(conn, cfg, profile, environ)}
+    if job.name == "light_check":
+        return {"urgent_to_announce": _urgent(conn, cfg, now)}
     if job.name == "batch_notify" and batch is not None:
         return {"batch_text": batch[0], "card_ids": batch[1]}
     return {}
@@ -208,15 +225,19 @@ def _attempt(conn: sqlite3.Connection, cfg: CommsConfig, job: JobConfig, profile
         return _Attempt("failed", False, run_id)
     wall, mono = clock.wall() - wall0, clock.mono() - mono0
     ended = now + timedelta(seconds=max(wall, 0.0))
-    log = parse_log(outcome.log_path) if outcome.log_path else parse_log(Path("/nonexistent"))
+    log_ok = bool(outcome.log_path) and Path(outcome.log_path).is_file()
+    log = parse_log(Path(outcome.log_path)) if log_ok else parse_log(Path("/nonexistent"))
     status, notes = _status_of(outcome), []
     rate_limited = log.rate_limited and status != "ok"
     if rate_limited:
         notes.append("rate limited")
-    violations = find_post_violations(log.tool_calls, job.post, cfg.self_channel)
+    violations = find_post_violations(log.tool_calls, job.post, allowed_targets(conn, cfg))
     if violations:
         status = "violated"
         notes.extend(violations)
+    elif not log_ok:
+        status = "failed"
+        notes.append("no agent log, post check impossible")
     elif status == "ok" and wall - mono > SLEEP_DRIFT_SECONDS:
         status = "failed"
         notes.append("system slept during run")
@@ -241,27 +262,28 @@ def _run_agent(conn: sqlite3.Connection, cfg: CommsConfig, job: JobConfig, profi
     extras = _extras(conn, cfg, job, profile, now, environ, batch)
     run = launcher or make_default_launcher(environ)
     before_id = _last_notification_id(conn)
+    ledger.mark_stale_running(conn, job.name, job.timeout_minutes, now=now)
     first = _attempt(conn, cfg, job, profile, pick, 1, now, run, clock, skill, extras)
     result = RunResult(job.name, first.status, run_ids=[first.run_id])
     last = first
-    if first.rate_limited and pick.which == "primary":
+    if first.rate_limited and first.status != "violated" and pick.which == "primary":
         retry = _fallback_pick(conn, cfg, job, now)
         if retry is not None:
             last = _attempt(conn, cfg, job, profile, retry, 2, now, run, clock, skill, extras)
-            result.status = last.status
+            result.status = "violated" if "violated" in (first.status, last.status) else last.status
             result.run_ids.append(last.run_id)
-    if last.status == "ok" and batch is not None:
+    if result.status == "ok" and batch is not None:
         _record_batch(conn, cfg, batch, before_id, now)
     return result
 
 
-def _run_code(conn: sqlite3.Connection, job: JobConfig, now: datetime) -> RunResult:
+def _run_code(conn: sqlite3.Connection, cfg: CommsConfig, job: JobConfig, now: datetime) -> RunResult:
     if job.name != "text_expiry":
         run_id = ledger.record_outcome(conn, job.name, "not_built", now=now, note="planned for slice 2")
         return RunResult(job.name, "not_built", "planned for slice 2", [run_id])
     run_id = ledger.start_run(conn, job.name, None, None, now=now)
     try:
-        count = expire_text(conn, now=now)
+        count = expire_text(conn, now=now, window_days=cfg.text_window_days)
     except Exception as exc:  # noqa: BLE001
         ledger.finish_run(conn, run_id, "failed", now=now, note=str(exc))
         return RunResult(job.name, "failed", str(exc), [run_id])
@@ -315,7 +337,7 @@ def run_job(profile: str, job_name: str, *, cfg: CommsConfig, conn: sqlite3.Conn
             run_id = ledger.record_outcome(conn, job_name, "skipped_locked", now=when, note="job is running")
             return RunResult(job_name, "skipped_locked", "job is already running", [run_id])
         if job.runner == "code":
-            return _run_code(conn, job, when)
+            return _run_code(conn, cfg, job, when)
         if job_name not in SLICE1_AGENT_JOBS:
             run_id = ledger.record_outcome(conn, job_name, "not_built", now=when, note="planned for slice 2")
             return RunResult(job_name, "not_built", "planned for slice 2", [run_id])

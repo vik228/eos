@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+import multiprocessing
 import sqlite3
 import threading
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 
 import pytest
 
@@ -154,3 +156,26 @@ def test_expire_text_keeps_identity(tmp_path):
     assert rows["edge"]["text"] is None
     assert rows["new"]["text"] == "keep"
     assert expire_text(conn, now=NOW) == 0
+
+
+def _open_worker(path: str, start, out) -> None:
+    start.wait()
+    try:
+        conn = store.connect(Path(path))
+        out.put(("ok", store.schema_version(conn)))
+        conn.close()
+    except Exception as exc:  # pragma: no cover
+        out.put(("error", repr(exc)))
+
+
+def test_parallel_first_open_is_safe(tmp_path):
+    ctx = multiprocessing.get_context("spawn")
+    for trial in range(10):
+        path = tmp_path / f"t{trial}" / "comms.sqlite3"
+        start, out = ctx.Event(), ctx.Queue()
+        procs = [ctx.Process(target=_open_worker, args=(str(path), start, out)) for _ in range(3)]
+        [p.start() for p in procs]
+        start.set()
+        results = [out.get(timeout=60) for _ in procs]
+        [p.join(timeout=60) for p in procs]
+        assert results == [("ok", LATEST)] * 3, results

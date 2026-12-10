@@ -22,7 +22,10 @@ from eos_kb.paths import eos_root
 
 from .config import SLICE1_AGENT_JOBS, CommsConfig, JobConfig
 
-BEFORE_BATCH_MINUTES = 20
+# Minutes before each batch time. Order is sync -> triage -> card_research, so a new tag
+# reaches the next batch. Any other job with before_batch uses the default.
+BEFORE_BATCH_OFFSETS = {"sync": 20, "triage": 15, "card_research": 10}
+BEFORE_BATCH_DEFAULT = 20
 RUNNABLE_JOBS = (*SLICE1_AGENT_JOBS, "text_expiry")
 _DAYS = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
 _PASS_ENV = ("EOS_PROFILE_ROOT", "EOS_COMMS_STATE_ROOT", "EOS_KB_HOME", "EOS_KB_PYTHON", "EOS_COMMS_LOG_ROOT")
@@ -50,10 +53,11 @@ def resolve_schedule(job: JobConfig, batch_times: tuple[str, ...]) -> Schedule:
     """Turn a schedule string into an interval or a list of times in the delivery zone."""
     text = job.schedule
     if text == "before_batch":
+        offset = BEFORE_BATCH_OFFSETS.get(job.name, BEFORE_BATCH_DEFAULT)
         times = []
         for item in batch_times:
             hour, minute = _hhmm(item)
-            total = (hour * 60 + minute - BEFORE_BATCH_MINUTES) % (24 * 60)
+            total = (hour * 60 + minute - offset) % (24 * 60)
             times.append(CalendarTime(total // 60, total % 60))
         return Schedule(calendar=tuple(times))
     if text == "batch_times":
@@ -172,8 +176,13 @@ def render_plist(cfg: CommsConfig, job: JobConfig, schedule: Schedule, environ: 
     })
 
 
-def _sd_quote(value: str) -> str:
-    return '"' + value.replace("\\", "\\\\").replace('"', '\\"').replace("%", "%%").replace("$", "$$") + '"'
+def _sd_quote(value: str, *, expand_vars: bool = True) -> str:
+    """Quote for a unit file. `$VAR` is expanded only in ExecStart, so `$$` is used only there.
+
+    Environment= values are stored as written: a doubled `$$` would be kept as two characters.
+    """
+    text = value.replace("\\", "\\\\").replace('"', '\\"').replace("%", "%%")
+    return '"' + (text.replace("$", "$$") if expand_vars else text) + '"'
 
 
 def _timer_lines(cfg: CommsConfig, schedule: Schedule) -> str:
@@ -194,7 +203,7 @@ def render_systemd(cfg: CommsConfig, job: JobConfig, schedule: Schedule,
     description = f"EOS comms {job.name} ({profile})"
     exec_start = " ".join(_sd_quote(a) for a in
                           [str(_root(environ) / "scripts" / "eos-comms"), "--profile", profile, "run", job.name])
-    env_lines = "\n".join(f"Environment={_sd_quote(f'{k}={v}')}" for k, v in _passed_env(environ).items())
+    env_lines = "\n".join(f"Environment={_sd_quote(f'{k}={v}', expand_vars=False)}" for k, v in _passed_env(environ).items())
     service = _fill(_template("eos-comms-job.service.in", environ), {
         "DESCRIPTION": description, "EXEC_START": exec_start, "ENVIRONMENT": env_lines,
         "STDOUT": str(logs / f"{profile}-{job.name}.log"), "STDERR": str(logs / f"{profile}-{job.name}.error.log"),
@@ -235,7 +244,11 @@ def _write(path: Path, text: str, lint: bool) -> None:
     tmp = path.with_name(path.name + ".tmp")
     tmp.write_text(text, encoding="utf-8")
     if lint and shutil.which("plutil"):
-        _run(["plutil", "-lint", str(tmp)], True)
+        try:
+            _run(["plutil", "-lint", str(tmp)], True)
+        except subprocess.CalledProcessError:
+            tmp.unlink(missing_ok=True)
+            raise
     os.replace(tmp, path)
 
 

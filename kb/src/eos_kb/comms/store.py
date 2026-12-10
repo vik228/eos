@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import fcntl
 import os
 import sqlite3
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Mapping
@@ -115,17 +117,42 @@ def schema_version(conn: sqlite3.Connection) -> int:
     return int(row[0] or 0)
 
 
+def _statements(script: str) -> list[str]:
+    out: list[str] = []
+    buf = ""
+    for line in script.splitlines(keepends=True):
+        buf += line
+        if sqlite3.complete_statement(buf):
+            out.append(buf.strip())
+            buf = ""
+    if buf.strip():
+        out.append(buf.strip())
+    return out
+
+
 def migrate(conn: sqlite3.Connection) -> int:
     latest = MIGRATIONS[-1][0]
-    current = schema_version(conn)
-    if current > latest:
-        raise StoreError(f"store is at schema version {current}, newer than known {latest}", "schema_version")
     for version, script in MIGRATIONS:
-        if version <= current:
-            continue
-        stamp = f"INSERT INTO schema_version(version, applied_at) VALUES ({version}, '{iso(utc_now())}');"
+        if conn.in_transaction:
+            conn.rollback()
+        conn.execute("BEGIN IMMEDIATE")  # write lock first, then re-read the version inside it
         try:
-            conn.executescript(f"BEGIN;\n{script}\n{stamp}\nCOMMIT;")
+            current = schema_version(conn)
+            if current > latest:
+                raise StoreError(f"store is at schema version {current}, newer than known {latest}",
+                                 "schema_version")
+            if version <= current:
+                conn.execute("ROLLBACK")
+                continue
+            for statement in _statements(script):
+                conn.execute(statement)
+            conn.execute("INSERT INTO schema_version(version, applied_at) VALUES (?, ?)",
+                         (version, iso(utc_now())))
+            conn.execute("COMMIT")
+        except StoreError:
+            if conn.in_transaction:
+                conn.execute("ROLLBACK")
+            raise
         except sqlite3.Error as exc:
             if conn.in_transaction:
                 conn.execute("ROLLBACK")
@@ -133,20 +160,32 @@ def migrate(conn: sqlite3.Connection) -> int:
     return schema_version(conn)
 
 
+@contextmanager
+def _file_lock(path: Path):
+    lock_path = path.with_name(path.name + ".lock")
+    fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)
+
+
 def connect(path: Path) -> sqlite3.Connection:
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    conn = sqlite3.connect(path, timeout=15)
-    conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA busy_timeout = 15000")
-    conn.execute("PRAGMA journal_mode = WAL")
-    conn.execute("PRAGMA foreign_keys = ON")
-    try:
-        migrate(conn)
-    except Exception:
-        conn.close()
-        raise
-    os.chmod(path, 0o600)
+    with _file_lock(path):
+        conn = sqlite3.connect(path, timeout=15)
+        conn.row_factory = sqlite3.Row
+        try:
+            conn.execute("PRAGMA busy_timeout = 15000")
+            conn.execute("PRAGMA journal_mode = WAL")
+            conn.execute("PRAGMA foreign_keys = ON")
+            migrate(conn)
+        except Exception:
+            conn.close()
+            raise
+        os.chmod(path, 0o600)
     return conn
 
 

@@ -62,7 +62,7 @@ def triage_first_pass(
             source = thread.get("source")
             if not text:
                 continue
-            if source is not None and source not in sources:
+            if source not in sources:
                 continue
             response = jev.evaluate(
                 str(text), _question(), profile=profile, strict_key=True

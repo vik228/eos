@@ -9,13 +9,25 @@ from pathlib import Path
 from typing import Any
 
 _RATE_LIMIT_RE = re.compile(r"rate[ _-]?limit|\b429\b|usage[ _-]?limit", re.IGNORECASE)
-_WRITE_RE = re.compile(
-    r"(?<![a-z0-9])(?:send|post|schedule|reply|forward|reaction|react|update_message|draft)(?![a-z0-9])"
-)
-_CHANNEL_KEYS = ("channel_id", "channel", "conversation_id", "to", "recipient", "user_id")
-_SHELL_MARKERS = ("chat.postMessage", "slack.com/api/chat.")
+_TARGET_KEYS = ("channel_id", "channel", "conversation_id", "to", "recipient", "user_id")
 _SEGMENT_SPLIT = re.compile(r"__|\.|/")
 _CAMEL = re.compile(r"(?<=[a-z0-9])(?=[A-Z])")
+READ_VERBS = frozenset({"get", "list", "read", "search", "fetch", "describe", "view", "query", "find",
+                        "lookup", "show", "check", "whoami", "count"})
+WRITE_VERBS = frozenset({"send", "post", "schedule", "reply", "forward", "react", "add", "create", "update",
+                         "edit", "delete", "remove", "set", "put", "upload", "share", "comment", "invite",
+                         "archive", "merge", "approve", "close", "move", "trash", "label", "mark", "apply",
+                         "publish", "write", "transition"})
+SEND_VERBS = frozenset({"send", "post"})
+LOCAL_TOOLS = frozenset({"Read", "Write", "Edit", "NotebookEdit", "Glob", "Grep", "TodoWrite", "Task", "Agent",
+                         "WebSearch", "WebFetch", "ToolSearch", "Skill"})
+SHELL_TOOLS = frozenset({"Bash", "command_execution"})
+_NETWORK_RE = re.compile(
+    r"(?<![\w./-])(?:curl|wget|nc|ssh|scp|sendmail|mail)\s|https?://|git\s+push\b|chat\.postMessage")
+_GH_RE = re.compile(r"(?<![\w./-])gh(?:\s+(\S+))?(?:\s+(\S+))?")
+_GH_READ = {("pr", "view"), ("pr", "list"), ("pr", "diff"), ("pr", "checks"),
+            ("issue", "view"), ("issue", "list")}
+_SHELL_JOIN = re.compile(r"[;&|`\n]|\$\(")
 
 
 @dataclass(frozen=True)
@@ -132,35 +144,57 @@ def parse_log(path: Path) -> AgentLog:
     return AgentLog(tuple(collector.calls), tokens_in, tokens_out, collector.rate_limited)
 
 
-def _last_segment(name: str) -> str:
+def _words(name: str) -> list[str]:
     segment = _SEGMENT_SPLIT.split(name)[-1]
-    return _CAMEL.sub("_", segment).lower()
+    return [w for w in _CAMEL.sub("_", segment).lower().split("_") if w]
 
 
-def _same_channel(value: Any, self_channel: str) -> bool:
-    return isinstance(value, str) and value.strip().lstrip("#") == self_channel.strip().lstrip("#")
+def _verb(name: str) -> str | None:
+    """The first word of the tool name's last segment that is a known verb, or None."""
+    for word in _words(name):
+        if word in READ_VERBS or word in WRITE_VERBS:
+            return word
+    return None
 
 
-def _is_source_write(name: str) -> bool:
-    segment = _last_segment(name)
-    if segment.startswith("comms_"):
+def _norm(value: Any) -> str | None:
+    return value.strip().lstrip("#") if isinstance(value, str) else None
+
+
+def _shell_violation(command: str) -> bool:
+    text = command.strip()
+    if text.startswith("kb comms") and not _SHELL_JOIN.search(text):
         return False
-    return bool(_WRITE_RE.search(segment))
+    if _NETWORK_RE.search(text):
+        return True
+    return any((m.group(1), m.group(2)) not in _GH_READ for m in _GH_RE.finditer(text))
 
 
-def find_post_violations(tool_calls: Any, post_rule: str, self_channel: str) -> list[str]:
-    """Describe every tool call that wrote to a source outside what the job's post rule allows."""
+def _write_allowed(call: ToolCall, verb: str | None, post_rule: str, allowed: set[str]) -> bool:
+    if post_rule != "self_channel_only" or verb not in SEND_VERBS:
+        return False
+    targets = [_norm(call.args[key]) for key in _TARGET_KEYS if key in call.args]
+    return bool(targets) and all(t is not None and t in allowed for t in targets)
+
+
+def find_post_violations(tool_calls: Any, post_rule: str, allowed_targets: set[str]) -> list[str]:
+    """Describe every tool call that is not a read, a comms tool or an allowed send (fail closed)."""
+    allowed = {t.strip().lstrip("#") for t in allowed_targets}
     found: list[str] = []
     for call in tool_calls:
-        command = call.args.get("command")
-        if isinstance(command, str) and any(marker in command for marker in _SHELL_MARKERS):
-            found.append(f"{call.name}: shell command posts to a chat API")
+        if call.name in LOCAL_TOOLS:
             continue
-        if not _is_source_write(call.name):
+        if call.name in SHELL_TOOLS:
+            command = call.args.get("command")
+            if not isinstance(command, str) or _shell_violation(command):
+                found.append(f"{call.name}: shell command may write to a source or the network")
             continue
-        targets = [call.args[key] for key in _CHANNEL_KEYS if key in call.args]
-        allowed = (post_rule == "self_channel_only" and bool(targets)
-                   and all(_same_channel(target, self_channel) for target in targets))
-        if not allowed:
-            found.append(f"{call.name}: write outside the self channel")
+        words = _words(call.name)
+        if words and words[0] == "comms":
+            continue
+        verb = _verb(call.name)
+        if verb in READ_VERBS:
+            continue
+        if not _write_allowed(call, verb, post_rule, allowed):
+            found.append(f"{call.name}: write outside what the post rule allows")
     return found

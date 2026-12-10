@@ -6,6 +6,7 @@ from datetime import timedelta
 import pytest
 from comms_support import CHANNEL, LINK, NOW, PROFILE, call, conn, env, seed_conversation, seed_thread, work_part  # noqa: F401
 
+from eos_kb.comms.config import comms_config_path
 from eos_kb.comms.errors import CommsError
 from eos_kb.comms.expiry import expire_text
 from eos_kb.comms.tools import dispatch
@@ -31,6 +32,12 @@ def test_conversation_and_cursor(env, conn):
 
 def test_self_channel_is_ignored(env, conn):
     out = call(env, conn, "comms_conversation_upsert", id="C0TEST0009", source="chat", name="self-dm", kind="dm")
+    assert out["excluded"] is True and "excluded" in out["text"]
+    row = conn.execute("SELECT watch_state FROM conversations WHERE id = 'C0TEST0009'").fetchone()
+    assert row["watch_state"] == "excluded"
+    # the recorded row makes its id a self channel too
+    out = call(env, conn, "comms_thread_upsert", id="T8", conversation_id="C0TEST0009", root_ts="1", permalink=LINK,
+               parts=work_part(), state="info")
     assert out["ignored"] == "self_channel"
     out = call(env, conn, "comms_thread_upsert", id="T9", conversation_id="self-dm", root_ts="1", permalink=LINK,
                parts=work_part(), state="info")
@@ -234,3 +241,107 @@ def test_dispatch_checks_names_and_arguments(env):
 def test_missing_config_is_a_comms_error(tmp_path, env):
     with pytest.raises(CommsError):
         dispatch("personal", "comms_status", {}, environ=env)
+
+
+def test_thread_in_conversation_recorded_by_name_only_is_ignored(env, conn):
+    # self_channel is the name "self-dm"; the conversation id is something else
+    conn.execute("INSERT INTO conversations(id, source, name, kind, watch_state) "
+                 "VALUES ('D0TEST0002','chat','self-dm','dm','watched')")
+    out = call(env, conn, "comms_thread_upsert", id="T5", conversation_id="D0TEST0002", root_ts="1",
+               permalink=LINK, parts=work_part(), state="info")
+    assert out["ignored"] == "self_channel"
+    conn.execute("INSERT INTO conversations(id, source, name, kind, watch_state) "
+                 "VALUES ('D0TEST0003','chat','other','dm','excluded')")
+    out = call(env, conn, "comms_thread_upsert", id="T6", conversation_id="D0TEST0003", root_ts="1",
+               permalink=LINK, parts=work_part(), state="info")
+    assert out["ignored"] == "self_channel"
+    assert conn.execute("SELECT COUNT(*) FROM threads").fetchone()[0] == 0
+
+
+def test_thread_needs_a_known_conversation(env, conn):
+    with pytest.raises(CommsError) as exc:
+        call(env, conn, "comms_thread_upsert", id="T1", conversation_id="C0TEST7777", root_ts="1", permalink=LINK,
+             parts=work_part(), state="info")
+    assert exc.value.key == "conversation_id" and "comms_conversation_upsert" in str(exc.value)
+
+
+def add_term(env, word="flu"):
+    path = comms_config_path(PROFILE, env)
+    path.write_text(path.read_text().replace("    - health\n", f"    - health: [{word}]\n"))
+    return word
+
+
+def test_title_with_configured_term_is_dropped(env, conn):
+    word = add_term(env)
+    seed_conversation(env, conn)
+    out = call(env, conn, "comms_thread_upsert", id="T1", conversation_id=CHANNEL, root_ts="1", permalink=LINK,
+               parts=work_part(), state="open_ask", title=f"About {word} request")
+    row = thread(conn)
+    assert row["title"] is None and out["title_dropped"] and row["filtered_parts"] == 1
+    call(env, conn, "comms_thread_upsert", id="T2", conversation_id=CHANNEL, root_ts="2", permalink=LINK,
+         parts=work_part(), state="open_ask", title="Review PR 42")
+    assert thread(conn, "T2")["title"] == "Review PR 42"
+
+
+def test_card_body_with_configured_term_is_refused(env, conn):
+    word = add_term(env)
+    seed_thread(env, conn)
+    with pytest.raises(CommsError) as exc:
+        call(env, conn, "comms_card_put", thread_id="T1", run_id=1, body_md=f"Ask: they mention {word}.")
+    assert exc.value.key == "body_md" and word not in str(exc.value)
+    assert conn.execute("SELECT COUNT(*) FROM cards").fetchone()[0] == 0
+    call(env, conn, "comms_card_put", thread_id="T1", run_id=1, body_md="Ask: review PR 42.")
+
+
+def test_expiry_clears_title_card_body_and_old_notifications(env, conn):
+    seed_thread(env, conn)
+    call(env, conn, "comms_card_put", thread_id="T1", run_id=1, body_md="Ask: review PR 42.")
+    conn.execute("INSERT INTO notifications(kind, sent_at, item_ids_json, channel, body) VALUES "
+                 "('batch', '2026-01-01T00:00:00Z', '[1]', 'self-dm', 'old body'), "
+                 "('batch', '2027-03-05T00:00:00Z', '[1]', 'self-dm', 'new body')")
+    assert expire_text(conn, now=NOW + timedelta(days=91), window_days=90) == 1
+    assert thread(conn)["title"] is None and thread(conn)["text"] is None
+    assert conn.execute("SELECT body_md FROM cards").fetchone()[0] is None
+    bodies = [r[0] for r in conn.execute("SELECT body FROM notifications ORDER BY id")]
+    assert bodies == [None, "new body"]
+    assert "(card text expired)" in call(env, conn, "comms_card", id=1)["text"]
+
+
+def test_triage_without_lane_keeps_the_thread_open(env, conn):
+    seed_thread(env, conn)
+    out = call(env, conn, "comms_triage_put", thread_id="T1", urgent=True, stakes_level="high", stakes_reason="blocked")
+    row = thread(conn)
+    assert out["urgent"] and row["urgent"] == 1 and row["stakes_level"] == "high"
+    assert row["state"] == "open_ask" and row["lane"] is None and row["triaged_at"] is None
+    assert [t["id"] for t in call(env, conn, "comms_threads", untriaged=True)["threads"]] == ["T1"]
+    call(env, conn, "comms_triage_put", thread_id="T1", lane="asks")  # lane given: normal triage
+    assert thread(conn)["triaged_at"] is not None and thread(conn)["urgent"] == 0
+    call(env, conn, "comms_triage_put", thread_id="T1", blocked=True)  # only blocked changes
+    assert thread(conn)["blocked"] == 1 and thread(conn)["lane"] == "asks"
+
+
+def test_needs_card_listing(env, conn):
+    for tid in ("T1", "T2", "T3", "T4"):
+        seed_thread(env, conn, tid)
+    call(env, conn, "comms_triage_put", thread_id="T1", lane="asks")
+    call(env, conn, "comms_triage_put", thread_id="T2", lane="asks")
+    call(env, conn, "comms_triage_put", thread_id="T3", lane="asks")
+    call(env, conn, "comms_card_put", thread_id="T2", run_id=1, body_md="card")
+    conn.execute("UPDATE threads SET state = 'closed' WHERE id = 'T3'")
+    out = call(env, conn, "comms_threads", needs_card=True)
+    assert [t["id"] for t in out["threads"]] == ["T1"]  # T4 untriaged, T2 has a card, T3 closed
+    cid = conn.execute("SELECT id FROM cards").fetchone()[0]
+    call(env, conn, "comms_resolve", card_id=cid, outcome="dismissed")
+    assert [t["id"] for t in call(env, conn, "comms_threads", needs_card=True)["threads"]] == ["T1"]  # T2 resolved
+    conn.execute("UPDATE cards SET status = 'superseded'")  # a card that is no longer open does not count
+    assert [t["id"] for t in call(env, conn, "comms_threads", needs_card=True)["threads"]] == ["T1"]
+
+
+def test_urgent_preview(env, conn):
+    assert call(env, conn, "comms_urgent_preview")["thread_ids"] == []
+    seed_thread(env, conn)
+    call(env, conn, "comms_triage_put", thread_id="T1", urgent=True)
+    out = call(env, conn, "comms_urgent_preview")
+    assert out["thread_ids"] == ["T1"] and "T1: Urgent: Thread T1" in out["text"]
+    call(env, conn, "comms_notification_record", kind="urgent", item_ids=["T1"], channel="self-dm", body="x")
+    assert call(env, conn, "comms_urgent_preview")["thread_ids"] == []

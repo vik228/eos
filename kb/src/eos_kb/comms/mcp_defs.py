@@ -36,12 +36,15 @@ COMMS_TOOL_DEFINITIONS: list[dict[str, Any]] = [
     _tool("comms_card", "Return one full card with the run id that researched it.", {"id": _I}, ("id",)),
     _tool("comms_sitting", "List the current sitting queue, ordered."),
     _tool("comms_status", "Show the last run per job and the harness caps used today."),
-    _tool("comms_threads", "List stored threads with their filtered text. Use untriaged to find threads that need triage.",
-          {"state": _STATE, "lane": _LANE, "untriaged": _B, "limit": {**_I, "default": 50}}),
+    _tool("comms_threads", "List stored threads with their filtered text. Use untriaged to find threads that need triage and needs_card to find triaged open threads without an open card.",
+          {"state": _STATE, "lane": _LANE, "untriaged": _B, "needs_card": _B, "limit": {**_I, "default": 50}}),
     _tool("comms_conversations", "List known conversations with their sync cursors."),
     _tool("comms_labels", "List the newest labels first.", {"last": {**_I, "default": 10}}),
     _tool("comms_batch_preview", "Build the batch message text and card ids from open cards. Writes nothing."),
-    _tool("comms_conversation_upsert", "Save a conversation. The self channel is ignored.",
+    _tool("comms_urgent_preview", "List urgent threads not yet announced, as one short message each with the "
+          "thread id. Writes nothing."),
+    _tool("comms_conversation_upsert", "Save a conversation. Call it before saving threads of that conversation. "
+          "The self channel is stored as excluded and never read.",
           {"id": _S, "source": _S, "name": _S, "kind": _S, "watch_state": _S},
           ("id", "source", "name", "kind"), write=True),
     _tool("comms_cursor_put", "Save the sync cursor of one conversation.",
@@ -51,8 +54,10 @@ COMMS_TOOL_DEFINITIONS: list[dict[str, Any]] = [
           {"id": _S, "conversation_id": _S, "root_ts": _S, "permalink": _S, "parts": _PARTS, "state": _STATE,
            "author": _S, "title": _S, "last_activity_at": _S, "user_reply": _S},
           ("id", "conversation_id", "root_ts", "permalink", "parts"), write=True),
-    _tool("comms_triage_put", "Set lane and rank inputs for a thread. Omit lane when the thread needs nothing.",
-          {"thread_id": _S, "lane": _LANE, "stakes_level": {"type": "string", "enum": ["low", "medium", "high"]},
+    _tool("comms_triage_put", "Set lane and rank inputs for a thread. When lane is omitted only the given urgent, stakes, "
+          "blocked, owner and author_rank fields change: lane, state and triage time stay (use this to flag "
+          "urgent). Pass lane null when the thread needs nothing (info, triaged).",
+          {"thread_id": _S, "lane": {"type": ["string", "null"], "enum": ["asks", "decisions", "waiting", None]}, "stakes_level": {"type": "string", "enum": ["low", "medium", "high"]},
            "stakes_reason": _S, "urgent": _B, "blocked": _B, "owner": _S, "author_rank": _I},
           ("thread_id",), write=True),
     _tool("comms_card_put", "Store the researched card for a thread.",

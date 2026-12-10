@@ -31,7 +31,7 @@ def test_grammar_is_wired():
     assert COMMAND_OWNERSHIP["comms"] == "Comms"
     assert set(NESTED_COMMANDS["comms"]) == set(VERBS)
     assert set(VERBS.values()) <= set(TOOL_FUNCTIONS)
-    assert len(VERBS) == 18
+    assert len(VERBS) == 19
 
 
 def test_profile_is_required_unless_env_is_set(capsys, monkeypatch):
