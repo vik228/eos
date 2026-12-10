@@ -18,11 +18,11 @@ from eos_kb.paths import eos_root
 
 from . import harness, ledger
 from .agent_log import find_post_violations, parse_log
-from .config import SLICE1_AGENT_JOBS, CommsConfig, JobConfig
+from .config import BUILT_AGENT_JOBS, BUILT_CODE_JOBS, CommsConfig, JobConfig
 from .errors import CommsError
 from .expiry import expire_text
 from .launch import LaunchOutcome, LaunchRequest, Launcher, make_default_launcher
-from .run_checks import find_file_writes, items_touched
+from .run_checks import find_file_writes, find_governance_violations, find_guess_leaks, items_touched
 from .store import iso, store_path, utc_now
 
 SLEEP_DRIFT_SECONDS = 120
@@ -34,6 +34,10 @@ OK_STATUSES = ("ok", "partial", "skipped_cap", "skipped_empty", "skipped_locked"
 CONNECTIVITY_HOSTS = ("api.anthropic.com:443", "slack.com:443", "chatgpt.com:443")
 CONNECT_TIMEOUT_SECONDS = 5.0
 PRE_BATCH_JOBS = ("sync", "triage", "card_research", "batch_notify")
+# Agent jobs that read the case index start from a fresh one (code, no model).
+REINDEX_BEFORE = ("triage", "card_research", "case_extract")
+# Set in every agent job's environment, so `eos-comms autonomy grant|revoke` refuses to run there.
+JOB_RUN_ENV = "EOS_COMMS_JOB_RUN"
 # This many `source_unavailable` runs of one job in a row make the last one `failed`, so a config
 # mistake or a connector that never connects shows up and counts against the cap.
 SOURCE_UNAVAILABLE_LIMIT = 3
@@ -208,11 +212,39 @@ def _extras(conn: sqlite3.Connection, cfg: CommsConfig, job: JobConfig, profile:
             environ: Mapping[str, str] | None, batch: tuple[str | None, list[str]] | None) -> dict[str, Any]:
     if job.name == "triage":
         return {"jev_hints": _jev_hints(conn, cfg, profile, environ)}
+    if job.name == "case_extract":
+        return _case_extract_extras(conn, cfg)
     if job.name == "light_check":
         return {"urgent_to_announce": _urgent(conn, cfg, now)}
     if job.name == "batch_notify" and batch is not None:
         return {"batch_text": batch[0], "card_ids": batch[1]}
     return {}
+
+
+def _case_extract_extras(conn: sqlite3.Connection, cfg: CommsConfig) -> dict[str, Any]:
+    """What case_extract needs beyond the common context. Threads and cases are read through the tools."""
+    row = conn.execute("SELECT started_at FROM runs WHERE job = 'case_extract' AND status IN ('ok', 'partial') "
+                       "ORDER BY id DESC LIMIT 1").fetchone()
+    return {"since": row["started_at"] if row else None, "window_days": cfg.text_window_days}
+
+
+def refresh_case_index(conn: sqlite3.Connection, profile: str, environ: Mapping[str, str] | None,
+                       now: datetime) -> tuple[str | None, str | None]:
+    """Rebuild the case index from the profile's KB. Returns (note, None) on failure, else (None, summary).
+
+    A missing KB root is a note, not an error, and the index is left as it was.
+    """
+    from . import kb_root, reindex
+
+    try:
+        root = kb_root.knowledge_root(profile, environ)
+        if not root.is_dir():
+            return f"case index not refreshed: KB root {root} does not exist", None
+        report = reindex.reindex(conn, root, now=now)
+    except Exception as exc:  # noqa: BLE001 - a stale index never blocks a job
+        return f"case index not refreshed: {exc}", None
+    return None, (f"indexed {report.cases} cases, {report.subdecisions} sub-decisions"
+                  + (f", {report.errors} files with errors" if report.errors else ""))
 
 
 def _status_of(outcome: LaunchOutcome) -> str:
@@ -283,11 +315,12 @@ class _Attempt:
 
 def _attempt(conn: sqlite3.Connection, cfg: CommsConfig, job: JobConfig, profile: str, pick: Pick,
              number: int, now: datetime, launcher: Launcher, clock: Any, skill: str,
-             extras: dict[str, Any], cache: Path) -> _Attempt:
+             extras: dict[str, Any], cache: Path, pre_notes: tuple[str, ...] = ()) -> _Attempt:
     run_id = ledger.start_run(conn, job.name, pick.agent, pick.model, now=now, attempt=number)
     prompt = build_prompt(skill, _context(profile, job, cfg, now, {"comms_run_id": run_id, **extras}))
     args, env = harness.launch_options(pick.agent, job.mcp_servers, cache,
                                        wait_seconds=cfg.harness.mcp_startup_wait_seconds)
+    env = {**env, JOB_RUN_ENV: "1"}
     request = LaunchRequest(profile, job.name, f"comms-{job.name}", prompt, pick.agent, pick.model,
                             job.timeout_minutes * 60.0, run_id, tuple(args), env)
     wall0, mono0 = clock.wall(), clock.mono()
@@ -300,7 +333,7 @@ def _attempt(conn: sqlite3.Connection, cfg: CommsConfig, job: JobConfig, profile
     ended = now + timedelta(seconds=max(wall, 0.0))
     log_ok = bool(outcome.log_path) and Path(outcome.log_path).is_file()
     log = parse_log(Path(outcome.log_path)) if log_ok else parse_log(Path("/nonexistent"))
-    status, notes = _status_of(outcome), []
+    status, notes = _status_of(outcome), list(pre_notes)
     rate_limited = log.rate_limited and status != "ok"
     if rate_limited:
         notes.append("rate limited")
@@ -308,6 +341,8 @@ def _attempt(conn: sqlite3.Connection, cfg: CommsConfig, job: JobConfig, profile
     missing = harness.missing_tools(log, cfg.required_tools(job)) if log_ok else []
     violations = find_post_violations(log.tool_calls, job.post, allowed_targets(conn, cfg))
     violations += find_file_writes(log.tool_calls, run_dir) if log_ok else []
+    violations += find_governance_violations(log.tool_calls, job.kb_write)
+    violations += find_guess_leaks(conn, log.tool_calls)
     if violations:
         status = "violated"
         notes.extend(violations)
@@ -358,13 +393,18 @@ def _run_agent(conn: sqlite3.Connection, cfg: CommsConfig, job: JobConfig, profi
     before_id = _last_notification_id(conn)
     ledger.mark_stale_running(conn, job.name, job.timeout_minutes, now=now)
     cache = servers_cache(conn, profile, environ)
-    first = _attempt(conn, cfg, job, profile, pick, 1, now, run, clock, skill, extras, cache)
+    pre_notes: tuple[str, ...] = ()
+    if job.name in REINDEX_BEFORE:
+        failure, _summary = refresh_case_index(conn, profile, environ, now)
+        pre_notes = (failure,) if failure else ()
+    first = _attempt(conn, cfg, job, profile, pick, 1, now, run, clock, skill, extras, cache, pre_notes)
     result = RunResult(job.name, first.status, run_ids=[first.run_id])
     last = first
     if first.rate_limited and first.status != "violated" and pick.which == "primary":
         retry = _fallback_pick(conn, cfg, job, now)
         if retry is not None:
-            last = _attempt(conn, cfg, job, profile, retry, 2, now, run, clock, skill, extras, cache)
+            last = _attempt(conn, cfg, job, profile, retry, 2, now, run, clock, skill, extras, cache,
+                            pre_notes)
             result.status = "violated" if "violated" in (first.status, last.status) else last.status
             result.run_ids.append(last.run_id)
     if result.status == "ok" and batch is not None:
@@ -372,10 +412,7 @@ def _run_agent(conn: sqlite3.Connection, cfg: CommsConfig, job: JobConfig, profi
     return result
 
 
-def _run_code(conn: sqlite3.Connection, cfg: CommsConfig, job: JobConfig, now: datetime) -> RunResult:
-    if job.name != "text_expiry":
-        run_id = ledger.record_outcome(conn, job.name, "not_built", now=now, note="planned for slice 2")
-        return RunResult(job.name, "not_built", "planned for slice 2", [run_id])
+def _run_text_expiry(conn: sqlite3.Connection, cfg: CommsConfig, job: JobConfig, now: datetime) -> RunResult:
     run_id = ledger.start_run(conn, job.name, None, None, now=now)
     try:
         count = expire_text(conn, now=now, window_days=cfg.text_window_days)
@@ -386,13 +423,43 @@ def _run_code(conn: sqlite3.Connection, cfg: CommsConfig, job: JobConfig, now: d
     return RunResult(job.name, "ok", f"expired text on {count} threads", [run_id])
 
 
+def _run_sitting_prep(conn: sqlite3.Connection, cfg: CommsConfig, job: JobConfig, profile: str, now: datetime,
+                      environ: Mapping[str, str]) -> RunResult:
+    """Reindex the case library, then prepare the sitting. A missing KB or a reindex error is a note."""
+    from . import sitting
+
+    run_id = ledger.start_run(conn, job.name, None, None, now=now)
+    failure, summary = refresh_case_index(conn, profile, environ, now)
+    try:
+        report = sitting.prepare(conn, cfg, now)
+    except Exception as exc:  # noqa: BLE001
+        note = "; ".join(filter(None, [failure, f"sitting prepare failed: {exc}"]))
+        ledger.finish_run(conn, run_id, "failed", now=now, note=note)
+        return RunResult(job.name, "failed", note, [run_id])
+    note = "; ".join(filter(None, [failure or summary,
+                                   f"expired {report.expired}, resolved {report.resolved}, "
+                                   f"enqueued {report.enqueued}, sitting items {report.assigned}"]))
+    ledger.finish_run(conn, run_id, "ok", now=now, exit_code=0, note=note, items_touched=report.items_touched)
+    return RunResult(job.name, "ok", note, [run_id])
+
+
+def _run_code(conn: sqlite3.Connection, cfg: CommsConfig, job: JobConfig, now: datetime,
+              profile: str = "", environ: Mapping[str, str] | None = None) -> RunResult:
+    if job.name == "text_expiry":
+        return _run_text_expiry(conn, cfg, job, now)
+    if job.name == "sitting_prep":
+        return _run_sitting_prep(conn, cfg, job, profile, now, os.environ if environ is None else environ)
+    run_id = ledger.record_outcome(conn, job.name, "not_built", now=now, note="not built yet")
+    return RunResult(job.name, "not_built", "not built yet", [run_id])
+
+
 def _plan(conn: sqlite3.Connection, cfg: CommsConfig, job: JobConfig, profile: str, now: datetime,
           environ: Mapping[str, str]) -> RunResult:
     from eos_kb.remote_agents import _build_agent_command
 
     plan: dict[str, Any] = {"job": job.name, "dry": True}
-    if job.runner == "code" or job.name not in SLICE1_AGENT_JOBS:
-        built = job.name == "text_expiry"
+    if job.runner == "code" or job.name not in BUILT_AGENT_JOBS:
+        built = job.name in BUILT_CODE_JOBS
         plan["status"] = "would_run" if built else "not_built"
         return RunResult(job.name, "dry" if built else "not_built", plan=plan)
     batch = _batch(conn, cfg, now) if job.name == "batch_notify" else None
@@ -411,7 +478,7 @@ def _plan(conn: sqlite3.Connection, cfg: CommsConfig, job: JobConfig, profile: s
                                          session_id="dry-run", prompt=short, model=pick.model,
                                          skip_git_repo_check=(pick.agent == "codex"), extra_args=args)
     plan.update(status="would_run", harness=pick.which, agent=pick.agent, model=pick.model, command=command,
-                env=env, required_tools=cfg.required_tools(job))
+                env={**env, JOB_RUN_ENV: "1"}, required_tools=cfg.required_tools(job))
     if job.name in ("sync", "light_check"):
         plan["conversations"] = {n: s.as_context() for n, s in cfg.sources.items()}
     if batch is not None:
@@ -459,10 +526,10 @@ def run_job(profile: str, job_name: str, *, cfg: CommsConfig, conn: sqlite3.Conn
             run_id = ledger.record_outcome(conn, job_name, "skipped_locked", now=when, note="job is running")
             return RunResult(job_name, "skipped_locked", "job is already running", [run_id])
         if job.runner == "code":
-            return _run_code(conn, cfg, job, when)
-        if job_name not in SLICE1_AGENT_JOBS:
-            run_id = ledger.record_outcome(conn, job_name, "not_built", now=when, note="planned for slice 2")
-            return RunResult(job_name, "not_built", "planned for slice 2", [run_id])
+            return _run_code(conn, cfg, job, when, profile, env)
+        if job_name not in BUILT_AGENT_JOBS:
+            run_id = ledger.record_outcome(conn, job_name, "not_built", now=when, note="not built yet")
+            return RunResult(job_name, "not_built", "not built yet", [run_id])
         result = _run_agent(conn, cfg, job, profile, when, launcher, clock or SystemClock(), env, check)
     if catch_up and job_name != "batch_notify" and result.status not in ("skipped_offline", "violated"):
         late = _catch_up_batch(conn, cfg, profile, now or utc_now(), launcher, clock or SystemClock(), env, check)

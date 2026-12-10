@@ -16,7 +16,9 @@ from .errors import CommsConfigError
 
 KNOWN_JOBS = ("sync", "light_check", "triage", "card_research", "batch_notify", "case_extract",
               "watch_refresh", "sitting_prep", "text_expiry", "store_check")
-SLICE1_AGENT_JOBS = ("sync", "light_check", "triage", "card_research", "batch_notify")
+# Jobs the runner can run today. watch_refresh and store_check are still not built.
+BUILT_AGENT_JOBS = ("sync", "light_check", "triage", "card_research", "batch_notify", "case_extract")
+BUILT_CODE_JOBS = ("text_expiry", "sitting_prep")
 CODE_JOBS = ("sitting_prep", "text_expiry")
 FILTER_KINDS = ("leave", "compensation", "performance_of_person", "role_change_of_person",
                      "health", "family", "personal_finance")

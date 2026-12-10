@@ -4,10 +4,12 @@ Scheduled jobs that read your message sources through an agent you already run,
 sort what needs you into lanes, write short cards, and tell you in batches.
 It never replies for you. Design: `docs/superpowers/specs/2026-12-10-comms-kb-design.md`.
 
-This build is slice 1: config, store, the `comms_*` tools, the runner and
-schedules, and the jobs `sync`, `light_check`, `triage` (asks and waiting
-lanes), `card_research`, `batch_notify` and `text_expiry`. The decisions lane,
-cases, sitting and the shared layer come later; their jobs report `not_built`.
+This build is slice 1 (config, store, the `comms_*` tools, the runner and
+schedules, and the jobs `sync`, `light_check`, `triage`, `card_research`,
+`batch_notify` and `text_expiry`) plus slice 2: the case library, the decisions
+lane, guesses and scoring, the sitting, and shadow-mode autonomy (see "Slice 2"
+below). `watch_refresh`, `store_check` and the shared layer are not built yet;
+their jobs report `not_built`.
 
 ## Files and where they live
 
@@ -32,6 +34,8 @@ scripts/eos-comms --profile work status             # last run per job, notes fo
 scripts/eos-comms --profile work install            # one launchd (macOS) or systemd timer (Linux) entry per schedule
 scripts/eos-comms --profile work uninstall
 scripts/eos-comms --profile work backup [--dest DIR]
+scripts/eos-comms --profile work reindex [--kb PATH]   # rebuild the case index from the KB
+scripts/eos-comms --profile work autonomy              # shadow and guess reports (read only)
 kb comms pending --profile work
 kb comms labels --profile work --last 1
 ```
@@ -106,6 +110,129 @@ write tool (`comms_thread_upsert`, `comms_triage_put`, `comms_card_put`,
   `<workspace_url>/archives/<channel id>/p<ts without the dot>`, plus
   `?thread_ts=<root ts>&cid=<channel id>` for a reply in a thread.
 
+## Slice 2: cases, guesses, sitting, autonomy
+
+### Case files and where they live
+
+A case is one topic with a table of sub-decisions (what was asked, the call, its
+kind, what superseded it). Format: spec section 12. They live in the profile's
+knowledge base, never in this repo:
+
+```
+<kb root>/projects/comms/cases/<case_id>.md
+<kb root>/projects/comms/risks.md
+<kb root>/projects/comms/_pending-kb-updates.md
+```
+
+The KB root is `EOS_<PROFILE>_KNOWLEDGE_ROOT` (for example
+`EOS_WORK_KNOWLEDGE_ROOT`), else `$HOME/<profile>/knowledge`. A root inside the
+EOS checkout is refused.
+
+### Unconfirmed and confirmed
+
+`case_extract` (agent, large model, `kb_write: propose`) reads recent threads and
+calls `comms_case_propose`. That creates a governance proposal for the case file
+and one line in `_pending-kb-updates.md`. Nothing stable is written.
+
+- `unconfirmed`: an open proposal. Usable at once as labelled context on a card
+  and in `comms_case_search`. It does not count for patterns, guess scoring or
+  the shared layer.
+- `confirmed`: you ran `kb review <proposal_id> --decision accepted` and
+  `kb promote <proposal_id>` at a terminal. The promoted file is the truth.
+- `self_confirmed`: a store-only state, see autonomy below. It never writes the KB.
+
+No comms tool, job or verb reviews or promotes a proposal. Only one open
+proposal per case file; a second is refused naming the first.
+
+### Reindex
+
+The index in the store (`case_index`, `subdecision_index`, `risk_index`, case
+search text, proposal states) is rebuilt from the markdown and the proposal
+files, so it can always be rebuilt. `eos-comms reindex` does it by hand. The
+runner reindexes before `triage`, `card_research` and `case_extract`, and
+`sitting_prep` starts with it. A missing KB root or a reindex error is a note on
+the run, never a failure, and a missing root leaves the index as it was. A bad
+case file gets a row in `reindex_errors`; the rest still index.
+
+### Decisions lane
+
+Three lanes now: asks, decisions, waiting, each ranked on its own. A thread goes
+in `decisions` when it conflicts with a recorded decision or has none. Triage
+passes `conflicts_with` to `comms_triage_put`: `none`, or the id of the latest
+sub-decision of the topic (`<case_id>#<n>`). A superseded id is refused and the
+error names the latest one. A delegated area with high stakes still enters the
+lane and the card names the owner.
+
+### Guesses and scoring
+
+Every decisions item with at least one backing case gets a guess
+(`comms_guess_put`; `backing_cases` must exist). Cards show it as "Predicted call
+(guess, not a decision)" with the backing cases and a confidence. A guess never
+enters a draft, a notification or the batch text; those tools refuse it.
+`comms_guess_score` scores a guess automatically when your real reply clearly
+matches or contradicts it; unclear ones go to the sitting. `comms_guess_report`
+(also in `eos-comms autonomy`) shows agreement per case kind. Counts are always
+shown; a percentage appears only from 10 scored guesses. Your own consistency
+(how often your later calls did not reverse earlier ones) is shown next to it.
+
+### Sitting
+
+`sitting_prep` (code job, no model) expires items older than
+`sitting.expire_unlabelled_days` as `unlabelled` (neither agreement nor
+disagreement), resolves items decided elsewhere, adds open case proposals and a
+random sample of low-ranked threads, runs the autonomy step, and opens a sitting
+when `sitting.trigger_items` are waiting or the oldest is `sitting.max_age_days`
+old (at most `max_per_day` sittings and `max_items` items each). The batch
+message gets a line `sitting ready: N items`. In chat, `comms_sitting` lists the
+items with the exact command for each; `comms_sitting_answer` records answers
+for guesses and rank samples. Case confirms are answered at a terminal with
+`kb review` and `kb promote`; the sitting resolves them on the next reindex.
+
+### Shadow mode and autonomy
+
+For every proposal the extract agent records whether it would confirm; your
+decision is recorded next to it when the proposal is promoted or rejected.
+`eos-comms autonomy` prints the per case kind agreement (counts first) and the
+active grants. Granting is manual and never automatic, whatever the agreement:
+
+```bash
+scripts/eos-comms --profile work autonomy grant <kind>
+scripts/eos-comms --profile work autonomy revoke <kind>
+```
+
+Both refuse unless stdin is a terminal and you type the kind name again, and
+refuse inside any agent job (the runner sets `EOS_COMMS_JOB_RUN=1`). After a
+grant, a proposal whose every new kind is granted and which the agent would
+confirm becomes `self_confirmed` in the store only. The proposal stays open in
+your queue, and a random sample of them enters the sitting. If agreement on the
+sample drops below the pre-grant rate the report says so; you revoke. `revoke`
+returns open self-confirmations to `unconfirmed`. Self-confirmed never counts as
+confirmed for patterns or the shared layer.
+
+### New tools and commands
+
+- Read: `comms_case_search`, `comms_shadow_report`, `comms_guess_report`;
+  `comms_sitting` now returns the open sitting.
+- Write: `comms_case_propose`, `comms_observation_put`, `comms_guess_score`,
+  `comms_sitting_answer`.
+- Terminal only: `eos-comms reindex`, `eos-comms autonomy [grant|revoke <kind>]`.
+- Skill: `comms-case-extract`; `comms-triage`, `comms-card` and `comms-notify`
+  are updated.
+- `install` schedules both: an unattended daily `case_extract` (proposals only, it
+  never promotes; you review and promote at a terminal) and an hourly
+  `sitting_prep` (`schedule.RUNNABLE_JOBS` includes both). You can still run
+  either by hand with `eos-comms run <job>`.
+- Automatic guess scoring: `comms_threads` and `comms_card` return each thread's
+  guesses (id, predicted call, backing cases, confidence, score, scored_by;
+  unscored ones are flagged). When `comms-sync` sees your own reply in a thread
+  with an unscored guess, it calls `comms_guess_score`: `match` or `contradict`
+  only when the reply clearly matches or contradicts the prediction, otherwise
+  `unclear`, which goes to your sitting. The score is an `auto_score` label and
+  is never changed once set. `comms-card` shows the stored guess and never
+  re-puts one; `comms-triage` writes it.
+- `comms_label` and `comms_sitting_answer` are chat-only. A scheduled job that
+  calls either is marked `violated`.
+
 ## Rules the code enforces
 
 - Scheduled jobs post only to `self_channel`. After every agent run the runner
@@ -153,7 +280,12 @@ write tool (`comms_thread_upsert`, `comms_triage_put`, `comms_card_put`,
   fall back or uses it directly) must have a cap.
 - Jev is used only with the profile's own key (`TYPESAFE_API_KEY_<PROFILE>`)
   and only for sources with `jev: allowed`.
-- A draft that contains a stored guess is refused.
+- A draft or a notification that contains a stored guess is refused.
+- Only you grant autonomy, review or promote. After every agent run the runner
+  reads the tool calls; `eos-comms autonomy grant|revoke`, `kb review` or `kb
+  promote` marks the run `violated`, and so does `kb_propose` or
+  `comms_case_propose` (or `kb comms case-propose`) from a job with `kb_write:
+  none`. Like the file check, this reads the log; it is not a sandbox.
 
 ## Backup and restore test
 

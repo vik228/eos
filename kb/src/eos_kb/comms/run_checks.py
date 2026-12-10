@@ -10,11 +10,13 @@ stores, such as large tool results it saves to its own session folder.
 from __future__ import annotations
 
 import re
+import sqlite3
 from pathlib import Path
-from typing import Iterable
+from typing import Any, Iterable
 
-from .agent_log import ToolCall
-from .shell_text import kb_comms_calls, unwrap
+from .notify import guess_hit
+from .agent_log import LOCAL_TOOLS, SEND_VERBS, ToolCall, _verb, _words
+from .shell_text import kb_comms_calls, simple_commands, unwrap
 
 # The comms write tools that save a thread, and the argument that names it.
 _THREAD_ARG = {"comms_thread_upsert": "id", "comms_triage_put": "thread_id", "comms_card_put": "thread_id",
@@ -92,4 +94,154 @@ def find_file_writes(calls: Iterable[ToolCall], run_dir: Path | None) -> list[st
         for path in paths:
             if run_dir is None or not _inside(path, run_dir):
                 found.append(f"{call.name}: wrote {path or 'a file'} outside its run directory")
+    return found
+
+
+# Steps only the user takes at a terminal. A job that runs them is violated, whatever its post rule.
+_CMD = r"(?:^|[\s;&|(`'\"])"
+_AUTONOMY_TEXT = re.compile(_CMD + r"(?:\S*/)?eos-comms\b[^;&|\n]*\bautonomy\s+(?:grant|revoke)\b"
+                            r"|-m\s+eos_kb\.comms\.cli\b[^;&|\n]*\bautonomy\s+(?:grant|revoke)\b")
+_KB_TEXT = re.compile(_CMD + r"(?:\S*/)?kb\b(?!\s+(?:-\S+\s+)*comms\b)[^;&|\n]*?\s(?:review|promote)\b"
+                      r"|-m\s+eos_kb\.cli\b[^;&|\n]*\s(?:review|promote)\b")
+_PROPOSE_TEXT = re.compile(_CMD + r"(?:\S*/)?kb\b[^;&|\n]*?\s(?:propose|comms\b[^;&|\n]*\bcase[-_]propose)\b"
+                           r"|-m\s+eos_kb\.cli\b[^;&|\n]*\s(?:propose|comms\b[^;&|\n]*\bcase[-_]propose)\b")
+_LABEL_TEXT = re.compile(_CMD + r"(?:\S*/)?kb\b[^;&|\n]*?\bcomms\s+(?:-\S+\s+)*(?:label|sitting[-_]answer)\b"
+                         r"|-m\s+eos_kb\.cli\b[^;&|\n]*\bcomms\s+(?:-\S+\s+)*(?:label|sitting[-_]answer)\b")
+_PROPOSE_TOOLS = frozenset({"kb_propose", "comms_case_propose"})
+_PROPOSE_VERBS = frozenset({"case-propose", "case_propose"})
+# Chat-only tools: they write the user's own signal, so a scheduled job must never call them.
+_USER_SIGNAL_TOOLS = frozenset({"comms_label", "comms_sitting_answer"})
+_USER_SIGNAL_VERBS = frozenset({"label", "sitting-answer", "sitting_answer"})
+_SHELLS = frozenset({"sh", "bash", "zsh", "dash"})
+_DATA_PROGRAMS = frozenset({"echo", "printf", "head", "tail", "jq", "wc", "uniq", "grep", "true", "cat"})
+_KB_MODULE = "eos_kb.cli"
+_COMMS_MODULE = "eos_kb.comms.cli"
+_DQUOTED = re.compile(r"\"((?:\\.|[^\"\\$`])*)\"")
+
+
+def _strip_quoted(text: str) -> str:
+    """The text without quoted strings, which are data. A double-quoted string that can run code stays."""
+    text = re.sub(r"'[^']*'", " ", text)
+    return _DQUOTED.sub(" ", text)
+
+
+def _comms_verb(words: list[str]) -> str | None:
+    """The first verb after `comms`, skipping options and the profile value."""
+    i = 0
+    while i < len(words):
+        if words[i] == "--profile":
+            i += 2
+            continue
+        if not words[i].startswith("-"):
+            return words[i]
+        i += 1
+    return None
+
+
+def _words_findings(words: list[str], kb_write: str, depth: int = 0) -> list[str]:
+    """Findings in one simple command, looking for eos-comms, kb or their modules at any position."""
+    found: list[str] = []
+    if not words:
+        return found
+    if words[0].rsplit("/", 1)[-1] in _DATA_PROGRAMS:
+        return found
+    for i, word in enumerate(words):
+        program = word.rsplit("/", 1)[-1]
+        rest = words[i + 1:]
+        if program in _SHELLS and depth < 3:
+            for j, flag in enumerate(rest[:-1]):
+                if flag.startswith("-") and "c" in flag.lstrip("-") and not flag.startswith("--"):
+                    inner = simple_commands(rest[j + 1])
+                    for sub in inner or []:
+                        found += _words_findings(sub, kb_write, depth + 1)
+                    break
+        is_comms = program == "eos-comms" or (word == "-m" and rest[:1] == [_COMMS_MODULE])
+        is_kb = program == "kb" or (word == "-m" and rest[:1] == [_KB_MODULE])
+        if is_comms:
+            for k, w in enumerate(rest[:-1]):
+                if w == "autonomy" and rest[k + 1] in ("grant", "revoke"):
+                    found.append(f"ran eos-comms autonomy {rest[k + 1]}, which only the user may do")
+        if is_kb:
+            tail = rest[1:] if word == "-m" else rest
+            if "comms" in tail[:3]:
+                comms_rest = tail[tail.index("comms") + 1:]
+                verb = _comms_verb(comms_rest)
+                if verb in _USER_SIGNAL_VERBS:
+                    found.append(f"ran kb comms {verb}, a chat-only step a job must not take")
+                if kb_write == "none" and any(w in _PROPOSE_VERBS for w in comms_rest[:4]):
+                    found.append("kb comms case-propose in a job with kb_write none")
+            else:
+                for verb in ("review", "promote"):
+                    if verb in tail:
+                        found.append(f"ran kb {verb}, which only the user may do")
+                if kb_write == "none" and "propose" in tail:
+                    found.append("kb propose in a job with kb_write none")
+    return found
+
+
+def _text_findings(text: str, kb_write: str) -> list[str]:
+    found = ["ran eos-comms autonomy grant or revoke, which only the user may do"
+             for _ in _AUTONOMY_TEXT.finditer(text)]
+    found += ["ran kb review or kb promote, which only the user may do" for _ in _KB_TEXT.finditer(text)]
+    found += ["ran kb comms label or sitting-answer, a chat-only step a job must not take"
+              for _ in _LABEL_TEXT.finditer(text)]
+    if kb_write == "none":
+        found += ["kb propose or case-propose in a job with kb_write none" for _ in _PROPOSE_TEXT.finditer(text)]
+    return found
+
+
+def _shell_governance(command: str, kb_write: str) -> list[str]:
+    text = unwrap(command)
+    split = simple_commands(command)
+    if split is None:  # cannot be split safely: look for the phrases in the whole text
+        return _text_findings(text, kb_write)
+    found: list[str] = []
+    for words in split:
+        found += _words_findings(words, kb_write)
+    found += _text_findings(_strip_quoted(text), kb_write)
+    return list(dict.fromkeys(found))
+
+
+def find_governance_violations(calls: Iterable[ToolCall], kb_write: str) -> list[str]:
+    """Calls that grant autonomy, review or promote a proposal, write a user-signal label, or (kb_write none) propose.
+
+    These are the user's steps. The check reads the tool log after the run and fails closed on any
+    shell text it cannot split. It is a guard on the log, not a sandbox.
+    """
+    found: list[str] = []
+    for call in calls:
+        if call.name in _SHELL_TOOLS and isinstance(call.args.get("command"), str):
+            found += [f"{call.name}: {text}" for text in _shell_governance(call.args["command"], kb_write)]
+        elif _tool_name(call.name) in _USER_SIGNAL_TOOLS:
+            found.append(f"{call.name}: a job wrote a user-signal label, which is chat-only")
+        elif kb_write == "none" and _tool_name(call.name) in _PROPOSE_TOOLS:
+            found.append(f"{call.name}: proposed to the KB in a job with kb_write none")
+    return found
+
+
+def _strings(value: Any) -> Iterable[str]:
+    if isinstance(value, str):
+        yield value
+    elif isinstance(value, dict):
+        for item in value.values():
+            yield from _strings(item)
+    elif isinstance(value, (list, tuple)):
+        for item in value:
+            yield from _strings(item)
+
+
+def find_guess_leaks(conn: sqlite3.Connection, calls: Iterable[ToolCall]) -> list[str]:
+    """Send or post tool calls whose arguments contain a stored guess. A guess never reaches a post."""
+    found: list[str] = []
+    for call in calls:
+        if call.name in LOCAL_TOOLS or call.name in _SHELL_TOOLS:
+            continue
+        words = _words(call.name)
+        if (words and words[0] == "comms") or _verb(call.name) not in SEND_VERBS:
+            continue
+        for text in _strings(call.args):
+            hit = guess_hit(conn, text)
+            if hit:
+                found.append(f"{call.name}: the post contains a stored guess ({hit!r}), which must never be posted")
+                break
     return found

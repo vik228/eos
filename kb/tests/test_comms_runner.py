@@ -405,8 +405,8 @@ def test_text_expiry_runs_as_code(conn, env, tmp_path):
     assert (row["harness"], row["items_touched"], row["status"]) == (None, 1, "ok")
 
 
-@pytest.mark.parametrize("job", ["case_extract", "watch_refresh", "store_check", "sitting_prep"])
-def test_slice2_jobs_are_not_built(conn, env, tmp_path, job):
+@pytest.mark.parametrize("job", ["watch_refresh", "store_check"])
+def test_unbuilt_jobs_are_not_built(conn, env, tmp_path, job):
     result, fake = run(conn, env, tmp_path, job)
     assert result.status == "not_built" and result.exit_code == 0 and not fake.requests
     assert rows(conn)[0]["status"] == "not_built"

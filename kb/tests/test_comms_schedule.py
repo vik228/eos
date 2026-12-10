@@ -104,22 +104,33 @@ def test_systemd_files(tmp_path):
     assert "OnCalendar=Mon *-*-* 09:00:00 Asia/Kolkata" in weekly
     _, every = schedule.render_systemd(c, c.jobs["light_check"], schedule.resolve_schedule(c.jobs["light_check"], ()), env(tmp_path))
     assert "OnUnitActiveSec=30min" in every
+    _, daily = schedule.render_systemd(c, c.jobs["case_extract"], schedule.resolve_schedule(c.jobs["case_extract"], ()), env(tmp_path))
+    assert "OnCalendar=*-*-* 02:00:00 Asia/Kolkata" in daily
+    service, hourly = schedule.render_systemd(c, c.jobs["sitting_prep"], schedule.resolve_schedule(c.jobs["sitting_prep"], ()), env(tmp_path))
+    assert "OnUnitActiveSec=60min" in hourly and '"run" "sitting_prep"' in service
 
 
 def test_install_darwin_writes_runnable_jobs_only_and_cleans_stale(tmp_path):
     c, e = cfg(), env(tmp_path)
     directory = tmp_path / "Library" / "LaunchAgents"
     directory.mkdir(parents=True)
-    stale = directory / "com.eos.comms.work.case_extract.plist"
+    stale = directory / "com.eos.comms.work.watch_refresh.plist"
     other = directory / "com.eos.comms.personal.sync.plist"
     stale.write_text("x"); other.write_text("x")
     report = schedule.install(c, "darwin", e, UTC)
     names = sorted(p.name for p in report.written)
-    assert names == sorted(f"com.eos.comms.work.{j}.plist" for j in ("pre_batch", "light_check", "text_expiry"))
-    assert {n for n, _ in report.skipped} == {"case_extract", "watch_refresh", "sitting_prep", "store_check"}
+    assert names == sorted(f"com.eos.comms.work.{j}.plist" for j in ("pre_batch", "light_check", "case_extract", "sitting_prep", "text_expiry"))
+    assert {n for n, _ in report.skipped} == {"watch_refresh", "store_check"}
     assert not stale.exists() and other.exists() and report.removed == [stale]
     for path in report.written:
         plistlib.loads(path.read_bytes())
+    by_name = {p.name: plistlib.loads(p.read_bytes()) for p in report.written}
+    case = by_name["com.eos.comms.work.case_extract.plist"]
+    assert case["ProgramArguments"][-2:] == ["run", "case_extract"]
+    assert case["StartCalendarInterval"] == [{"Hour": 20, "Minute": 30}]  # 02:00 Asia/Kolkata in UTC
+    sitting = by_name["com.eos.comms.work.sitting_prep.plist"]
+    assert sitting["ProgramArguments"][-2:] == ["run", "sitting_prep"]
+    assert sitting["StartInterval"] == 3600
     if shutil.which("plutil"):
         assert os.system(f"plutil -lint {report.written[0]} >/dev/null") == 0
     assert (tmp_path / "Library" / "Logs" / "eos-comms").is_dir()
@@ -133,8 +144,8 @@ def test_install_and_uninstall_linux(tmp_path):
     base = tmp_path / ".config" / "systemd" / "user"
     assert (base / "eos-comms-work-pre_batch.timer").is_file() and (base / "eos-comms-work-pre_batch.service").is_file()
     assert "OnCalendar=*-*-* 09:40:00 Asia/Kolkata" in (base / "eos-comms-work-pre_batch.timer").read_text()
-    assert not (base / "eos-comms-work-sync.timer").exists() and len(report.written) == 6
-    assert len(schedule.uninstall(c, "linux", e)) == 6 and not list(base.iterdir())
+    assert not (base / "eos-comms-work-sync.timer").exists() and len(report.written) == 10
+    assert len(schedule.uninstall(c, "linux", e)) == 10 and not list(base.iterdir())
 
 
 def test_install_never_calls_launchctl_when_skipped(tmp_path, monkeypatch):
@@ -217,7 +228,7 @@ def test_pre_batch_jobs_install_as_one_sequence_at_the_sync_offset(tmp_path):
     c, e = cfg(), env(tmp_path)
     report = schedule.install(c, "darwin", e, UTC)
     names = sorted(p.name for p in report.written)
-    assert names == sorted(f"com.eos.comms.work.{j}.plist" for j in ("pre_batch", "light_check", "text_expiry"))
+    assert names == sorted(f"com.eos.comms.work.{j}.plist" for j in ("pre_batch", "light_check", "case_extract", "sitting_prep", "text_expiry"))
     data = plistlib.loads((tmp_path / "Library" / "LaunchAgents" / "com.eos.comms.work.pre_batch.plist").read_bytes())
     assert data["ProgramArguments"][-2:] == ["run", "pre_batch"]
     assert [(d["Hour"], d["Minute"]) for d in data["StartCalendarInterval"]] == [(4, 10), (8, 10), (12, 10)]

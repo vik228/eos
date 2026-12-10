@@ -154,7 +154,7 @@ def test_codex_run_without_the_tool_is_source_unavailable_and_with_it_is_ok(conn
     cfg = cfg_with(lambda d: d["jobs"]["sync"].update(harness="fallback"))
     result, fake = run(conn, env, tmp_path, "sync", {"log": codex_log(("eos", "comms_conversations", {}))}, cfg=cfg)
     assert result.status == "source_unavailable" and fake.requests[0].agent == "codex"
-    assert fake.requests[0].extra_args == () and fake.requests[0].extra_env == {}
+    assert fake.requests[0].extra_args == () and fake.requests[0].extra_env == {"EOS_COMMS_JOB_RUN": "1"}
     result, _ = run(conn, env, tmp_path, "sync", {"log": codex_log(("slack", "slack_read_channel", {}))}, cfg=cfg)
     assert result.status == "ok"
 

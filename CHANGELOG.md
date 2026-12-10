@@ -4,6 +4,17 @@
 
 - Comms: a required tool returned by ToolSearch counts as connected, so a run
   that found it but did not call it is no longer `source_unavailable`.
+- Comms KB slice 2 (`docs/COMMS.md`): case files in the profile KB proposed by
+  the new `case_extract` job and confirmed by you with `kb review` and `kb
+  promote`; `eos-comms reindex`; the decisions lane with `conflicts_with`;
+  guesses with backing cases, automatic scoring and a count-first agreement
+  report; the `sitting_prep` code job and `comms_sitting` / `comms_sitting_answer`;
+  shadow-mode autonomy with a manual `eos-comms autonomy grant|revoke` that
+  refuses without a terminal or inside a job (self-confirmed is store-only);
+  after-run checks that mark a job `violated` for grant, revoke, review,
+  promote, or a KB proposal from a `kb_write: none` job; new tools
+  `comms_case_search`, `comms_case_propose`, `comms_observation_put`,
+  `comms_guess_score`, `comms_shadow_report`, `comms_guess_report` (schema 4).
 - Comms connectors (#55): URL text in `kb comms` arguments no longer marks a
   run `violated` (real network writes still do, and `kb comms ... <(curl ...)`
   is now caught); jobs declare `requires`, and a clean run whose required tool

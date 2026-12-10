@@ -20,13 +20,13 @@ from zoneinfo import ZoneInfo
 
 from eos_kb.paths import eos_root
 
-from .config import SLICE1_AGENT_JOBS, CommsConfig, JobConfig
+from .config import BUILT_AGENT_JOBS, BUILT_CODE_JOBS, CommsConfig, JobConfig
 
 # Minutes before each batch time. Order is sync -> triage -> card_research, so a new tag
 # reaches the next batch. Any other job with before_batch uses the default.
 BEFORE_BATCH_OFFSETS = {"sync": 20, "triage": 15, "card_research": 10}
 BEFORE_BATCH_DEFAULT = 20
-RUNNABLE_JOBS = (*SLICE1_AGENT_JOBS, "text_expiry")
+RUNNABLE_JOBS = (*BUILT_AGENT_JOBS, *BUILT_CODE_JOBS)
 # Installed as one ordered sequence (`eos-comms run pre_batch`) when they keep their default schedules.
 PRE_BATCH = "pre_batch"
 PRE_BATCH_JOBS = ("sync", "triage", "card_research", "batch_notify")
