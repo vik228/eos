@@ -91,8 +91,12 @@ class Clock:
         return value
 
 
+CHAT_TOOLS = ("mcp__claude_ai_Slack__slack_read_channel", "mcp__claude_ai_Slack__slack_send_message")
+
+
 def claude_log(*uses, usage=(120, 30), error: str | None = None) -> list[str]:
-    lines = [json.dumps({"type": "system", "subtype": "init"})]
+    # a run where the chat connector is up: its tools are listed at start
+    lines = [json.dumps({"type": "system", "subtype": "init", "tools": list(CHAT_TOOLS)})]
     for name, args in uses:
         lines.append(json.dumps({"type": "assistant", "message": {"content": [
             {"type": "tool_use", "name": name, "input": args}]}}))
@@ -200,7 +204,7 @@ def test_cap_without_fallback_is_skipped(conn, env, tmp_path):
 
 def test_rate_limit_retries_once_on_fallback(conn, env, tmp_path):
     first = {"log": claude_log(error="usage limit reached"), "exit": 1}
-    result, fake = run(conn, env, tmp_path, "sync", first, {"log": codex_log()})
+    result, fake = run(conn, env, tmp_path, "sync", first, {"log": codex_log(("slack", "slack_read_channel", {}))})
     assert result.status == "ok" and len(result.run_ids) == 2
     a, b = rows(conn)
     assert (a["attempt"], a["harness"], a["status"], b["attempt"], b["harness"], b["status"]) == (1, "claude", "failed", 2, "codex", "ok")

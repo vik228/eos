@@ -67,12 +67,42 @@ keep their own entries.
   job that finds the network up, if it is less than
   `delivery.offline_catch_up_hours` (default 3) late; an older one folds into
   the next batch, which is built from all open cards.
+- `source_unavailable`: a run that exited cleanly but never had a tool its job
+  `requires` (not in the Claude `init` tool list and never called without an
+  error, for example the Slack connector was still `pending`). No cursor moves,
+  the run uses no daily cap, nothing is retried now, and the next scheduled slot
+  runs again. Exit code 0. A failed, timed-out or violated run keeps that status.
+  The third `source_unavailable` run of a job in a row is recorded `failed`
+  instead, so a wrong server name or a connector that never connects shows up
+  in `status` and counts against the cap.
 - `skipped_cap`, `skipped_empty`, `skipped_locked`, `not_built`.
 
 `items_touched` is the number of distinct threads the agent saved through a comms
 write tool (`comms_thread_upsert`, `comms_triage_put`, `comms_card_put`,
-`comms_guess_put`) that did not return an error. Calls made through the shell
-(`kb comms ...`) are not counted.
+`comms_guess_put`) that did not return an error, or through the same verbs of
+`kb comms ... --args-json '<object>'` in a shell call that did not fail.
+
+### Connectors and MCP servers
+
+- `sources.<name>.server`, `read_tool`, `post_tool` name the MCP server and the
+  tools of a source. `jobs.<job>.requires` lists `<source>.read` or
+  `<source>.post`; the run context passes the tool names as `required_tools`.
+  The skills search once with ToolSearch for a missing tool before they stop.
+- Claude runs get `CLAUDE_CODE_MCP_STARTUP_WAIT_MS` and `MCP_TIMEOUT` set to
+  `harness.mcp_startup_wait_seconds` (default 60), so the first turn waits for
+  connecting servers. Needs Claude Code v2.1.274 or later.
+- `jobs.<job>.mcp_servers` lists the only MCP servers a Claude run keeps. Every
+  other server name seen in an earlier run's `init` line (kept in
+  `comms-mcp-servers.json` next to the store) is blocked for the run through
+  `--settings` `deniedMcpServers`. A server added later is blocked from the run
+  after the one that first sees it, and the first run after a fresh install
+  keeps every server. `--strict-mcp-config` is not used, because
+  it drops the claude.ai connectors too. Codex runs get neither option.
+- `sync.first_read_days` (default 7): the first sync of a conversation reads
+  only this far back. History is not part of a normal sync.
+- `sources.<name>.workspace_url` is the base of permalinks:
+  `<workspace_url>/archives/<channel id>/p<ts without the dot>`, plus
+  `?thread_ts=<root ts>&cid=<channel id>` for a reply in a thread.
 
 ## Rules the code enforces
 
@@ -96,7 +126,15 @@ write tool (`comms_thread_upsert`, `comms_triage_put`, `comms_card_put`,
   stored row is `excluded`, are ignored.
 - The shell check on agent tool calls is a best-effort deny list (curl, wget, nc,
   ssh, scp, mail, gh writes, quoted or not, git push, at any path). An
-  interpreter such as `python -c` with urllib cannot be caught by a regex.
+  interpreter such as `python -c` with urllib cannot be caught by a regex. The
+  arguments of `kb comms` are data for the local store, so a permalink in them
+  is not a network write. This holds only when the whole command is a plain list
+  of `kb comms` (the `kb` on `PATH`, never a path to a `kb`) and harmless
+  commands (`echo`, `head`, `tail`, `jq`, `wc`, `uniq`, `grep`), joined by `;`,
+  `&&`, `||`, `|` or newlines. Command or process substitution, backticks,
+  subshells, heredocs, comments, `$'...'` quotes and a `sh -c` wrapper followed
+  by more commands get the full check. `/dev/tcp` and `/dev/udp` are network
+  writes anywhere in a command.
 - Message text leaves the agent only through the comms tools. A file written
   outside the agent's run directory marks the run `violated`: Write, Edit and
   NotebookEdit calls, codex file changes, and shell redirection (`>`, `>>`,

@@ -16,6 +16,10 @@ sources:
       - { id: C0TEST0103, name: infra }
     direct_messages: filtered      # none | filtered
     jev: never                     # allowed | never
+    server: "claude.ai Slack"      # the MCP server that serves this source, as the harness names it
+    read_tool: slack_read_channel  # what `requires: [chat.read]` checks for
+    post_tool: slack_send_message  # what `requires: [chat.post]` checks for
+    workspace_url: "https://example.slack.com"   # base of permalinks; never hardcoded in the repo
   email:
     kind: connector
     mode: trigger_only             # an email only points to the real item
@@ -32,6 +36,9 @@ filters:
   on_unsure: drop_message          # fail closed
 
 text_window_days: 90
+
+sync:
+  first_read_days: 7               # the first sync of a conversation reads only this far back
 
 lanes:
   urgent_judge: agent
@@ -58,13 +65,20 @@ harness:
   primary:  { agent: claude, small: "small-model", mid: "mid-model", large: "large-model" }
   fallback: { agent: codex }
   daily_caps: { claude: 200, codex: 20 }   # required for every harness a job can run on
+  mcp_startup_wait_seconds: 60     # Claude waits this long for connecting MCP servers before turn one
 
+# requires: a job whose required tool never connects ends `source_unavailable` (no cap used, retried
+# at the next slot). mcp_servers: the only MCP servers the run keeps (Claude); leave it out to keep all.
 jobs:
-  sync:           { schedule: "before_batch", runner: agent, size: small, skill: comms-sync }
-  light_check:    { schedule: "every 30m",    runner: agent, size: small, skill: comms-light-check }
-  triage:         { schedule: "before_batch", runner: agent, size: small, skill: comms-triage }
+  sync:           { schedule: "before_batch", runner: agent, size: small, skill: comms-sync,
+                    requires: [chat.read], mcp_servers: ["claude.ai Slack", "claude.ai comms"] }
+  light_check:    { schedule: "every 30m",    runner: agent, size: small, skill: comms-light-check,
+                    requires: [chat.read], mcp_servers: ["claude.ai Slack", "claude.ai comms"] }
+  triage:         { schedule: "before_batch", runner: agent, size: small, skill: comms-triage,
+                    mcp_servers: ["claude.ai comms"] }
   card_research:  { schedule: "before_batch", runner: agent, size: mid,   skill: comms-card }
-  batch_notify:   { schedule: "batch_times",  runner: agent, size: small, skill: comms-notify }
+  batch_notify:   { schedule: "batch_times",  runner: agent, size: small, skill: comms-notify,
+                    requires: [chat.post], mcp_servers: ["claude.ai Slack", "claude.ai comms"] }
   case_extract:   { schedule: "daily 02:00",  runner: agent, size: large, skill: comms-case-extract }
   watch_refresh:  { schedule: "weekly",       runner: agent, size: small, skill: comms-watch-refresh }
   sitting_prep:   { schedule: "hourly",       runner: code }
