@@ -77,6 +77,7 @@ def stamp(body_without_sha: str, label: str) -> tuple[str, str]:
 
 def render_core() -> tuple[str, str]:
     core_rules, _ = split_critical()
+    core_rules = apply_overlay("core", core_rules)
     body = (
         "# EOS chat rules (core)\n"
         f"{GENERATED_NOTE}\n\n"
