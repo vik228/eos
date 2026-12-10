@@ -32,10 +32,20 @@ _WEEKLY_RE = re.compile(rf"^weekly(?: ({_DAYS}) ([01]\d|2[0-3]):[0-5]\d)?$")
 
 
 @dataclass(frozen=True)
+class WatchEntry:
+    """One watched conversation. The id is what jobs use; the name is only for people reading the config."""
+    id: str
+    name: str | None = None
+
+    def as_context(self) -> dict[str, str]:
+        return {"id": self.id, "name": self.name} if self.name else {"id": self.id}
+
+
+@dataclass(frozen=True)
 class SourceConfig:
     name: str
     kind: str = "connector"
-    watch: tuple[str, ...] = ()
+    watch: tuple[WatchEntry, ...] = ()
     direct_messages: str = "none"
     mode: str = "full"
     jev: str = "never"
@@ -58,6 +68,7 @@ class DeliveryConfig:
     batch_times: tuple[str, ...]
     timezone: str
     empty_batch: str = "skip"
+    offline_catch_up_hours: int = 3
 
 
 @dataclass(frozen=True)
@@ -172,6 +183,24 @@ def _string_list(value: object, key: str) -> tuple[str, ...]:
     return tuple(_string(item, f"{key}[{i}]") for i, item in enumerate(value))
 
 
+def _watch_list(value: object, key: str) -> tuple[WatchEntry, ...]:
+    if not isinstance(value, list):
+        raise _fail(key, "must be a list")
+    entries: list[WatchEntry] = []
+    for i, item in enumerate(value):
+        item_key = f"{key}[{i}]"
+        if isinstance(item, dict):
+            data = _mapping(item, item_key, ("id", "name"), ("id",))
+            name = _string(data["name"], f"{item_key}.name") if data.get("name") is not None else None
+            entry = WatchEntry(_string(data["id"], f"{item_key}.id"), name)
+        else:
+            entry = WatchEntry(_string(item, item_key))
+        if any(e.id == entry.id for e in entries):
+            raise _fail(f"{item_key}.id", f"'{entry.id}' is listed twice")
+        entries.append(entry)
+    return tuple(entries)
+
+
 def _parse_sources(value: object) -> dict[str, SourceConfig]:
     if value is None:
         return {}
@@ -184,7 +213,7 @@ def _parse_sources(value: object) -> dict[str, SourceConfig]:
         result[str(name)] = SourceConfig(
             name=str(name),
             kind=_choice(data.get("kind", "connector"), f"{key}.kind", ("connector",)),
-            watch=_string_list(data.get("watch", []), f"{key}.watch"),
+            watch=_watch_list(data.get("watch", []), f"{key}.watch"),
             direct_messages=_choice(data.get("direct_messages", "none"), f"{key}.direct_messages",
                                     ("none", "filtered")),
             mode=_choice(data.get("mode", "full"), f"{key}.mode", ("full", "trigger_only")),
@@ -219,7 +248,7 @@ def _parse_filters(value: object) -> FilterConfig:
 
 
 def _parse_delivery(value: object) -> DeliveryConfig:
-    data = _mapping(value, "delivery", ("batch_times", "timezone", "empty_batch"),
+    data = _mapping(value, "delivery", ("batch_times", "timezone", "empty_batch", "offline_catch_up_hours"),
                     ("batch_times", "timezone"))
     times = _string_list(data["batch_times"], "delivery.batch_times")
     if not times:
@@ -232,7 +261,8 @@ def _parse_delivery(value: object) -> DeliveryConfig:
         ZoneInfo(zone)
     except (ZoneInfoNotFoundError, ValueError, OSError) as exc:
         raise _fail("delivery.timezone", "is not a valid time zone") from exc
-    return DeliveryConfig(times, zone, _choice(data.get("empty_batch", "skip"), "delivery.empty_batch", ("skip",)))
+    return DeliveryConfig(times, zone, _choice(data.get("empty_batch", "skip"), "delivery.empty_batch", ("skip",)),
+                          _positive_int(data.get("offline_catch_up_hours", 3), "delivery.offline_catch_up_hours"))
 
 
 def _parse_sitting(value: object) -> SittingConfig:
@@ -319,6 +349,19 @@ def _parse_jobs(value: object) -> dict[str, JobConfig]:
     return {name: _parse_job(name, raw) for name, raw in value.items()}
 
 
+def _check_caps(harness: HarnessConfig, jobs: dict[str, JobConfig]) -> None:
+    """Every harness an agent job can run on needs a daily cap, so no harness runs without a limit."""
+    agent_jobs = [job for job in jobs.values() if job.runner == "agent"]
+    usable = []
+    if any(job.harness == "primary" for job in agent_jobs):
+        usable.append(harness.primary.agent)
+    if harness.fallback is not None and any(job.harness == "fallback" or job.fallback for job in agent_jobs):
+        usable.append(harness.fallback.agent)
+    for agent in usable:
+        if agent not in harness.daily_caps:
+            raise _fail(f"harness.daily_caps.{agent}", "is required: every harness a job can run on needs a daily cap")
+
+
 def parse_config(data: object, *, profile: str | None = None) -> CommsConfig:
     top = ("version", "profile", "self_channel", "sources", "filters", "text_window_days", "lanes",
            "delivery", "sitting", "shared", "harness", "jobs")
@@ -335,6 +378,7 @@ def parse_config(data: object, *, profile: str | None = None) -> CommsConfig:
     for job_name, job in jobs.items():
         if job.harness == "fallback" and harness.fallback is None:
             raise _fail(f"jobs.{job_name}.harness", "is fallback but harness.fallback is not configured")
+    _check_caps(harness, jobs)
     return CommsConfig(
         version=1, profile=name, self_channel=_string(root["self_channel"], "self_channel"),
         sources=_parse_sources(root.get("sources")), filters=_parse_filters(root["filters"]),

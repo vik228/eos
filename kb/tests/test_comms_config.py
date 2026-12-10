@@ -105,3 +105,38 @@ def test_fallback_job_needs_a_fallback_harness():
     data = mutate(drop)
     assert data["jobs"]["store_check"]["harness"] == "fallback"
     fails(data, "jobs.store_check.harness")
+
+
+def test_every_harness_a_job_can_run_on_needs_a_daily_cap():
+    fails(mutate(lambda d: d["harness"]["daily_caps"].pop("claude")), "harness.daily_caps.claude")
+    fails(mutate(lambda d: d["harness"]["daily_caps"].pop("codex")), "harness.daily_caps.codex")
+    fails(mutate(lambda d: d["harness"].pop("daily_caps")), "harness.daily_caps.claude")
+
+
+def test_fallback_that_no_job_can_use_needs_no_cap():
+    def primary_only(d):
+        d["harness"]["daily_caps"].pop("codex")
+        d["jobs"].pop("store_check")
+        for job in d["jobs"].values():
+            job["fallback"] = False
+    assert parse_config(mutate(primary_only)).harness.daily_caps == {"claude": 200}
+
+
+def test_offline_catch_up_hours_default_and_validation():
+    assert parse_config(base()).delivery.offline_catch_up_hours == 3
+    data = mutate(lambda d: d["delivery"].update({"offline_catch_up_hours": 5}))
+    assert parse_config(data).delivery.offline_catch_up_hours == 5
+    fails(mutate(lambda d: d["delivery"].update({"offline_catch_up_hours": 0})), "delivery.offline_catch_up_hours")
+
+
+def test_watch_entries_take_an_id_with_a_readable_name():
+    data = mutate(lambda d: d["sources"]["chat"].update(
+        {"watch": [{"id": "C0TEST0101", "name": "team-a"}, "C0TEST0102"]}))
+    watch = parse_config(data).sources["chat"].watch
+    assert [(w.id, w.name) for w in watch] == [("C0TEST0101", "team-a"), ("C0TEST0102", None)]
+    fails(mutate(lambda d: d["sources"]["chat"].update({"watch": [{"name": "team-a"}]})),
+          "sources.chat.watch[0].id")
+    fails(mutate(lambda d: d["sources"]["chat"].update({"watch": [{"id": "C1", "topic": "x"}]})),
+          "sources.chat.watch[0].topic")
+    fails(mutate(lambda d: d["sources"]["chat"].update({"watch": ["C1", {"id": "C1"}]})),
+          "sources.chat.watch[1].id")

@@ -8,8 +8,8 @@ from zoneinfo import ZoneInfo
 
 from .store import iso, utc_now
 
-STATUSES = ("running", "ok", "failed", "violated", "timeout", "skipped_cap", "skipped_empty",
-            "skipped_locked", "not_built")
+STATUSES = ("running", "ok", "partial", "failed", "violated", "timeout", "skipped_cap", "skipped_empty",
+            "skipped_locked", "skipped_offline", "not_built")
 
 
 def start_run(conn: sqlite3.Connection, job: str, harness: str | None, model: str | None, *,

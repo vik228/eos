@@ -5,13 +5,14 @@ from __future__ import annotations
 import fcntl
 import json
 import os
+import socket
 import sqlite3
 import time
 from contextlib import contextmanager
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Iterator, Mapping
+from typing import Any, Callable, Iterator, Mapping
 
 from eos_kb.paths import eos_root
 
@@ -21,10 +22,18 @@ from .config import SLICE1_AGENT_JOBS, CommsConfig, JobConfig
 from .errors import CommsError
 from .expiry import expire_text
 from .launch import LaunchOutcome, LaunchRequest, Launcher, make_default_launcher
+from .run_checks import find_file_writes, items_touched
 from .store import iso, store_path, utc_now
 
 SLEEP_DRIFT_SECONDS = 120
-OK_STATUSES = ("ok", "skipped_cap", "skipped_empty", "skipped_locked", "not_built", "dry")
+# `partial` is not `ok` but is not a failure either: the run did its work on part of the watch list.
+OK_STATUSES = ("ok", "partial", "skipped_cap", "skipped_empty", "skipped_locked", "skipped_offline",
+               "not_built", "dry")
+# Any one reachable host means online. EOS_COMMS_CONNECTIVITY_HOSTS (host:port, comma separated) overrides.
+CONNECTIVITY_HOSTS = ("api.anthropic.com:443", "slack.com:443", "chatgpt.com:443")
+CONNECT_TIMEOUT_SECONDS = 5.0
+PRE_BATCH_JOBS = ("sync", "triage", "card_research", "batch_notify")
+Online = Callable[[], bool]
 
 
 class SystemClock:
@@ -33,6 +42,24 @@ class SystemClock:
 
     def mono(self) -> float:
         return time.monotonic()
+
+    def sleep(self, seconds: float) -> None:
+        time.sleep(seconds)
+
+
+def default_online(environ: Mapping[str, str]) -> bool:
+    """True when a TCP connection to any connectivity host succeeds."""
+    raw = environ.get("EOS_COMMS_CONNECTIVITY_HOSTS")
+    hosts = [h.strip() for h in raw.split(",") if h.strip()] if raw else list(CONNECTIVITY_HOSTS)
+    for item in hosts:
+        host, _, port = item.rpartition(":")
+        try:
+            sock = socket.create_connection((host, int(port)), timeout=CONNECT_TIMEOUT_SECONDS)
+        except (OSError, ValueError):
+            continue
+        sock.close()
+        return True
+    return False
 
 
 @dataclass
@@ -155,7 +182,8 @@ def _context(profile: str, job: JobConfig, cfg: CommsConfig, now: datetime,
     return {
         "profile": profile, "job": job.name, "self_channel": cfg.self_channel,
         "post": job.post, "kb_write": job.kb_write,
-        "sources": {n: {"watch": list(s.watch), "direct_messages": s.direct_messages, "mode": s.mode}
+        "sources": {n: {"watch": [w.as_context() for w in s.watch], "direct_messages": s.direct_messages,
+                        "mode": s.mode}
                     for n, s in cfg.sources.items()},
         "never_store": list(cfg.filters.never_store),
         "filter_terms": {k: list(v) for k, v in cfg.filters.terms.items()},
@@ -202,6 +230,27 @@ def _record_batch(conn: sqlite3.Connection, cfg: CommsConfig, batch: tuple[str |
         record_notification(conn, "batch", card_ids, cfg.self_channel, text, now=now)
 
 
+def sync_coverage(conn: sqlite3.Connection, cfg: CommsConfig, run_id: int, started: datetime) -> str | None:
+    """None when the run read every watched conversation, else what it skipped and why.
+
+    A conversation counts as read when its cursor was saved during this run. Reasons come from
+    `comms_sync_skip` rows for this run id.
+    """
+    watch = [entry for source in cfg.sources.values() for entry in source.watch]
+    if not watch:
+        return None
+    read = {row[0] for row in conn.execute("SELECT id FROM conversations WHERE last_synced_at >= ?",
+                                           (iso(started),))}
+    reasons = {row[0]: row[1] for row in conn.execute(
+        "SELECT conversation_id, reason FROM sync_skips WHERE run_id = ? ORDER BY id", (run_id,))}
+    missed = [entry for entry in watch if entry.id not in read]
+    if not missed:
+        return None
+    parts = [f"{e.id}{f' ({e.name})' if e.name else ''}: {reasons.get(e.id, 'not read, no reason given')}"
+             for e in missed]
+    return f"read {len(watch) - len(missed)} of {len(watch)} watched; skipped " + "; ".join(parts)
+
+
 @dataclass
 class _Attempt:
     status: str
@@ -230,7 +279,9 @@ def _attempt(conn: sqlite3.Connection, cfg: CommsConfig, job: JobConfig, profile
     rate_limited = log.rate_limited and status != "ok"
     if rate_limited:
         notes.append("rate limited")
+    run_dir = Path(outcome.log_path).parent if log_ok else None
     violations = find_post_violations(log.tool_calls, job.post, allowed_targets(conn, cfg))
+    violations += find_file_writes(log.tool_calls, run_dir) if log_ok else []
     if violations:
         status = "violated"
         notes.extend(violations)
@@ -240,14 +291,24 @@ def _attempt(conn: sqlite3.Connection, cfg: CommsConfig, job: JobConfig, profile
     elif status == "ok" and wall - mono > SLEEP_DRIFT_SECONDS:
         status = "failed"
         notes.append("system slept during run")
+    if status == "ok" and job.name == "sync":
+        coverage = sync_coverage(conn, cfg, run_id, now)
+        if coverage is not None:
+            status = "partial"
+            notes.append(coverage)
     ledger.finish_run(conn, run_id, status, now=ended, exit_code=outcome.exit_code,
                       tokens_in=log.tokens_in, tokens_out=log.tokens_out,
-                      note="; ".join(notes) or None, agent_run_id=outcome.agent_run_id)
+                      note="; ".join(notes) or None, agent_run_id=outcome.agent_run_id,
+                      items_touched=items_touched(log.tool_calls))
     return _Attempt(status, rate_limited, run_id)
 
 
 def _run_agent(conn: sqlite3.Connection, cfg: CommsConfig, job: JobConfig, profile: str, now: datetime,
-               launcher: Launcher | None, clock: Any, environ: Mapping[str, str]) -> RunResult:
+               launcher: Launcher | None, clock: Any, environ: Mapping[str, str], online: Online) -> RunResult:
+    if not online():
+        # Not a failure: no harness is chosen, no cap is used and nothing is retried.
+        run_id = ledger.record_outcome(conn, job.name, "skipped_offline", now=now, note="no network connection")
+        return RunResult(job.name, "skipped_offline", "no network connection", [run_id])
     batch = _batch(conn, cfg, now) if job.name == "batch_notify" else None
     if batch is not None and batch[0] is None:
         run_id = ledger.record_outcome(conn, job.name, "skipped_empty", now=now, note="empty batch")
@@ -314,17 +375,42 @@ def _plan(conn: sqlite3.Connection, cfg: CommsConfig, job: JobConfig, profile: s
                                          skip_git_repo_check=(pick.agent == "codex"))
     plan.update(status="would_run", harness=pick.which, agent=pick.agent, model=pick.model, command=command)
     if job.name in ("sync", "light_check"):
-        plan["conversations"] = {n: {"watch": list(s.watch), "direct_messages": s.direct_messages,
+        plan["conversations"] = {n: {"watch": [w.as_context() for w in s.watch], "direct_messages": s.direct_messages,
                                      "mode": s.mode} for n, s in cfg.sources.items()}
     if batch is not None:
         plan["batch_text"], plan["card_ids"] = batch
     return RunResult(job.name, "dry", plan=plan)
 
 
+def pending_offline_batch(conn: sqlite3.Connection, cfg: CommsConfig, now: datetime) -> bool:
+    """True when the newest batch_notify row was skipped offline less than the catch-up window ago."""
+    row = conn.execute("SELECT status, started_at FROM runs WHERE job = 'batch_notify' "
+                       "ORDER BY id DESC LIMIT 1").fetchone()
+    if row is None or row["status"] != "skipped_offline" or not row["started_at"]:
+        return False
+    started = datetime.strptime(row["started_at"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+    return now - started < timedelta(hours=cfg.delivery.offline_catch_up_hours)
+
+
+def _catch_up_batch(conn: sqlite3.Connection, cfg: CommsConfig, profile: str, now: datetime,
+                    launcher: Launcher | None, clock: Any, environ: Mapping[str, str],
+                    online: Online) -> RunResult | None:
+    """Send a batch skipped offline on the next online check. An older one folds into the next batch."""
+    job = cfg.jobs.get("batch_notify")
+    if job is None or job.runner != "agent" or not pending_offline_batch(conn, cfg, now) or not online():
+        return None
+    with _job_lock(lock_path(conn, profile, job.name, environ)) as acquired:
+        if not acquired or not pending_offline_batch(conn, cfg, now):  # another job may have sent it
+            return None
+        return _run_agent(conn, cfg, job, profile, now, launcher, clock, environ, lambda: True)
+
+
 def run_job(profile: str, job_name: str, *, cfg: CommsConfig, conn: sqlite3.Connection, dry: bool = False,
             now: datetime | None = None, launcher: Launcher | None = None, clock: Any = None,
-            environ: Mapping[str, str] | None = None) -> RunResult:
+            environ: Mapping[str, str] | None = None, online: Online | None = None,
+            catch_up: bool = True) -> RunResult:
     env = os.environ if environ is None else environ
+    check = online or (lambda: default_online(env))
     job = cfg.jobs.get(job_name)
     if job is None:
         raise CommsError(f"jobs.{job_name}: job is not in the config", f"jobs.{job_name}")
@@ -340,4 +426,61 @@ def run_job(profile: str, job_name: str, *, cfg: CommsConfig, conn: sqlite3.Conn
         if job_name not in SLICE1_AGENT_JOBS:
             run_id = ledger.record_outcome(conn, job_name, "not_built", now=when, note="planned for slice 2")
             return RunResult(job_name, "not_built", "planned for slice 2", [run_id])
-        return _run_agent(conn, cfg, job, profile, when, launcher, clock or SystemClock(), env)
+        result = _run_agent(conn, cfg, job, profile, when, launcher, clock or SystemClock(), env, check)
+    if catch_up and job_name != "batch_notify" and result.status not in ("skipped_offline", "violated"):
+        late = _catch_up_batch(conn, cfg, profile, now or utc_now(), launcher, clock or SystemClock(), env, check)
+        if late is not None:
+            result.note = "; ".join(filter(None, [result.note, f"late batch: {late.status}"]))
+            result.run_ids.extend(late.run_ids)
+    return result
+
+
+def _next_batch_time(cfg: CommsConfig, started: datetime) -> datetime | None:
+    """The first batch time at or after `started`, if it is within the next hour."""
+    from zoneinfo import ZoneInfo
+
+    zone = ZoneInfo(cfg.delivery.timezone)
+    local = started.astimezone(zone)
+    for day in (local.date(), local.date() + timedelta(days=1)):
+        for item in sorted(cfg.delivery.batch_times):
+            hour, minute = (int(part) for part in item.split(":"))
+            moment = datetime(day.year, day.month, day.day, hour, minute, tzinfo=zone)
+            if moment >= local:
+                return moment if moment - local <= timedelta(hours=1) else None
+    return None
+
+
+def run_pre_batch(profile: str, *, cfg: CommsConfig, conn: sqlite3.Connection, now: datetime | None = None,
+                  launcher: Launcher | None = None, clock: Any = None, environ: Mapping[str, str] | None = None,
+                  online: Online | None = None) -> list[RunResult]:
+    """Run sync, triage and card_research in order, then batch_notify at the batch time.
+
+    Each step keeps its own lock and ledger row. A violation stops the sequence. A partial or
+    failed step does not: the batch still goes out with what is stored.
+    """
+    env = os.environ if environ is None else environ
+    timer = clock or SystemClock()
+    started, wall0 = now or utc_now(), timer.wall()
+    target = _next_batch_time(cfg, started)
+    results: list[RunResult] = []
+    with _job_lock(lock_path(conn, profile, "pre_batch", env)) as acquired:
+        if not acquired:
+            return [RunResult("pre_batch", "skipped_locked", "sequence is already running")]
+        for name in PRE_BATCH_JOBS:
+            if name not in cfg.jobs:
+                continue
+            if name == "batch_notify" and target is not None:
+                remaining = (target - started).total_seconds() - (timer.wall() - wall0)
+                if remaining > 0:
+                    getattr(timer, "sleep", time.sleep)(remaining)
+            try:
+                result = run_job(profile, name, cfg=cfg, conn=conn, now=now, launcher=launcher, clock=timer,
+                                 environ=env, online=online, catch_up=False)
+            except Exception as exc:  # noqa: BLE001 - one broken step must not cost the batch
+                note = f"step error: {exc}"
+                result = RunResult(name, "failed", note,
+                                   [ledger.record_outcome(conn, name, "failed", now=now or utc_now(), note=note)])
+            results.append(result)
+            if result.status == "violated":
+                break
+    return results

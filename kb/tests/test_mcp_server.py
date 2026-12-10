@@ -414,6 +414,7 @@ def test_tools_list_exposes_read_only_and_mutation_annotations(tmp_path: Path) -
     expected_mutable = {
         "comms_conversation_upsert",
         "comms_cursor_put",
+        "comms_sync_skip",
         "comms_thread_upsert",
         "comms_triage_put",
         "comms_card_put",

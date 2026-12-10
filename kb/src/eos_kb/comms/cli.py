@@ -13,7 +13,11 @@ from typing import Sequence
 from . import ledger, schedule, store
 from .config import CommsConfig, load_config
 from .errors import CommsError
-from .runner import run_job
+from .runner import RunResult, run_job, run_pre_batch
+
+PRE_BATCH = "pre_batch"
+# Statuses whose ledger note says what went wrong or what was skipped.
+_NOTE_STATUSES = ("partial", "failed", "violated", "timeout", "skipped_offline")
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -47,31 +51,45 @@ def _platform(value: str | None) -> str:
     return value or ("darwin" if sys.platform == "darwin" else "linux")
 
 
-def _run(args: argparse.Namespace, cfg: CommsConfig) -> int:
+def _results(args: argparse.Namespace, cfg: CommsConfig) -> list[RunResult]:
     conn = store.open_store(cfg.profile)
     try:
-        result = run_job(cfg.profile, args.job, cfg=cfg, conn=conn, dry=args.dry)
+        if args.job == PRE_BATCH and not args.dry:
+            return run_pre_batch(cfg.profile, cfg=cfg, conn=conn)
+        jobs = [j for j in ("sync", "triage", "card_research", "batch_notify") if j in cfg.jobs] \
+            if args.job == PRE_BATCH else [args.job]
+        return [run_job(cfg.profile, job, cfg=cfg, conn=conn, dry=args.dry) for job in jobs]
     finally:
         conn.close()
-    if result.plan is not None:
-        print(json.dumps(result.plan, indent=2))
-        return 0
-    print(f"{result.job}: {result.status}" + (f" ({result.note})" if result.note else ""))
-    return result.exit_code
 
 
-def _status(cfg: CommsConfig) -> int:
-    conn = store.open_store(cfg.profile)
+def _run(args: argparse.Namespace, cfg: CommsConfig) -> int:
+    code = 0
+    for result in _results(args, cfg):
+        if result.plan is not None:
+            print(json.dumps(result.plan, indent=2))
+            continue
+        print(f"{result.job}: {result.status}" + (f" ({result.note})" if result.note else ""))
+        code = max(code, result.exit_code)
+    return code
+
+
+def _status(cfg: CommsConfig, conn=None) -> int:
+    db = conn or store.open_store(cfg.profile)
     try:
         now = store.utc_now()
-        for row in ledger.last_runs(conn):
+        for row in ledger.last_runs(db):
             tokens = f" tokens {row['tokens_in']}/{row['tokens_out']}" if row["tokens_in"] is not None else ""
-            print(f"{row['job']}: {row['status']} at {row['started_at']} on {row['harness'] or '-'}{tokens}")
+            items = f" items {row['items_touched']}" if row["items_touched"] else ""
+            print(f"{row['job']}: {row['status']} at {row['started_at']} on {row['harness'] or '-'}{tokens}{items}")
+            if row["status"] in _NOTE_STATUSES and row["note"]:
+                print(f"  {row['note']}")
         for agent, cap in cfg.harness.daily_caps.items():
-            used = ledger.runs_today(conn, agent, cfg.delivery.timezone, now)
+            used = ledger.runs_today(db, agent, cfg.delivery.timezone, now)
             print(f"cap {agent}: {used}/{cap} today")
     finally:
-        conn.close()
+        if conn is None:
+            db.close()
     return 0
 
 

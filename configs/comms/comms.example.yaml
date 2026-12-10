@@ -10,7 +10,10 @@ self_channel: "C0TEST0001"         # the only place a scheduled job may post.
 sources:
   chat:
     kind: connector
-    watch: ["platform", "data", "infra"]     # allow list, never "everything"
+    watch:                         # allow list, never "everything". Jobs use the id; the
+      - { id: C0TEST0101, name: platform }   # name is only for people reading this file.
+      - { id: C0TEST0102, name: data }
+      - { id: C0TEST0103, name: infra }
     direct_messages: filtered      # none | filtered
     jev: never                     # allowed | never
   email:
@@ -37,6 +40,7 @@ delivery:
   batch_times: ["10:00", "14:00", "18:00"]
   timezone: "Asia/Kolkata"
   empty_batch: skip
+  offline_catch_up_hours: 3        # a batch skipped offline is sent late only within this window
 
 sitting:
   trigger_items: 20
@@ -53,7 +57,7 @@ shared:
 harness:
   primary:  { agent: claude, small: "small-model", mid: "mid-model", large: "large-model" }
   fallback: { agent: codex }
-  daily_caps: { claude: 200, codex: 20 }
+  daily_caps: { claude: 200, codex: 20 }   # required for every harness a job can run on
 
 jobs:
   sync:           { schedule: "before_batch", runner: agent, size: small, skill: comms-sync }

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
@@ -28,7 +28,7 @@ _CMD_START = r"(?:^|[\s;&|(`'\"])"
 _NETWORK_RE = re.compile(
     _CMD_START + r"(?:\S*/)?(?:curl|wget|nc|ssh|scp|sendmail|mail)\b|https?://|\bgit\b[^;&|\n]*\bpush\b"
     r"|chat\.postMessage")
-_GH_RE = re.compile(_CMD_START + r"(?:\S*/)?gh(?=\s)(?:\s+(\S+))?(?:\s+(\S+))?")
+_GH_RE = re.compile(_CMD_START + r"(?:\S*/)?[\"']?gh[\"']?(?=\s)(?:\s+(\S+))?(?:\s+(\S+))?")
 _GH_READ = {("pr", "view"), ("pr", "list"), ("pr", "diff"), ("pr", "checks"),
             ("issue", "view"), ("issue", "list")}
 _SHELL_JOIN = re.compile(r"[;&|`\n]|\$\(")
@@ -38,6 +38,8 @@ _SHELL_JOIN = re.compile(r"[;&|`\n]|\$\(")
 class ToolCall:
     name: str
     args: dict[str, Any] = field(default_factory=dict)
+    call_id: str = field(default="", compare=False)
+    failed: bool = field(default=False, compare=False)
 
 
 @dataclass(frozen=True)
@@ -59,6 +61,7 @@ def _dict(value: Any) -> dict[str, Any]:
 class _Collector:
     def __init__(self) -> None:
         self.calls: list[ToolCall] = []
+        self.failed_ids: set[str] = set()
         self.seen_items: set[str] = set()
         self.tokens_in: int | None = None
         self.tokens_out: int | None = None
@@ -70,7 +73,14 @@ class _Collector:
     def claude_assistant(self, event: dict[str, Any]) -> None:
         for block in _dict(event.get("message")).get("content") or []:
             if isinstance(block, dict) and block.get("type") == "tool_use":
-                self.calls.append(ToolCall(str(block.get("name", "")), _dict(block.get("input"))))
+                self.calls.append(ToolCall(str(block.get("name", "")), _dict(block.get("input")),
+                                           str(block.get("id") or "")))
+
+    def claude_user(self, event: dict[str, Any]) -> None:
+        content = _dict(event.get("message")).get("content")
+        for block in content if isinstance(content, list) else []:
+            if isinstance(block, dict) and block.get("type") == "tool_result" and block.get("is_error") is True:
+                self.failed_ids.add(str(block.get("tool_use_id") or ""))
 
     def claude_result(self, event: dict[str, Any]) -> None:
         usage = _dict(event.get("usage"))
@@ -83,18 +93,24 @@ class _Collector:
     def codex_item(self, event: dict[str, Any]) -> None:
         item = _dict(event.get("item"))
         kind = item.get("type")
-        if kind not in ("mcp_tool_call", "command_execution"):
-            return
         key = str(item.get("id") or "")
+        if key and item.get("status") == "failed":
+            self.failed_ids.add(key)
+        if kind not in ("mcp_tool_call", "command_execution", "file_change"):
+            return
         if key:
             if key in self.seen_items:
                 return
             self.seen_items.add(key)
         if kind == "mcp_tool_call":
             name = f"mcp__{item.get('server', '')}__{item.get('tool', '')}"
-            self.calls.append(ToolCall(name, _dict(item.get("arguments"))))
+            self.calls.append(ToolCall(name, _dict(item.get("arguments")), key))
+        elif kind == "file_change":
+            changes = item.get("changes") if isinstance(item.get("changes"), list) else []
+            paths = [str(_dict(c).get("path", "")) for c in changes]
+            self.calls.append(ToolCall("file_change", {"paths": paths}, key))
         else:
-            self.calls.append(ToolCall("command_execution", {"command": str(item.get("command", ""))}))
+            self.calls.append(ToolCall("command_execution", {"command": str(item.get("command", ""))}, key))
 
     def codex_turn(self, event: dict[str, Any]) -> None:
         usage = _dict(event.get("usage"))
@@ -111,6 +127,8 @@ class _Collector:
         kind = event.get("type")
         if kind == "assistant":
             self.claude_assistant(event)
+        elif kind == "user":
+            self.claude_user(event)
         elif kind == "result":
             self.claude_result(event)
         elif kind in ("item.started", "item.completed"):
@@ -145,7 +163,9 @@ def parse_log(path: Path) -> AgentLog:
     if collector.codex_usage:
         tokens_in = (tokens_in or 0) + collector.codex_in
         tokens_out = (tokens_out or 0) + collector.codex_out
-    return AgentLog(tuple(collector.calls), tokens_in, tokens_out, collector.rate_limited)
+    calls = tuple(replace(c, failed=True) if c.call_id and c.call_id in collector.failed_ids else c
+                  for c in collector.calls)
+    return AgentLog(calls, tokens_in, tokens_out, collector.rate_limited)
 
 
 def _words(name: str) -> list[str]:
