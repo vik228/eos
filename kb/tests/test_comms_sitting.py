@@ -83,6 +83,7 @@ def test_case_confirm_needs_shadow_row_and_skips_self_confirmed(env, conn, patte
     add_proposal(conn, "p-noshadow", "case-a")
     add_proposal(conn, "p-self", "case-b", shadow=True)
     conn.execute("INSERT INTO self_confirmations VALUES ('p-self', 'case-b', 'explicit', 'x', 0)")
+    shadow.grant(conn, "explicit", NOW)  # a self-confirmation only stands while its kind is granted
     add_proposal(conn, "p-closed", "case-c", state="promoted", shadow=True)
     add_proposal(conn, "p-ok", "case-d", shadow=False)
     sitting.prepare(conn, cfg, NOW)

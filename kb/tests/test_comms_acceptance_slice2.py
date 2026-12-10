@@ -93,3 +93,15 @@ def test_batch_adds_a_sitting_ready_line(env, conn):
     message, ids = batch_message(conn, config, now=NOW)
     assert message.splitlines()[-1] == "sitting ready: 1 items" and message.startswith("1 pending.")
     call(env, conn, "comms_notification_record", kind="batch", item_ids=ids, channel=config.self_channel, body=message)
+
+
+def test_guess_put_then_read_id_from_threads_then_score(env, conn, kb):
+    _decision_thread(env, conn, kb)
+    listed = call(env, conn, "comms_threads", state=None)["threads"]
+    unscored = [g for t in listed if t["id"] == "T1" for g in t["guesses"] if g["unscored"]]
+    assert len(unscored) == 1
+    out = call(env, conn, "comms_guess_score", guess_id=unscored[0]["id"], real_call="paired", verdict="match")
+    assert out["scored"] is True and out["score"] == "match"
+    again = [g for t in call(env, conn, "comms_threads")["threads"] if t["id"] == "T1" for g in t["guesses"]]
+    assert [g["score"] for g in again] == ["match"]
+    assert conn.execute("SELECT COUNT(*) FROM labels WHERE source = 'auto_score'").fetchone()[0] == 1

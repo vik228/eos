@@ -19,15 +19,35 @@ from .store import iso
 KINDS = ("batch", "urgent")
 
 
+def _norm(text: str) -> str:
+    return " ".join(text.split())
+
+
 def _guess_calls(conn: sqlite3.Connection) -> list[str]:
-    calls = {(r["predicted_call"] or "").strip() for r in conn.execute("SELECT predicted_call FROM guesses")}
+    calls = {_norm(r["predicted_call"] or "") for r in conn.execute("SELECT predicted_call FROM guesses")}
     return sorted((c for c in calls if c), key=len, reverse=True)
+
+
+def _call_pattern(call: str) -> re.Pattern[str]:
+    """Case-insensitive, whitespace-flexible match of a call, bounded by word boundaries on word edges."""
+    body = r"\s+".join(re.escape(part) for part in call.split())
+    head = r"\b" if re.match(r"\w", call) else ""
+    tail = r"\b" if re.search(r"\w$", call) else ""
+    return re.compile(head + body + tail, re.IGNORECASE)
+
+
+def guess_hit(conn: sqlite3.Connection, text: str) -> str | None:
+    """The first stored predicted_call found in text (case-insensitive, whitespace-normalised, whole words)."""
+    for call in _guess_calls(conn):
+        if _call_pattern(call).search(text or ""):
+            return call
+    return None
 
 
 def scrub_guesses(conn: sqlite3.Connection, text: str) -> str:
     """A guess never appears in a posted message: any stored guess text is replaced."""
     for call in _guess_calls(conn):
-        text = re.sub(re.escape(call), "[withheld]", text, flags=re.IGNORECASE)
+        text = _call_pattern(call).sub("[withheld]", text)
     return text
 
 
@@ -97,9 +117,8 @@ def comms_notification_record(profile: str, *, environ: Mapping[str, str] | None
     if channel != cfg.self_channel:
         raise CommsError("channel must be the self channel; nothing is ever posted anywhere else", "channel")
     with store(profile, environ, conn) as db:
-        for call in _guess_calls(db):
-            if call.lower() in body.lower():
-                raise CommsError("the body contains a stored guess; a guess never enters a posted message", "body")
+        if guess_hit(db, body):
+            raise CommsError("the body contains a stored guess; a guess never enters a posted message", "body")
         nid = record_notification(db, kind, ids, channel, body, now=moment(now))
     return {"text": f"Notification #{nid} recorded ({kind}, {len(ids)} item(s)).", "notification_id": nid}
 

@@ -46,7 +46,7 @@ def user_confirms(kb_root: Path, proposal_id: str, decision: str = "accepted", p
     """What the user does at a terminal with kb review and kb promote."""
     session = start_session(kb_root, cwd=kb_root, agent="user-terminal", profile="work")["session_id"]
     index_bundle(kb_root).connection.close()
-    review_proposal(kb_root, proposal_id, actor="Vikas", session_id=session, decision=decision)
+    review_proposal(kb_root, proposal_id, actor="Asha", session_id=session, decision=decision)
     if promote and decision == "accepted":
         promote_proposal(kb_root, proposal_id, session_id=session)
 

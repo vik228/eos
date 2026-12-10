@@ -13,7 +13,7 @@ import yaml
 from eos_kb.governance import GovernanceError, capture_proposal
 from eos_kb.sessions import end_session, start_session
 
-from .casefile import CaseFile, CaseFileError, new_subdecisions, parse_case
+from .casefile import CaseFile, CaseFileError, SubDecision, new_subdecisions, parse_case
 from .errors import CommsError
 from .filter import term_hit
 from .reindex import CASES_DIR, OPEN_STATES, case_kind_for, reindex
@@ -41,9 +41,10 @@ def _check_input(cfg: Any, case_markdown: str, summary: str, evidence: list[str]
 def _with_freshness(markdown: str, is_new_file: bool) -> str:
     """A new KB file needs a freshness mode to be promotable; a case is a point-in-time record: historical."""
     lines = markdown.splitlines()
-    if not is_new_file or any(line.startswith("freshness:") for line in lines[:lines.index("---", 1)]):
+    end = next((i for i in range(1, len(lines)) if lines[i].strip() == "---"), None)
+    if end is None or not is_new_file or any(line.startswith("freshness:") for line in lines[:end]):
         return markdown
-    lines.insert(lines.index("---", 1), "freshness: historical")
+    lines.insert(end, "freshness: historical")
     return "\n".join(lines) + "\n"
 
 
@@ -55,6 +56,32 @@ def _confirmed(kb_root: Path, case_id: str) -> CaseFile | None:
         return parse_case(path.read_text(encoding="utf-8"), expected_id=case_id)
     except CaseFileError as exc:
         raise CommsError(f"the existing case file is invalid, fix it first: {exc}", "case_markdown") from exc
+
+
+def _refuse_confirmed_rewrite(confirmed: CaseFile | None, case: CaseFile) -> None:
+    """A proposal may add rows, or fill an empty superseded_by with the id of a new row; nothing else."""
+    if confirmed is None:
+        return
+    mine = {row.seq: row for row in case.subdecisions}
+    known = {row.seq for row in confirmed.subdecisions}
+    for old in confirmed.subdecisions:
+        new = mine.get(old.seq)
+        if new is None:
+            raise CommsError(f"confirmed sub-decision row {old.seq} was removed; a proposal never deletes a "
+                             "confirmed row", "case_markdown")
+        if new == old:
+            continue
+        fills = (old.superseded_by is None and new.superseded_by is not None and new.superseded_by not in known
+                 and _same_but_link(old, new))
+        if not fills:
+            raise CommsError(f"confirmed sub-decision row {old.seq} was changed; only an empty superseded_by "
+                             "may be filled, with the id of a new row", "case_markdown")
+
+
+def _same_but_link(old: SubDecision, new: SubDecision) -> bool:
+    return old.superseded_by is None and new.superseded_by is not None and (
+        old.seq, old.date, old.question, old.options, old.call, old.kind, old.valid_from) == (
+        new.seq, new.date, new.question, new.options, new.call, new.kind, new.valid_from)
 
 
 def _refuse_second_open(conn: sqlite3.Connection, target: str) -> None:
@@ -111,6 +138,7 @@ def propose_case(conn: sqlite3.Connection, cfg: Any, profile: str, kb_root: Path
     case = parse_case(case_markdown)
     target = f"{CASES_DIR}/{case.case_id}.md"
     confirmed = _confirmed(kb_root, case.case_id)
+    _refuse_confirmed_rewrite(confirmed, case)
     added = new_subdecisions(confirmed, case)
     if not added:
         raise CommsError("the case adds no new sub-decision to the confirmed file", "case_markdown")

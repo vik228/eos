@@ -122,17 +122,34 @@ def revoke(conn: sqlite3.Connection, case_kind: str, now: datetime) -> int:
         raise CommsError(f"autonomy for {case_kind} is not granted", "case_kind")
     open_rows = conn.execute(
         "SELECT c.proposal_id, c.case_id FROM self_confirmations c JOIN case_proposals p "
-        f"ON p.proposal_id = c.proposal_id WHERE c.case_kind = ? AND p.state IN ({_OPEN_SQL})", (case_kind,)).fetchall()
+        f"ON p.proposal_id = c.proposal_id WHERE p.state IN ({_OPEN_SQL}) AND (c.case_kind = ? OR EXISTS ("
+        "SELECT 1 FROM json_each(CASE WHEN json_valid(p.new_kinds_json) THEN p.new_kinds_json ELSE '[]' END) j "
+        "WHERE j.value = ?))", (case_kind, case_kind)).fetchall()
     with conn:
         conn.execute("UPDATE autonomy_grants SET revoked_at = ? WHERE case_kind = ?", (at, case_kind))
         conn.execute("INSERT INTO autonomy_events(case_kind, action, at) VALUES (?, 'revoke', ?)", (case_kind, at))
-        for r in open_rows:
-            conn.execute("DELETE FROM self_confirmations WHERE proposal_id = ?", (r["proposal_id"],))
-            conn.execute("UPDATE case_index SET confirmation = 'unconfirmed' "
-                         "WHERE case_id = ? AND confirmation = 'self_confirmed'", (r["case_id"],))
-            conn.execute("UPDATE sitting_queue SET done_at = ?, outcome = 'resolved' WHERE done_at IS NULL "
-                         "AND kind = 'autonomy_sample' AND subject_id = ?", (at, r["proposal_id"]))
+        _drop_self_confirmations(conn, open_rows, at)
     return len(open_rows)
+
+
+def _drop_self_confirmations(conn: sqlite3.Connection, rows: list[sqlite3.Row], at: str) -> None:
+    for r in rows:
+        conn.execute("DELETE FROM self_confirmations WHERE proposal_id = ?", (r["proposal_id"],))
+        conn.execute("UPDATE case_index SET confirmation = 'unconfirmed' "
+                     "WHERE case_id = ? AND confirmation = 'self_confirmed'", (r["case_id"],))
+        conn.execute("UPDATE sitting_queue SET done_at = ?, outcome = 'resolved' WHERE done_at IS NULL "
+                     "AND kind = 'autonomy_sample' AND subject_id = ?", (at, r["proposal_id"]))
+
+
+def _drop_ungranted(conn: sqlite3.Connection, granted: set[str], now: datetime) -> None:
+    """Open self-confirmations whose proposal's new kinds are no longer all granted fall back to unconfirmed."""
+    stale = [r for r in conn.execute(
+        "SELECT c.proposal_id, c.case_id, p.new_kinds_json FROM self_confirmations c JOIN case_proposals p "
+        f"ON p.proposal_id = c.proposal_id WHERE p.state IN ({_OPEN_SQL})").fetchall()
+        if not (_new_kinds(r["new_kinds_json"]) and set(_new_kinds(r["new_kinds_json"])) <= granted)]
+    if stale:
+        with conn:
+            _drop_self_confirmations(conn, stale, _iso(now))
 
 
 def apply_autonomy(conn: sqlite3.Connection, now: datetime, rng: random.Random | None = None,
@@ -140,6 +157,7 @@ def apply_autonomy(conn: sqlite3.Connection, now: datetime, rng: random.Random |
     """Store-only self-confirmation for granted kinds. Writes nothing to the knowledge base."""
     rng = rng or random.Random()
     granted = {r["case_kind"] for r in conn.execute("SELECT case_kind FROM autonomy_grants WHERE revoked_at IS NULL")}
+    _drop_ungranted(conn, granted, now)
     if not granted:
         return {"self_confirmed": 0, "sampled": 0}
     rows = conn.execute(

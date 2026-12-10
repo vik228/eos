@@ -10,7 +10,7 @@ while IFS= read -r file; do
   [[ -f "$ROOT/$file" ]] && scan_files+=("$ROOT/$file")
 done < <(git -C "$ROOT" ls-files --cached --others --exclude-standard -- \
   configs/comms kb/src/eos_kb/comms kb/tests/fixtures/comms \
-  'kb/tests/test_comms_*.py' 'tests/test_comms_*.sh' 'docs/superpowers/specs/*comms*')
+  'kb/tests/test_comms_*.py' 'kb/tests/comms_*.py' 'tests/test_comms_*.sh' 'docs/superpowers/specs/*comms*')
 
 if [[ ${#scan_files[@]} -eq 0 ]]; then
   exit 0

@@ -64,13 +64,16 @@ def score_guess(conn: sqlite3.Connection, guess_id: int, real_call: str | None, 
         raise CommsError(f"guess {guess_id} is already scored; a score is never changed", "guess_id")
     at = iso(now)
     if verdict == "unclear":
-        queued = enqueue(conn, "guess_unclear", str(guess_id), 3, now,
-                         note=f"thread {guess['thread_id']}: the real call was not clearly a match or a contradiction")
+        with conn:
+            conn.execute("UPDATE guesses SET real_call = ? WHERE id = ?", (real_call, guess_id))
+        note = (f"thread {guess['thread_id']}: the real call was not clearly a match or a contradiction. "
+                f"Predicted call: {guess['predicted_call']}. Real call: {real_call or 'not recorded'}")
+        queued = enqueue(conn, "guess_unclear", str(guess_id), 3, now, note=note)
         return {"scored": False, "queued": queued,
                 "text": f"Guess #{guess_id} is unclear; it goes to the sitting for you to score."}
     source = "auto_score" if by == "auto" else "explicit"
     with conn:
-        conn.execute("UPDATE guesses SET real_call = ?, score = ?, scored_by = ?, scored_at = ? WHERE id = ?",
+        conn.execute("UPDATE guesses SET real_call = COALESCE(?, real_call), score = ?, scored_by = ?, scored_at = ? WHERE id = ?",
                      (real_call, verdict, by, at, guess_id))
         conn.execute("INSERT INTO labels(subject_kind, subject_id, kind, value, source, created_at) "
                      "VALUES ('guess', ?, 'score', ?, ?, ?)", (str(guess_id), verdict, source, at))

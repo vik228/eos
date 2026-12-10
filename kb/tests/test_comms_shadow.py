@@ -192,3 +192,30 @@ def test_not_dropped_without_disagreement_or_when_rate_holds(conn):
     shadow.sync_decisions(conn, NOW)
     e = shadow.report(conn)["kinds"]["explicit"]
     assert e["sample"]["disagree"] == 1 and e["dropped"] is False  # 1/2 is not below 1/2
+
+
+def test_revoking_any_kind_in_the_proposal_drops_its_self_confirmation(conn):
+    add_case(conn, "case-1", "unconfirmed")
+    add_proposal(conn, "p1", "case-1", kinds=("explicit", "delegated"), case_kind="delegated", shadow=True)
+    shadow.grant(conn, "explicit", NOW)
+    shadow.grant(conn, "delegated", NOW)
+    assert shadow.apply_autonomy(conn, NOW, random.Random(1))["self_confirmed"] == 1
+    assert shadow.revoke(conn, "explicit", NOW) == 1  # explicit is not the riskiest kind
+    assert rows(conn, "SELECT proposal_id FROM self_confirmations") == []
+    assert rows(conn, "SELECT confirmation FROM case_index") == [("unconfirmed",)]
+    assert rows(conn, "SELECT outcome FROM sitting_queue WHERE kind = 'autonomy_sample'") in ([], [("resolved",)])
+
+
+def test_apply_autonomy_drops_self_confirmation_when_new_kinds_leave_the_grants(conn):
+    add_case(conn, "case-1", "unconfirmed")
+    add_proposal(conn, "p1", "case-1", kinds=("explicit",), case_kind="explicit", shadow=True)
+    shadow.grant(conn, "explicit", NOW)
+    shadow.apply_autonomy(conn, NOW, random.Random(1))
+    conn.execute("UPDATE case_proposals SET new_kinds_json = '[\"explicit\", \"reversed\"]'")  # a reindex changed it
+    conn.commit()
+    shadow.apply_autonomy(conn, NOW, random.Random(1))
+    assert rows(conn, "SELECT proposal_id FROM self_confirmations") == []
+    assert rows(conn, "SELECT confirmation FROM case_index") == [("unconfirmed",)]
+    shadow.revoke(conn, "explicit", NOW)
+    shadow.apply_autonomy(conn, NOW, random.Random(1))  # no grants left: still nothing self-confirmed
+    assert rows(conn, "SELECT proposal_id FROM self_confirmations") == []

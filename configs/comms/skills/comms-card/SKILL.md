@@ -40,7 +40,7 @@ Researched by run: <run id>
 ## Steps
 1. Research within budget. Use filtered stored text only.
 2. Write the body in that format and call `comms_card_put` with thread_id, the run id from the run context, body_md and pointers.
-3. Predicted call. When triage already stored a guess for the thread (the `comms_threads` row or `comms_card`), show it exactly as `Predicted call (guess, not a decision): <call>`, then `Based on: <backing case ids>. Confidence <0..1>.` Add a `case:` pointer for each backing case. If there is no stored guess and at least one case backs a prediction, call `comms_guess_put` with predicted_call, backing_cases (existing case ids) and confidence. With no backing case, leave the Predicted call lines out.
+3. Predicted call. When triage already stored a guess for the thread (the `comms_threads` row or `comms_card`), show it exactly as `Predicted call (guess, not a decision): <call>`, then `Based on: <backing case ids>. Confidence <0..1>.` Add a `case:` pointer for each backing case. Read it from `comms_card` or `comms_threads` (the `guesses` list, with ids); if any guess exists for the thread, scored or not, do NOT call `comms_guess_put`. Triage writes the guess; the card only shows it. Only when there is no stored guess and at least one case backs a prediction, call `comms_guess_put` with predicted_call, backing_cases (existing case ids) and confidence. With no backing case, leave the Predicted call lines out.
 4. Label every unconfirmed backing case as `(unconfirmed - context only)` on the Based on line and lower the confidence. Unconfirmed cases never count as support on their own.
 5. If the thread is in a delegated area and stakes are high, name the area's owner on the card (a line `Owner: <name>`).
 

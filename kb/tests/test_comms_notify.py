@@ -93,3 +93,30 @@ def test_notification_record_refuses_other_channels(env, conn):
 def test_notification_record_validates(env, conn, bad):
     with pytest.raises(CommsError):
         call(env, conn, "comms_notification_record", **bad)
+
+
+def _guess(conn, call_text):
+    conn.execute("INSERT INTO threads(id, state) VALUES ('TG', 'open_ask') ON CONFLICT DO NOTHING")
+    conn.execute("INSERT INTO guesses(thread_id, predicted_call, backing_cases_json, confidence) VALUES ('TG', ?, '[]', 0.5)",
+                 (call_text,))
+    conn.commit()
+
+
+def test_guess_hit_is_word_bounded_case_and_whitespace_insensitive(conn):
+    from eos_kb.comms.notify import guess_hit, scrub_guesses
+
+    _guess(conn, "no")
+    _guess(conn, "Ship it now")
+    assert guess_hit(conn, "status unknown, see yesterday") is None
+    assert scrub_guesses(conn, "status unknown") == "status unknown"
+    assert guess_hit(conn, "The answer is NO.") == "no"
+    assert guess_hit(conn, "please ship\nit   now") == "Ship it now"
+    assert scrub_guesses(conn, "please ship\nit   now ok") == "please [withheld] ok"
+
+
+def test_notification_record_refuses_guess_variants_but_not_lookalikes(env, conn):
+    _guess(conn, "yes")
+    with pytest.raises(CommsError) as exc:
+        call(env, conn, "comms_notification_record", kind="batch", item_ids=["1"], channel="self-dm", body="Yes\n")
+    assert exc.value.key == "body"
+    call(env, conn, "comms_notification_record", kind="batch", item_ids=["1"], channel="self-dm", body="yesterday")

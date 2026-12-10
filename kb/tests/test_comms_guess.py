@@ -108,3 +108,14 @@ def test_consistency_baseline_from_superseded_confirmed_rows(conn):
     out = guesses.guess_report(conn)
     assert out["consistency"] == {"consistent": 1, "total": 2}
     assert "your own consistency 1/2" in out["text"]
+
+
+def test_unclear_keeps_the_real_call_and_shows_both_calls_in_the_note(seeded):
+    gid = add_guess(seeded)
+    guesses.score_guess(seeded, gid, "hold the release", "unclear", "auto", NOW)
+    g = guess(seeded, gid)
+    assert g["real_call"] == "hold the release" and g["score"] is None
+    note = seeded.execute("SELECT note FROM sitting_queue").fetchone()[0]
+    assert "ship it" in note and "hold the release" in note
+    guesses.score_guess(seeded, gid, None, "match", "user", NOW)
+    assert guess(seeded, gid)["real_call"] == "hold the release"  # the user's answer keeps it

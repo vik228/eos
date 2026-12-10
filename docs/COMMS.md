@@ -218,8 +218,20 @@ confirmed for patterns or the shared layer.
 - Terminal only: `eos-comms reindex`, `eos-comms autonomy [grant|revoke <kind>]`.
 - Skill: `comms-case-extract`; `comms-triage`, `comms-card` and `comms-notify`
   are updated.
-- `install` does not schedule `case_extract` or `sitting_prep` yet; run them with
-  `eos-comms run <job>`.
+- `install` schedules both: an unattended daily `case_extract` (proposals only, it
+  never promotes; you review and promote at a terminal) and an hourly
+  `sitting_prep` (`schedule.RUNNABLE_JOBS` includes both). You can still run
+  either by hand with `eos-comms run <job>`.
+- Automatic guess scoring: `comms_threads` and `comms_card` return each thread's
+  guesses (id, predicted call, backing cases, confidence, score, scored_by;
+  unscored ones are flagged). When `comms-sync` sees your own reply in a thread
+  with an unscored guess, it calls `comms_guess_score`: `match` or `contradict`
+  only when the reply clearly matches or contradicts the prediction, otherwise
+  `unclear`, which goes to your sitting. The score is an `auto_score` label and
+  is never changed once set. `comms-card` shows the stored guess and never
+  re-puts one; `comms-triage` writes it.
+- `comms_label` and `comms_sitting_answer` are chat-only. A scheduled job that
+  calls either is marked `violated`.
 
 ## Rules the code enforces
 

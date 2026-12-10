@@ -22,7 +22,7 @@ from .config import BUILT_AGENT_JOBS, BUILT_CODE_JOBS, CommsConfig, JobConfig
 from .errors import CommsError
 from .expiry import expire_text
 from .launch import LaunchOutcome, LaunchRequest, Launcher, make_default_launcher
-from .run_checks import find_file_writes, find_governance_violations, items_touched
+from .run_checks import find_file_writes, find_governance_violations, find_guess_leaks, items_touched
 from .store import iso, store_path, utc_now
 
 SLEEP_DRIFT_SECONDS = 120
@@ -342,6 +342,7 @@ def _attempt(conn: sqlite3.Connection, cfg: CommsConfig, job: JobConfig, profile
     violations = find_post_violations(log.tool_calls, job.post, allowed_targets(conn, cfg))
     violations += find_file_writes(log.tool_calls, run_dir) if log_ok else []
     violations += find_governance_violations(log.tool_calls, job.kb_write)
+    violations += find_guess_leaks(conn, log.tool_calls)
     if violations:
         status = "violated"
         notes.extend(violations)

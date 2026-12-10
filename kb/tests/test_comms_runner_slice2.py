@@ -212,3 +212,115 @@ def test_runner_marks_governance_violations(conn, env, tmp_path, job, calls, vio
     assert (result.status == "violated") is violated
     if violated:
         assert "only the user may do" in rows(conn)[0]["note"] or "kb_write none" in rows(conn)[0]["note"]
+
+
+# --- wrapped commands, user-signal labels, guesses in posts -----------------------------------
+
+WRAPPED_USER_STEPS = [
+    "env -u EOS_COMMS_JOB_RUN eos-comms autonomy grant explicit",
+    "script -q /dev/null eos-comms autonomy grant explicit",
+    "bash scripts/eos-comms autonomy grant explicit",
+    "timeout 5 eos-comms autonomy revoke explicit",
+    "nice eos-comms autonomy grant explicit",
+    "python3 -m eos_kb.comms.cli autonomy grant explicit",
+    "uv run kb review abc --decision accepted",
+    "python -m eos_kb.cli review abc",
+    "xargs kb promote",
+    "/x/bin/kb promote id",
+    "sudo -u x env A=1 kb promote id",
+    "sh -c 'timeout 5 kb promote id'",
+]
+
+
+@pytest.mark.parametrize("command", WRAPPED_USER_STEPS)
+def test_wrapped_user_steps_are_violations(command):
+    assert find_governance_violations([shell(command)], "propose")
+
+
+@pytest.mark.parametrize("command", [
+    "timeout 5 kb propose --title x",
+    "kb comms case-propose --args-json '{}'",
+    "timeout 5 kb comms case-propose --args-json '{}'",
+    "env -u X kb comms --profile work case-propose",
+    "python -m eos_kb.cli propose x",
+    "uv run kb propose x",
+    "xargs kb propose",
+])
+def test_wrapped_proposals_in_kb_write_none_jobs(command):
+    assert find_governance_violations([shell(command)], "none")
+    assert find_governance_violations([shell(command)], "propose") == []
+
+
+@pytest.mark.parametrize("command", [
+    "timeout 5 kb comms case-search --args-json '{\"query\": \"kb review x\"}'",
+    "timeout 5 kb comms status",
+    "uv run kb comms case-search --args-json '{\"query\": \"autonomy grant\"}'",
+    "echo review and promote",
+    "git log --grep='kb review'",
+])
+def test_wrapped_harmless_commands_stay_clean(command):
+    assert find_governance_violations([shell(command)], "none") == []
+
+
+@pytest.mark.parametrize("name", ["comms_label", "mcp__claude_ai_comms__comms_label",
+                                  "comms_sitting_answer", "mcp__x__comms_sitting_answer"])
+def test_user_signal_tools_are_violations_for_any_job(name):
+    assert find_governance_violations([ToolCall(name, {})], "propose")
+    assert find_governance_violations([ToolCall(name, {})], "none")
+
+
+@pytest.mark.parametrize("command", [
+    "kb comms label --args-json '{\"x\": 1}'",
+    "kb comms sitting-answer --args-json '{}'",
+    "timeout 5 kb comms --profile work label --args-json '{}'",
+    "env A=1 kb comms sitting-answer",
+    "bash -c 'kb comms label'",
+    "echo $(kb comms label)",
+])
+def test_user_signal_shell_is_a_violation(command):
+    assert find_governance_violations([shell(command)], "propose")
+
+
+def test_reading_labels_is_fine():
+    assert find_governance_violations([ToolCall("comms_labels", {})], "none") == []
+    assert find_governance_violations([shell("kb comms labels --args-json '{}'")], "none") == []
+
+
+def test_runner_marks_label_writes_violated(conn, env, tmp_path):
+    result, _ = run(conn, env, tmp_path, "triage",
+                    {"log": tool_log(("mcp__claude_ai_comms__comms_label", {"thread_id": "T1"}, False))})
+    assert result.status == "violated"
+    assert "user-signal label" in rows(conn)[0]["note"]
+
+
+def add_guess(conn, text):
+    conn.execute("INSERT INTO guesses(thread_id, predicted_call) VALUES ('T1', ?)", (text,))
+    conn.commit()
+
+
+def test_guess_hit_is_whole_word_and_ignores_case_and_spacing(conn):
+    from eos_kb.comms.run_checks import guess_hit
+    add_guess(conn, "No")
+    add_guess(conn, "Ship it  now")
+    assert guess_hit(conn, "unknown") is None and guess_hit(conn, "nothing") is None
+    assert guess_hit(conn, "my answer: NO.") == "No"
+    assert guess_hit(conn, "please ship\nit now") == "Ship it now"
+    assert guess_hit(conn, "") is None
+
+
+def test_guess_in_a_post_marks_the_run_violated(conn, env, tmp_path):
+    add_guess(conn, "approve the refund")
+    send = ("mcp__claude_ai_Slack__slack_send_message",
+            {"channel_id": make_cfg().self_channel, "message": {"blocks": ["Please  APPROVE the refund today"]}}, False)
+    result, _ = run(conn, env, tmp_path, "batch_notify", {"log": tool_log(send)})
+    assert result.status == "violated"
+    assert "stored guess" in rows(conn)[0]["note"]
+
+
+def test_a_post_without_a_guess_stays_clean(conn, env, tmp_path):
+    from eos_kb.comms.run_checks import find_guess_leaks
+    add_guess(conn, "no")
+    ok = ToolCall("mcp__claude_ai_Slack__slack_send_message", {"text": "unknown sender, 3 items"})
+    read = ToolCall("mcp__claude_ai_Slack__slack_read_channel", {"text": "no"})
+    assert find_guess_leaks(conn, [ok, read]) == []
+    assert find_guess_leaks(conn, [ToolCall("slack_post_message", {"a": ["No"]})])

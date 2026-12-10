@@ -213,3 +213,22 @@ def test_new_kb_comms_verbs_work_through_the_cli(env, kb, monkeypatch, capsys):
     assert run("shadow-report")[0] == 0
     assert run("sitting-answer", item_id=99, value="match")[0] == ExitCode.VALIDATION
     assert run("sitting")[0] == 0
+
+
+def test_stored_guess_is_shown_with_its_id_and_auto_scored(env, conn, kb):
+    indexed(conn, kb)
+    gid = _guess(env, conn, ["migration-ordering"])
+    call(env, conn, "comms_card_put", thread_id="T1", run_id=1, body_md="[decisions] T1")
+    card_id = conn.execute("SELECT id FROM cards").fetchone()[0]
+    threads = call(env, conn, "comms_threads")
+    guess = threads["threads"][0]["guesses"][0]
+    assert guess["id"] == gid and guess["unscored"] is True and guess["score"] is None
+    assert guess["backing_cases"] == ["migration-ordering"] and guess["confidence"] == 0.7
+    assert f"guess #{gid} (guess, not a decision)" in threads["text"]
+    shown = call(env, conn, "comms_card", id=card_id)
+    assert shown["guesses"][0]["id"] == gid and "guess, not a decision" in shown["text"]
+    call(env, conn, "comms_guess_score", guess_id=gid, real_call="paired", verdict="match")
+    label = conn.execute("SELECT * FROM labels WHERE subject_kind = 'guess'").fetchone()
+    assert (label["subject_id"], label["kind"], label["source"]) == (str(gid), "score", "auto_score")
+    after = call(env, conn, "comms_threads")["threads"][0]["guesses"][0]
+    assert after["score"] == "match" and after["scored_by"] == "auto" and after["unscored"] is False

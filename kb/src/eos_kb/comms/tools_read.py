@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import sqlite3
 from datetime import datetime
 from typing import Any, Mapping
@@ -13,6 +14,24 @@ from .errors import CommsError
 from .lanes import LANES, STATES
 from .pending import item_line, ranked_by_lane
 from .store import iso
+
+
+def _guesses_for(db: sqlite3.Connection, thread_ids: list[str]) -> dict[str, list[dict[str, Any]]]:
+    """Each thread's stored guesses, oldest first. A guess is a prediction, never a decision."""
+    out: dict[str, list[dict[str, Any]]] = {t: [] for t in thread_ids}
+    for t in thread_ids:
+        for g in db.execute("SELECT * FROM guesses WHERE thread_id = ? ORDER BY id", (t,)):
+            out[t].append({"id": g["id"], "predicted_call": g["predicted_call"],
+                           "backing_cases": json.loads(g["backing_cases_json"] or "[]"),
+                           "confidence": g["confidence"], "score": g["score"], "scored_by": g["scored_by"],
+                           "unscored": g["score"] is None})
+    return out
+
+
+def _guess_lines(guesses: list[dict[str, Any]]) -> list[str]:
+    return [f"  guess #{g['id']} (guess, not a decision): {g['predicted_call']} - backing "
+            f"{', '.join(g['backing_cases']) or 'none'}, confidence {g['confidence']}, "
+            + ("UNSCORED" if g["unscored"] else f"scored {g['score']} by {g['scored_by']}") for g in guesses]
 
 
 def comms_pending(profile: str, *, environ: Mapping[str, str] | None = None,
@@ -42,12 +61,14 @@ def comms_card(profile: str, *, environ: Mapping[str, str] | None = None,
             "SELECT c.*, t.permalink, t.lane, t.state, t.title, t.author, t.conflicts_with, r.agent_run_id "
             "FROM cards c LEFT JOIN threads t ON t.id = c.thread_id "
             "LEFT JOIN runs r ON r.id = c.run_id WHERE c.id = ?", (card_id,)).fetchone()
-    if row is None:
-        raise CommsError(f"unknown card: {card_id}", "id")
-    card = dict(row)
+        if row is None:
+            raise CommsError(f"unknown card: {card_id}", "id")
+        card = dict(row)
+        guess_list = _guesses_for(db, [card["thread_id"]])[card["thread_id"]]
     meta = (f"Card #{card_id} - thread {card['thread_id']} - status {card['status']} - "
             f"run {card['run_id']}" + (f" - agent run {card['agent_run_id']}" if card["agent_run_id"] else ""))
-    return {"text": f"{meta}\n\n{card['body_md'] or '(card text expired)'}", "card": card,
+    text = "\n".join([meta, "", card["body_md"] or "(card text expired)", *_guess_lines(guess_list)])
+    return {"text": text, "card": card, "guesses": guess_list,
             "run_id": card["run_id"], "agent_run_id": card["agent_run_id"]}
 
 
@@ -113,11 +134,14 @@ def comms_threads(profile: str, *, environ: Mapping[str, str] | None = None,
         rows = [dict(r) for r in db.execute(
             f"SELECT * FROM threads WHERE {' AND '.join(where)} ORDER BY COALESCE(created_at, last_activity_at), id LIMIT ?",
             (*params, limit))]
+        by_thread = _guesses_for(db, [r["id"] for r in rows])
     blocks = []
     for r in rows:
+        r["guesses"] = by_thread[r["id"]]
         head = (f"- {r['id']} [{r['state']}/{r['lane'] or 'no lane'}] {r['title'] or ''} "
                 f"({r['author'] or 'unknown'}) conversation {r['conversation_id']} {r['permalink']}")
         blocks.append(head + (f"\n  text: {r['text']}" if r["text"] else "\n  text: (none stored)"))
+        blocks.extend(_guess_lines(r["guesses"]))
     return {"text": "\n".join([f"{len(rows)} threads.", *blocks]), "threads": rows}
 
 

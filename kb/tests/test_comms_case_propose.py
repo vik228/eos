@@ -111,3 +111,43 @@ def test_rejected_proposal_stays_unconfirmed_in_the_record(conn, cfg, kb):
     assert conn.execute("SELECT COUNT(*) FROM case_index WHERE case_id = ?", (CASE,)).fetchone()[0] == 0
     assert conn.execute("SELECT user_decision FROM shadow").fetchone()[0] == "rejected"
     run(conn, cfg, kb)  # a rejected proposal no longer blocks a new one
+
+
+def _migration_text(kb, row3=None, row4=None, sup3=None):
+    text = (kb / "projects/comms/cases/migration-ordering.md").read_text()
+    if row3:
+        text = text.replace("scope_clarified", row3)
+    if sup3:
+        text = text.replace("| 2026-05-20 | |", f"| 2026-05-20 | {sup3} |")
+    if row4:
+        text = text.replace("\n\n## Quotes", f"\n{row4}\n\n## Quotes")
+    return text
+
+
+ROW4 = "| 4 | 2026-07-01 | Who reviews paired migrations? | a / b | Asha | explicit | 2026-07-01 | |"
+
+
+def test_refuses_to_rewrite_a_confirmed_row(conn, cfg, kb):
+    with pytest.raises(CommsError) as exc:
+        run(conn, cfg, kb, text=_migration_text(kb, row3="reversed", row4=ROW4))
+    assert exc.value.key == "case_markdown" and "row 3" in str(exc.value)
+    assert conn.execute("SELECT COUNT(*) FROM case_proposals").fetchone()[0] == 0
+
+
+def test_refuses_to_remove_a_confirmed_row(conn, cfg, kb):
+    text = _migration_text(kb, row4=ROW4)
+    text = "\n".join(line for line in text.splitlines() if not line.startswith("| 2 |"))
+    with pytest.raises(CommsError) as exc:
+        run(conn, cfg, kb, text=text)
+    assert exc.value.key == "case_markdown" and "row 2" in str(exc.value)
+
+
+def test_allows_filling_superseded_by_with_a_new_row(conn, cfg, kb):
+    out = run(conn, cfg, kb, text=_migration_text(kb, row4=ROW4, sup3="4"))
+    assert out["case_kind"] == "explicit"
+
+
+def test_closing_frontmatter_line_with_trailing_spaces(conn, cfg, kb):
+    text = case_text(CASE, title="Hotfix review").replace("freshness: historical\n---\n", "---  \n", 1)
+    out = run(conn, cfg, kb, text=text)
+    assert "freshness: historical" in load_proposal(kb, out["proposal_id"]).result_content
