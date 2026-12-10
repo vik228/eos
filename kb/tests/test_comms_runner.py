@@ -23,8 +23,11 @@ SELF = "C0TEST0001"
 OTHER = "C0TEST0009"
 
 
-def make_cfg(**caps: int):
+def make_cfg(watch: bool = False, **caps: int):
+    """The example config. Without watch, sync has no watch list, so coverage never makes it partial."""
     data = yaml.safe_load((REPO / "configs" / "comms" / "comms.example.yaml").read_text())
+    if not watch:
+        data["sources"]["chat"]["watch"] = []
     if caps:
         data["harness"]["daily_caps"] = caps
     return parse_config(data, profile="work")
@@ -45,6 +48,12 @@ def conn(db: Path):
 @pytest.fixture()
 def env(tmp_path: Path) -> dict[str, str]:
     return {"EOS_ROOT": str(REPO), "HOME": str(tmp_path / "home")}
+
+
+@pytest.fixture(autouse=True)
+def assume_online(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Tests never open a network connection; offline behaviour has its own tests."""
+    monkeypatch.setattr(runner, "default_online", lambda environ: True)
 
 
 @pytest.fixture(autouse=True)
@@ -141,7 +150,7 @@ def test_ok_run_writes_ledger_row_with_tokens_and_prompt(conn, env, tmp_path):
     assert "# comms-sync" in request.prompt
     context = json.loads(request.prompt.split("```json\n")[1].split("\n```")[0])
     assert context["comms_run_id"] == row["id"] and context["self_channel"] == SELF
-    assert context["post"] == "none" and context["sources"]["chat"]["watch"] == ["platform", "data", "infra"]
+    assert context["post"] == "none" and context["sources"]["chat"]["watch"] == []
     assert context["delivery_timezone"] == "Asia/Kolkata" and context["now"] == "2026-12-10T12:00:00Z"
 
 
@@ -357,11 +366,11 @@ def test_two_different_jobs_write_the_store_at_once(db, env, tmp_path):
 
 
 def test_dry_run_launches_nothing_and_writes_no_row(conn, env, tmp_path):
-    result, fake = run(conn, env, tmp_path, "sync", dry=True)
+    result, fake = run(conn, env, tmp_path, "sync", dry=True, cfg=make_cfg(watch=True))
     assert not fake.requests and rows(conn) == []
     plan = result.plan
     assert plan["agent"] == "claude" and plan["model"] == "small-model" and plan["status"] == "would_run"
-    assert plan["conversations"]["chat"]["watch"] == ["platform", "data", "infra"]
+    assert plan["conversations"]["chat"]["watch"][0] == {"id": "C0TEST0101", "name": "platform"}
     assert "-p" in plan["command"] and not any(len(part) > 200 for part in plan["command"])
 
 

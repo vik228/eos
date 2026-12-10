@@ -49,6 +49,10 @@ COMMS_TOOL_DEFINITIONS: list[dict[str, Any]] = [
           ("id", "source", "name", "kind"), write=True),
     _tool("comms_cursor_put", "Save the sync cursor of one conversation.",
           {"conversation_id": _S, "cursor": _S}, ("conversation_id", "cursor"), write=True),
+    _tool("comms_sync_skip", "Record why a sync run did not read a watched conversation, for example "
+          "channel_not_found, not_a_member or read_failed. Use the run id from the run context.",
+          {"run_id": {"type": ["integer", "string"]}, "conversation_id": _S, "reason": _S},
+          ("run_id", "conversation_id", "reason"), write=True),
     _tool("comms_thread_upsert", "Save a thread from tagged message parts. The sensitivity filter runs here; "
           "raw text is never stored. user_reply (optional) only updates the ask state and is not stored.",
           {"id": _S, "conversation_id": _S, "root_ts": _S, "permalink": _S, "parts": _PARTS, "state": _STATE,

@@ -73,6 +73,27 @@ def comms_cursor_put(profile: str, *, environ: Mapping[str, str] | None = None,
     return {"text": f"Cursor saved for {cid}.", "conversation_id": cid}
 
 
+SKIP_REASON_MAX = 200
+
+
+def comms_sync_skip(profile: str, *, environ: Mapping[str, str] | None = None,
+                    conn: sqlite3.Connection | None = None, now: datetime | None = None,
+                    run_id: Any = None, conversation_id: str = "", reason: str = "") -> dict[str, Any]:
+    """Record why a sync run did not read a watched conversation (for example channel_not_found)."""
+    cid, why = text_arg(conversation_id, "conversation_id"), text_arg(reason, "reason")
+    run = int_arg(int(run_id) if isinstance(run_id, str) and run_id.strip().isdigit() else run_id,
+                  "run_id", minimum=1)
+    if len(why) > SKIP_REASON_MAX:
+        raise CommsError(f"reason must be at most {SKIP_REASON_MAX} characters", "reason")
+    hit = term_hit(why, config(profile, environ).filters)
+    if hit is not None:
+        raise CommsError(f"reason contains a {hit} term; give a short technical reason", "reason")
+    with store(profile, environ, conn) as db, db:
+        db.execute("INSERT INTO sync_skips(run_id, conversation_id, reason, created_at) VALUES (?,?,?,?)",
+                   (run, cid, why, iso(moment(now))))
+    return {"text": f"Skip recorded for {cid}: {why}.", "conversation_id": cid, "run_id": run}
+
+
 def _is_self_channel(db: sqlite3.Connection, cid: str, self_channel: str) -> bool:
     row = db.execute("SELECT watch_state FROM conversations WHERE id = ?", (cid,)).fetchone()
     return cid == _self_id(self_channel) or (row is not None and row["watch_state"] == "excluded")

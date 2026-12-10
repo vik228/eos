@@ -13,8 +13,11 @@ You never post anywhere. No messages, no reactions, no replies. Never reply, rea
 ## Tools
 Use the comms_* MCP tools. If the MCP is not connected, use `kb comms <verb> --json`. Never open the SQLite file.
 
+## Files
+Message text leaves you only through the comms tools, after their filter. Never write message text, digests or notes to a file, and never use the shell or a script to process message text. The only file you may write is the handoff file in your run directory. The runner checks this after the run: a file written anywhere else marks the run `violated`.
+
 ## Inputs
-The run context gives the profile, the watch list, whether filtered DMs are on, the self channel id, the never_store categories and each conversation's cursor (`comms_conversations`).
+The run context gives the profile, the watch list, whether filtered DMs are on, the self channel id, the never_store categories, the run id (`comms_run_id`) and each conversation's cursor (`comms_conversations`). Each watch entry has an `id` and, for people, a `name`. The id is the conversation id: read it directly by id. Never search for a conversation by name.
 
 ## What to read
 - Only conversations in the watch list, plus DMs when direct messages are `filtered`.
@@ -22,14 +25,14 @@ The run context gives the profile, the watch list, whether filtered DMs are on, 
 - Email sources in `trigger_only` mode only point to the real item. Save a pointer thread to the real item, not the email body.
 
 ## Steps
-1. Call `comms_conversations`. For each allowed conversation, call `comms_conversation_upsert`. Also upsert the self channel's conversation row once, so its id is known; then skip it. Always upsert a conversation before saving any of its threads.
-2. Read messages after its cursor.
+1. Call `comms_conversations`. For each allowed conversation, call `comms_conversation_upsert` with the watch entry's id. Also upsert the self channel's conversation row once, so its id is known; then skip it. Always upsert a conversation before saving any of its threads.
+2. Read messages after its cursor, in small pages (a small `limit`, then the next page). If a result is too large, read a smaller page; never save it to a file. If a watched conversation cannot be read (not found, not a member, read failed), call `comms_sync_skip` with the run id, its id and a short technical reason such as `channel_not_found`, `not_a_member` or `read_failed`, then move on.
 3. For each message, split it into parts. Tag each part with one never_store category, or `unsure` when you cannot tell where to cut. Leave a part untagged when it is fine to store.
    - Availability facts ("X is away tomorrow") are `leave`.
    - Opinions about a named person's performance are `performance_of_person`.
    - Example: "I am on leave tomorrow, family function. Please look at PR 42, the migration order looks wrong." becomes part 1 `leave`, part 2 `family`, part 3 untagged: "Please look at PR 42, the migration order looks wrong."
 4. Call `comms_thread_upsert` with id, conversation_id, root_ts, permalink, the tagged parts, state, author, title, last_activity_at. The title is a short neutral work summary with no sensitive content (no leave, pay, health, family, performance or finance details); a title that hits the filter is dropped. Pass parts only. Never pass raw text to any tool or write it anywhere else.
-5. Right after each conversation, call `comms_cursor_put` once with its newest cursor. Do not wait until the end.
+5. Right after each conversation, call `comms_cursor_put` once with its newest cursor, even when nothing was new (pass the same cursor). Do not wait until the end. The runner counts a watched conversation as read only when its cursor was saved in this run; any other one makes the run `partial`.
 
 ## Thread states
 - `open_ask`: someone waits on the user.
@@ -38,4 +41,4 @@ The run context gives the profile, the watch list, whether filtered DMs are on, 
 - A short "checking" or "looking" reply from the user keeps an ask open. "done" or "approved" closes it.
 
 ## Limits
-Finish within the run timeout. If a conversation fails, move on; the saved cursors keep progress. Report the number of threads touched.
+Finish within the run timeout. If a conversation fails, record it with `comms_sync_skip` and move on; the saved cursors keep progress. Report the number of threads touched.

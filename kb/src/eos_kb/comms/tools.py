@@ -15,14 +15,15 @@ from .notify import comms_batch_preview, comms_notification_record, comms_urgent
 from .tools_read import (comms_card, comms_conversations, comms_labels, comms_pending, comms_sitting,
                          comms_status, comms_threads)
 from .tools_write import (comms_card_put, comms_conversation_upsert, comms_cursor_put, comms_draft_record,
-                          comms_guess_put, comms_label, comms_resolve, comms_thread_upsert, comms_triage_put)
+                          comms_guess_put, comms_label, comms_resolve, comms_sync_skip, comms_thread_upsert,
+                          comms_triage_put)
 
 READ_TOOLS: tuple[str, ...] = ("comms_pending", "comms_card", "comms_sitting", "comms_status", "comms_threads",
                                "comms_conversations", "comms_labels", "comms_batch_preview", "comms_urgent_preview")
 TOOL_FUNCTIONS: dict[str, Callable[..., dict[str, Any]]] = {
     fn.__name__: fn for fn in (
         comms_pending, comms_card, comms_sitting, comms_status, comms_threads, comms_conversations,
-        comms_labels, comms_batch_preview, comms_urgent_preview, comms_conversation_upsert, comms_cursor_put, comms_thread_upsert,
+        comms_labels, comms_batch_preview, comms_urgent_preview, comms_conversation_upsert, comms_cursor_put, comms_sync_skip, comms_thread_upsert,
         comms_triage_put, comms_card_put, comms_guess_put, comms_label, comms_draft_record, comms_resolve,
         comms_notification_record)
 }

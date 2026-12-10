@@ -358,3 +358,23 @@ def test_urgent_preview(env, conn):
     assert out["thread_ids"] == ["T1"] and "T1: Urgent: Thread T1" in out["text"]
     call(env, conn, "comms_notification_record", kind="urgent", item_ids=["T1"], channel="self-dm", body="x")
     assert call(env, conn, "comms_urgent_preview")["thread_ids"] == []
+
+
+def test_sync_skip_records_why_a_watched_conversation_was_not_read(env, conn):
+    out = call(env, conn, "comms_sync_skip", run_id=7, conversation_id="C0TEST0102", reason="channel_not_found")
+    assert out["conversation_id"] == "C0TEST0102"
+    row = conn.execute("SELECT run_id, conversation_id, reason FROM sync_skips").fetchone()
+    assert tuple(row) == (7, "C0TEST0102", "channel_not_found")
+    with pytest.raises(CommsError) as exc:
+        call(env, conn, "comms_sync_skip", run_id=7, conversation_id="C0TEST0102", reason="x" * 201)
+    assert exc.value.key == "reason"
+    with pytest.raises(CommsError) as exc:
+        call(env, conn, "comms_sync_skip", run_id=0, conversation_id="C0TEST0102", reason="x")
+    assert exc.value.key == "run_id"
+
+
+def test_sync_skip_reason_with_configured_term_is_refused(env, conn):
+    word = add_term(env)
+    with pytest.raises(CommsError) as exc:
+        call(env, conn, "comms_sync_skip", run_id=7, conversation_id="C0TEST0102", reason=f"{word} thread")
+    assert exc.value.key == "reason" and word not in str(exc.value)

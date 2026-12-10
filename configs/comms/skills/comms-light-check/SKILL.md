@@ -13,6 +13,9 @@ You may post at most one short urgent message, and only to the self channel name
 ## Tools
 Use the comms_* MCP tools. If the MCP is not connected, use `kb comms <verb> --json`. Never open the SQLite file.
 
+## Files
+Message text leaves you only through the comms tools, after their filter. Never write message text, digests or notes to a file, and never use the shell or a script to process message text. The only file you may write is the handoff file in your run directory. The runner checks this after the run: a file written anywhere else marks the run `violated`.
+
 ## Inputs
 The run context gives the profile, the self channel, the never_store categories and the watch list. Read only direct mentions of the user and DMs (when DMs are `filtered`). Skip the self channel.
 

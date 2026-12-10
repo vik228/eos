@@ -28,6 +28,7 @@ VERBS: Final[dict[str, str]] = {
     "guess-put": "comms_guess_put",
     "conversation-upsert": "comms_conversation_upsert",
     "cursor-put": "comms_cursor_put",
+    "sync-skip": "comms_sync_skip",
     "batch-preview": "comms_batch_preview",
     "urgent-preview": "comms_urgent_preview",
     "notification-record": "comms_notification_record",

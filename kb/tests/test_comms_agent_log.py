@@ -134,3 +134,12 @@ def test_chat_post_message_in_shell_is_violation_even_for_self():
     for command in ("curl -X POST https://slack.com/api/chat.postMessage", "python -c \"x.chat.postMessage()\""):
         assert find_post_violations([ToolCall("Bash", {"command": command})], "self_channel_only", ALLOWED)
         assert find_post_violations([ToolCall("command_execution", {"command": command})], "self_channel_only", ALLOWED)
+
+
+@pytest.mark.parametrize("command", ['"gh" pr merge 7', "'gh' pr comment 7 -b x", '/usr/bin/"gh" api -X POST x'])
+def test_quoted_gh_write_is_a_violation(command):
+    assert find_post_violations([ToolCall("Bash", {"command": command})], "none", {SELF})
+
+
+def test_quoted_gh_read_is_not_a_violation():
+    assert not find_post_violations([ToolCall("Bash", {"command": '"gh" pr view 7'})], "none", {SELF})

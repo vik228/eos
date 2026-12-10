@@ -5,11 +5,18 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+import pytest
+
 from eos_kb.comms import runner
 from eos_kb.comms.config import load_config
 from eos_kb.comms.launch import LaunchOutcome, LaunchRequest
 
 from comms_support import NOW, PROFILE, call, conn, env, seed_thread  # noqa: F401
+
+
+@pytest.fixture(autouse=True)
+def assume_online(monkeypatch):
+    monkeypatch.setattr(runner, "default_online", lambda environ: True)
 
 
 class _Clock:

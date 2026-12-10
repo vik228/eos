@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- Comms runner follow-ups: schedule files carry the install shell's `PATH` and
+  `HOME`; a `sync` that skips watched conversations is `partial` with the
+  skipped ids and reasons (new `comms_sync_skip` tool, schema 3), shown by
+  `eos-comms status`; `items_touched` counts saved threads; a file written
+  outside the run directory marks the run `violated`; every harness a job can
+  run on needs a daily cap; offline runs are `skipped_offline` and a skipped
+  batch is sent late within `delivery.offline_catch_up_hours`; the pre-batch
+  jobs run as one ordered `pre_batch` sequence; watch entries take ids with
+  readable names; quoted `gh` writes are caught.
 - Added the Comms KB, slice 1 (`docs/COMMS.md`): `comms.yaml` loader and
   validation, a per-profile SQLite store with forward-only migrations and
   backup, the `comms_*` MCP tools and `kb comms <verb>`, the `eos-comms`
