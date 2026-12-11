@@ -239,7 +239,10 @@ confirmed for patterns or the shared layer.
 
 - Scheduled jobs post only to `self_channel`. After every agent run the runner
   reads the run's tool calls; a post anywhere else, or any post from a job
-  whose rule is `post: none`, marks the run `violated`.
+  whose rule is `post: none`, marks the run `violated`. The closed
+  read-only KB connector tools (definition has `readOnlyHint` true and
+  `openWorldHint` false, such as `eos_rules`) count as reads, but only on a server the job keeps that is not a
+  source server.
 - Message text is stored only after the sensitivity filter. Unsure means the
   whole message is dropped. `threads.filtered_parts` counts the cuts.
 - Free text goes through the filter too. A thread `title` that hits a configured

@@ -529,3 +529,9 @@ def test_stale_running_rows_are_failed_on_next_run(conn, env, tmp_path):
     status = {r["id"]: (r["status"], r["note"]) for r in rows(conn)}
     assert status[old] == ("failed", "stale running row")
     assert status[fresh][0] == "running" and status[other][0] == "running"
+
+
+def test_kb_read_tool_without_a_verb_is_not_a_violation(conn, env, tmp_path):
+    log = claude_log(("mcp__claude_ai_comms__eos_rules", {}), ("mcp__claude_ai_comms__kb_brief", {}))
+    result, _ = run(conn, env, tmp_path, "light_check", {"log": log})
+    assert result.status == "ok"
