@@ -8,6 +8,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
+from .read_tools import is_kb_read_call
 from .shell_text import data_view
 
 _RATE_LIMIT_RE = re.compile(r"rate[ _-]?limit|\b429\b|usage[ _-]?limit", re.IGNORECASE)
@@ -234,8 +235,15 @@ def _write_allowed(call: ToolCall, verb: str | None, post_rule: str, allowed: se
     return bool(targets) and all(t is not None and t in allowed for t in targets)
 
 
-def find_post_violations(tool_calls: Any, post_rule: str, allowed_targets: set[str]) -> list[str]:
-    """Describe every tool call that is not a read, a comms tool or an allowed send (fail closed)."""
+def find_post_violations(tool_calls: Any, post_rule: str, allowed_targets: set[str], *,
+                         job_servers: tuple[str, ...] | None = (),
+                         source_servers: tuple[str, ...] = ()) -> list[str]:
+    """Describe every tool call that is not a read, a comms tool or an allowed send (fail closed).
+
+    A read-only KB connector tool (per its definition) is a read when its server is not a source server
+    and, if `job_servers` lists any, is one of them. The default `job_servers=()` allows no server, so
+    callers that pass nothing get no KB read exemption; `None` means the job keeps all servers.
+    """
     allowed = {t.strip().lstrip("#") for t in allowed_targets}
     found: list[str] = []
     for call in tool_calls:
@@ -248,6 +256,8 @@ def find_post_violations(tool_calls: Any, post_rule: str, allowed_targets: set[s
             continue
         words = _words(call.name)
         if words and words[0] == "comms":
+            continue
+        if is_kb_read_call(call.name, job_servers, source_servers):
             continue
         verb = _verb(call.name)
         if verb in READ_VERBS:

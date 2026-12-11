@@ -339,7 +339,9 @@ def _attempt(conn: sqlite3.Connection, cfg: CommsConfig, job: JobConfig, profile
         notes.append("rate limited")
     run_dir = Path(outcome.log_path).parent if log_ok else None
     missing = harness.missing_tools(log, cfg.required_tools(job)) if log_ok else []
-    violations = find_post_violations(log.tool_calls, job.post, allowed_targets(conn, cfg))
+    source_servers = tuple(src.server for src in cfg.sources.values() if src.server)
+    violations = find_post_violations(log.tool_calls, job.post, allowed_targets(conn, cfg),
+                                      job_servers=job.mcp_servers, source_servers=source_servers)
     violations += find_file_writes(log.tool_calls, run_dir) if log_ok else []
     violations += find_governance_violations(log.tool_calls, job.kb_write)
     violations += find_guess_leaks(conn, log.tool_calls)

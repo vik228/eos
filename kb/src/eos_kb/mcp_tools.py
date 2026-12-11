@@ -623,6 +623,12 @@ _READ_ONLY_POLL: dict[str, bool] = {
     "idempotentHint": False,
     "openWorldHint": False,
 }
+_READ_ONLY_OPEN_WORLD: dict[str, bool] = {
+    "readOnlyHint": True,
+    "destructiveHint": False,
+    "idempotentHint": False,
+    "openWorldHint": True,
+}
 _WRITE_LOCAL: dict[str, bool] = {
     "readOnlyHint": False,
     "destructiveHint": False,
@@ -668,7 +674,7 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
     },
     {
         "name": "kb_context",
-        "annotations": _READ_ONLY_IDEMPOTENT,
+        "annotations": _READ_ONLY_OPEN_WORLD,
         "description": (
             "Retrieve budgeted, ranked context cards from the EOS knowledge base for a topic or question. "
             "Use this first when grounding a discussion in existing KB knowledge."
