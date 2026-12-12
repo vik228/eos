@@ -32,7 +32,7 @@ def test_grammar_is_wired():
     assert COMMAND_OWNERSHIP["comms"] == "Comms"
     assert set(NESTED_COMMANDS["comms"]) == set(VERBS)
     assert set(VERBS.values()) <= set(TOOL_FUNCTIONS)
-    assert len(VERBS) == 30
+    assert len(VERBS) == 31
 
 
 def test_profile_is_required_unless_env_is_set(capsys, monkeypatch):
@@ -51,7 +51,8 @@ def test_writes_and_reads_through_args_json(capsys):
     assert run(capsys, "triage-put", "--profile", "work", "--args-json",
                json.dumps({"thread_id": TID, "lane": "asks"}))[0] == 0
     code, out = run(capsys, "card-put", "--profile", "work", "--args-json",
-                    json.dumps({"thread_id": TID, "run_id": 3, "body_md": "[asks] PR 42", "live_state": "state not checked"}))
+                    json.dumps({"thread_id": TID, "run_id": 3, "body_md": "[asks] PR 42", "live_state": "state not checked",
+                                "title": "Review PR 42", "action": "Review PR 42", "reads": [TID]}))
     card_id = out["data"]["card_id"]
     code, out = run(capsys, "pending", "--profile", "work", "--lane", "asks")
     assert out["data"]["lanes"]["asks"][0]["card_id"] == card_id

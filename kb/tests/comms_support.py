@@ -36,7 +36,21 @@ def conn(env):
     db.close()
 
 
+def card_defaults(conn, args):
+    """Fill the card fields every card needs, so tests that are not about them stay short."""
+    tid = args.get("thread_id")
+    row = conn.execute("SELECT state, lane, title FROM threads WHERE id = ?", (tid,)).fetchone() if isinstance(tid, str) else None
+    waiting = row is not None and (row["state"] == "waiting_on_other" or row["lane"] == "waiting")
+    old = row["title"] if row is not None else None
+    args.setdefault("title", old if old and ":" not in old else "Review the open change request")
+    args.setdefault("action", "nothing now, waiting on Asha" if waiting else "Review the change request")
+    args.setdefault("reads", [tid])
+    return args
+
+
 def call(env, conn, tool, /, now=NOW, **args):
+    if tool == "comms_card_put":
+        args = card_defaults(conn, args)
     return TOOL_FUNCTIONS[tool](PROFILE, environ=env, conn=conn, now=now, **args)
 
 

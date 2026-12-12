@@ -23,9 +23,15 @@ def expire_text(conn: sqlite3.Connection, *, now: datetime | None = None,
             "AND text_expires_at IS NOT NULL AND text_expires_at <= ?", (iso(at),))]
         for tid in expired:
             conn.execute("UPDATE threads SET text = NULL, title = NULL WHERE id = ?", (tid,))
+        due = "(SELECT id FROM threads WHERE text_expires_at IS NOT NULL AND text_expires_at <= ?)"
         conn.execute(
-            "UPDATE cards SET body_md = NULL WHERE body_md IS NOT NULL AND thread_id IN "
-            "(SELECT id FROM threads WHERE text_expires_at IS NOT NULL AND text_expires_at <= ?)", (iso(at),))
+            "UPDATE cards SET body_md = NULL WHERE body_md IS NOT NULL AND thread_id IN " + due, (iso(at),))
+        conn.execute("UPDATE cards SET title = NULL, action = NULL, remark = NULL WHERE thread_id IN " + due,
+                     (iso(at),))
+        conn.execute("UPDATE threads SET waiting_trigger = NULL WHERE text_expires_at IS NOT NULL "
+                     "AND text_expires_at <= ?", (iso(at),))
+        conn.execute("UPDATE thread_links SET key = NULL WHERE key IS NOT NULL AND (thread_id IN " + due
+                     + " OR other_id IN " + due + ")", (iso(at), iso(at)))
         conn.execute("UPDATE notifications SET body = NULL WHERE body IS NOT NULL AND sent_at <= ?",
                      (iso(at - timedelta(days=window_days)),))
     return len(expired)

@@ -11,7 +11,9 @@ from .lanes import LANES, rank
 _SQL = """
 SELECT c.id AS card_id, t.id AS thread_id, t.lane, t.title, t.author, t.permalink, t.state,
        t.blocked, t.author_rank, t.conflicts_with, t.stakes_level, t.stakes_reason, t.urgent,
-       t.created_at, t.last_activity_at
+       t.created_at, t.last_activity_at, t.conversation_id, c.title AS card_title, c.action, c.remark,
+       (SELECT name FROM conversations WHERE id = t.conversation_id) AS conversation_name,
+       (SELECT COUNT(*) FROM threads s WHERE s.matter_id = t.id) AS linked_count
 FROM threads t JOIN cards c ON c.id = (
     SELECT MAX(id) FROM cards WHERE thread_id = t.id AND status = 'open')
 WHERE t.lane IS NOT NULL AND t.state != 'closed' AND t.resolved_at IS NULL
@@ -37,10 +39,14 @@ def age_text(since: str | None, now: datetime) -> str:
 
 
 def item_line(row: dict[str, Any], now: datetime, *, ids: bool = False) -> str:
-    label = row["title"] or row["thread_id"]
+    label = (row.get("card_title") or row["title"]
+             or f"untitled thread in {row.get('conversation_name') or row.get('conversation_id') or 'unknown'}")
+    action = f" - do: {row['action']}" if row.get("action") else ""
+    linked = f" (+{row['linked_count']} linked)" if row.get("linked_count") else ""
     who = row["author"] or "unknown"
     age = age_text(row["created_at"] or row["last_activity_at"], now)
     prefix = f"#{row['card_id']} " if ids else ""
     conflict = row.get("conflicts_with")
     tail = f" - conflicts with {conflict}" if ids and row["lane"] == "decisions" and conflict else ""
-    return f"- {prefix}[{row['lane']}] {label} ({who}, {age}){tail}"
+    line = f"- {prefix}[{row['lane']}] {label}{action} ({who}, {age}){linked}{tail}"
+    return f"{line}\n  Remark: {row['remark']}" if ids and row.get("remark") else line

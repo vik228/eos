@@ -12,6 +12,7 @@ from . import sitting
 from .argcheck import bool_arg, choice_arg, config, int_arg, moment, store
 from .errors import CommsError
 from .lanes import LANES, STATES
+from .links import HIDDEN_SECONDARY_SQL, links_for
 from .pending import item_line, ranked_by_lane
 from .shared_due import match_due
 from .store import iso
@@ -66,10 +67,11 @@ def comms_card(profile: str, *, environ: Mapping[str, str] | None = None,
             raise CommsError(f"unknown card: {card_id}", "id")
         card = dict(row)
         guess_list = _guesses_for(db, [card["thread_id"]])[card["thread_id"]]
+        card["links"] = links_for(db, card["thread_id"])
     meta = (f"Card #{card_id} - thread {card['thread_id']} - status {card['status']} - "
             f"run {card['run_id']}" + (f" - agent run {card['agent_run_id']}" if card["agent_run_id"] else ""))
     text = "\n".join([meta, "", card["body_md"] or "(card text expired)", *_guess_lines(guess_list)])
-    return {"text": text, "card": card, "guesses": guess_list,
+    return {"text": text, "card": card, "guesses": guess_list, "links": card["links"],
             "run_id": card["run_id"], "agent_run_id": card["agent_run_id"]}
 
 
@@ -134,17 +136,25 @@ def comms_threads(profile: str, *, environ: Mapping[str, str] | None = None,
         where.append("triaged_at IS NULL")
     if needs_card:
         where.append("lane IS NOT NULL AND state NOT IN ('closed', 'answered', 'info') AND resolved_at IS NULL AND NOT EXISTS "
-                     "(SELECT 1 FROM cards c WHERE c.thread_id = threads.id AND c.status = 'open')")
+                     "(SELECT 1 FROM cards c WHERE c.thread_id = threads.id AND c.status = 'open') "
+                     f"AND NOT {HIDDEN_SECONDARY_SQL}")
     with store(profile, environ, conn) as db:
         rows = [dict(r) for r in db.execute(
             f"SELECT * FROM threads WHERE {' AND '.join(where)} ORDER BY COALESCE(created_at, last_activity_at), id LIMIT ?",
             (*params, limit))]
         by_thread = _guesses_for(db, [r["id"] for r in rows])
+        for r in rows:
+            r["links"] = links_for(db, r["id"])
     blocks = []
     for r in rows:
         r["guesses"] = by_thread[r["id"]]
         head = (f"- {r['id']} [{r['state']}/{r['lane'] or 'no lane'}] {r['title'] or ''} "
                 f"({r['author'] or 'unknown'}) conversation {r['conversation_id']} {r['permalink']}")
+        if r["matter_id"]:
+            head += f" [part of the matter of {r['matter_id']}]"
+        if r["waiting_trigger"]:
+            head += f" [waiting trigger: {r['waiting_trigger']}]"
+        head += "".join(f" [{k['kind']}: {k['other_id']}]" for k in r["links"])
         blocks.append(head + (f"\n  text: {r['text']}" if r["text"] else "\n  text: (none stored)"))
         blocks.extend(_guess_lines(r["guesses"]))
     return {"text": "\n".join([f"{len(rows)} threads.", *blocks]), "threads": rows}

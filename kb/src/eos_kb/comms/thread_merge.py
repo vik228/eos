@@ -119,6 +119,9 @@ def _final_row(key: str, rows: list[sqlite3.Row], cols: list[str], open_ids: set
         out[col] = src[col] if src else None
         if col == "text":
             out["text_expires_at"] = src["text_expires_at"] if src else None
+    for col in ("matter_id", "waiting_trigger"):  # columns added after migration 6: carry them when present
+        if col in cols:
+            out[col] = state_row[col] if state_row[col] is not None else next(iter(_vals(by_age, col)), None)
     out["author"] = next(iter(_vals(rows, "author")), None)
     out["created_at"] = min(_vals(rows, "created_at"), default=None)
     out["last_activity_at"] = max(last_act, default=None)
@@ -207,15 +210,8 @@ def _fix_cards(conn: sqlite3.Connection, thread_id: str) -> None:
         conn.execute("UPDATE cards SET status = 'merged', merged_into = ? WHERE id = ?", (into, cid))
 
 
-def merge_threads(conn: sqlite3.Connection, now: str) -> dict[str, int]:
-    """Merge duplicate thread rows and fix open cards. Idempotent. Runs inside the caller's transaction."""
-    cols = [r[1] for r in conn.execute("PRAGMA table_info(threads)")]
-    groups: dict[str, list[sqlite3.Row]] = {}
-    for row in _rows(conn, "SELECT * FROM threads ORDER BY id"):
-        key = thread_key(row)
-        if key is not None:
-            groups.setdefault(key, []).append(row)
-    todo = {k: rows for k, rows in groups.items() if len(rows) > 1 or rows[0]["id"] != k}
+def _merge_groups(conn: sqlite3.Connection, todo: dict[str, list[sqlite3.Row]], cols: list[str],
+                  now: str) -> dict[str, dict[str, Any]]:
     open_ids = {r[0] for r in conn.execute("SELECT DISTINCT thread_id FROM cards WHERE status = 'open'")}
     built = {k: _final_row(k, rows, cols, open_ids) for k, rows in todo.items()}
     finals = {k: v[0] for k, v in built.items()}
@@ -243,6 +239,19 @@ def merge_threads(conn: sqlite3.Connection, now: str) -> dict[str, int]:
         "SELECT thread_id FROM cards WHERE status = 'open' GROUP BY thread_id HAVING COUNT(*) > 1").fetchall()]
     for tid in list(finals) + [t for t in crowded if t not in finals]:
         _fix_cards(conn, tid)
+    return finals
+
+
+def merge_threads(conn: sqlite3.Connection, now: str) -> dict[str, int]:
+    """Merge duplicate thread rows and fix open cards. Idempotent. Runs inside the caller's transaction."""
+    cols = [r[1] for r in conn.execute("PRAGMA table_info(threads)")]
+    groups: dict[str, list[sqlite3.Row]] = {}
+    for row in _rows(conn, "SELECT * FROM threads ORDER BY id"):
+        key = thread_key(row)
+        if key is not None:
+            groups.setdefault(key, []).append(row)
+    todo = {k: rows for k, rows in groups.items() if len(rows) > 1 or rows[0]["id"] != k}
+    _merge_groups(conn, todo, cols, now)
     return {"groups_merged": len(todo), "rows_removed": sum(len(r) for r in todo.values()) - len(todo)}
 
 
@@ -258,3 +267,59 @@ def merge_report(conn: sqlite3.Connection) -> dict[str, Any]:
     cards = [dict(r) for r in _rows(
         conn, "SELECT id, thread_id, merged_into FROM cards WHERE status = 'merged' ORDER BY id")]
     return {"aliases": aliases, "merged_cards": cards}
+
+
+def _repoint_links(conn: sqlite3.Connection, orphan_id: str, parent_id: str) -> None:
+    if conn.execute("SELECT 1 FROM sqlite_master WHERE name = 'thread_links'").fetchone() is None:
+        return
+    rows = conn.execute("SELECT id, thread_id, other_id, kind FROM thread_links WHERE thread_id = ? OR other_id = ?",
+                        (orphan_id, orphan_id)).fetchall()
+    for lid, a, b, kind in rows:
+        if kind == "same_matter" and a == orphan_id:  # the orphan was a secondary: the parent is not one, so drop
+            conn.execute("DELETE FROM thread_links WHERE id = ?", (lid,))
+            continue
+        a, b = (parent_id if a == orphan_id else a), (parent_id if b == orphan_id else b)
+        if kind == "maybe_same" and a > b:
+            a, b = b, a
+        dup = conn.execute(
+            "SELECT 1 FROM thread_links WHERE id != ? AND ((thread_id = ? AND other_id = ?) "
+            "OR (? = 'maybe_same' AND kind = 'maybe_same' AND thread_id = ? AND other_id = ?))",
+            (lid, a, b, kind, b, a)).fetchone()
+        if a == b or dup:
+            conn.execute("DELETE FROM thread_links WHERE id = ?", (lid,))
+        else:
+            conn.execute("UPDATE thread_links SET thread_id = ?, other_id = ? WHERE id = ?", (a, b, lid))
+
+
+def fold_orphan(conn: sqlite3.Connection, orphan_id: str, parent_id: str, now: str) -> bool:
+    """Fold the thread stored under a reply ts into its real parent thread. Runs in the caller's transaction.
+
+    Same machinery as migration 6 (alias row, open card closed as merged, text and state merged). A closed
+    parent stays closed: the reopen guard of the next upsert is not bypassed by the merge. Returns False
+    when no orphan row exists.
+    """
+    if orphan_id == parent_id or conn.execute("SELECT 1 FROM threads WHERE id = ?", (orphan_id,)).fetchone() is None:
+        return False
+    cols = [r[1] for r in conn.execute("PRAGMA table_info(threads)")]
+    rows = _rows(conn, "SELECT * FROM threads WHERE id IN (?, ?)", (orphan_id, parent_id))
+    parent = next((r for r in rows if r["id"] == parent_id), None)
+    parent_closed = parent is not None and (parent["state"] == "closed" or parent["resolved_at"] is not None)
+    parent_open = None if parent is None else conn.execute(
+        "SELECT MAX(id) FROM cards WHERE thread_id = ? AND status = 'open'", (parent_id,)).fetchone()[0]
+    into = parent_open or conn.execute("SELECT MAX(id) FROM cards WHERE thread_id = ? AND status = 'resolved'",
+                                       (parent_id,)).fetchone()[0]
+    if parent_open is not None or parent_closed:  # one open card per thread: close the orphan's, never delete it
+        conn.execute("UPDATE cards SET status = 'merged', merged_into = ? WHERE thread_id = ? AND status = 'open'",
+                     (into, orphan_id))
+    _merge_groups(conn, {parent_id: rows}, cols, now)
+    if "matter_id" in cols:  # the parent keeps its own matter; the orphan's is never copied
+        own = parent["matter_id"] if parent is not None else None
+        conn.execute("UPDATE threads SET matter_id=? WHERE id=?", (None if own in (orphan_id, parent_id) else own,
+                                                                  parent_id))
+        conn.execute("UPDATE threads SET matter_id=? WHERE matter_id=? AND id != ?", (parent_id, orphan_id, parent_id))
+    _repoint_links(conn, orphan_id, parent_id)
+    if parent_closed and parent is not None:
+        conn.execute("UPDATE threads SET state=?, lane=?, resolved_at=?, resolution=?, last_activity_at=? "
+                     "WHERE id = ?", (parent["state"], parent["lane"], parent["resolved_at"], parent["resolution"],
+                                      parent["last_activity_at"], parent_id))
+    return True

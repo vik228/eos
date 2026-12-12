@@ -423,6 +423,7 @@ def test_tools_list_exposes_read_only_and_mutation_annotations(tmp_path: Path) -
         "comms_thread_upsert",
         "comms_triage_put",
         "comms_card_put",
+        "comms_link_put",
         "comms_guess_put",
         "comms_label",
         "comms_draft_record",

@@ -153,3 +153,14 @@ def test_sync_reread_limits_default_and_validation():
         fails(mutate(lambda d, k=key: d.update({"sync": {k: 0}})), f"sync.{key}")
         fails(mutate(lambda d, k=key: d.update({"sync": {k: True}})), f"sync.{key}")
     fails(mutate(lambda d: d.update({"sync": {"reread_max": 5}})), "sync.reread_max")
+
+
+def test_card_read_limits_default_and_validation():
+    card = parse_config(base()).card
+    assert (card.read_max_threads, card.read_max_messages) == (4, 200)
+    card = parse_config(mutate(lambda d: d.update({"card": {"read_max_threads": 6, "read_max_messages": 50}}))).card
+    assert (card.read_max_threads, card.read_max_messages) == (6, 50)
+    for key, bad in (("read_max_threads", 0), ("read_max_threads", 21), ("read_max_messages", 1001),
+                     ("read_max_messages", True), ("read_max_threads", "4")):
+        fails(mutate(lambda d, k=key, b=bad: d.update({"card": {k: b}})), f"card.{key}")
+    fails(mutate(lambda d: d.update({"card": {"read_max": 5}})), "card.read_max")

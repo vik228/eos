@@ -17,6 +17,7 @@ from .notify import comms_batch_preview, comms_notification_record, comms_urgent
 from .seed import comms_claim_evidence, comms_seed_claims, comms_seed_record
 from .tools_cases import (comms_case_propose, comms_case_search, comms_guess_report, comms_guess_score,
                           comms_observation_put, comms_shadow_report, comms_sitting_answer)
+from .tools_links import comms_link_put
 from .tools_read import (comms_card, comms_conversations, comms_labels, comms_pending, comms_sitting,
                          comms_status, comms_threads)
 from .tools_write import (comms_card_put, comms_conversation_upsert, comms_cursor_put, comms_draft_record,
@@ -31,7 +32,7 @@ TOOL_FUNCTIONS: dict[str, Callable[..., dict[str, Any]]] = {
     fn.__name__: fn for fn in (
         comms_pending, comms_card, comms_sitting, comms_status, comms_threads, comms_conversations,
         comms_labels, comms_batch_preview, comms_urgent_preview, comms_conversation_upsert, comms_cursor_put, comms_sync_skip, comms_thread_upsert,
-        comms_triage_put, comms_card_put, comms_guess_put, comms_label, comms_draft_record, comms_resolve,
+        comms_triage_put, comms_card_put, comms_link_put, comms_guess_put, comms_label, comms_draft_record, comms_resolve,
         comms_notification_record, comms_case_search, comms_shadow_report, comms_guess_report,
         comms_case_propose, comms_observation_put, comms_guess_score, comms_sitting_answer,
         comms_seed_record, comms_claim_evidence, comms_seed_claims)

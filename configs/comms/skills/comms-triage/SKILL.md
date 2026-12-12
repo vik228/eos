@@ -25,7 +25,8 @@ Message text leaves you only through the comms tools, after their filter. Never 
 
 ## Steps
 For each untriaged thread, call `comms_triage_put` with:
-- lane: `asks` when someone is waiting on the user, `waiting` when the user asked someone else or handed the thread to a named person (set `owner` to that person; such a thread is never `asks`), `decisions` when the thread is a discussion that conflicts with a recorded decision or has no decision recorded at all (see below). For a thread that needs nothing, pass `lane` as null explicitly (state becomes `info`, triaged). Leaving `lane` out means "do not change the lane", which is not what you want here.
+- lane: `asks` when someone is waiting on the user; `waiting` when the user asked someone else, or handed the thread over and that person picked it up (set `owner`), or made their own commitment (set `waiting_trigger`, the event that makes it the user's turn); `decisions` when the thread is a discussion that conflicts with a recorded decision or has no decision recorded at all (see below). For a thread that needs nothing, pass `lane` as null explicitly (state becomes `info`, triaged). An ask addressed to someone else also gets lane null. Leaving `lane` out means "do not change the lane", which is not what you want here.
+- Never use lane `asks` for a thread that is `waiting_on_other`.
 - stakes_level (low, medium, high) and stakes_reason: one line covering two things, how hard it is to undo and how much breaks if it is wrong. A trivial config change can still be high stakes.
 - blocked: true when someone is blocked on the user (asks) or the user is blocked (waiting).
 - author_rank: a small integer for the author's role and weight, higher means more important. Use 0 when unknown.
@@ -44,4 +45,4 @@ A thread goes in `decisions` when people are discussing a choice that the user's
 For every thread you put in `decisions`, when at least one case backs it, call `comms_guess_put` with `thread_id`, `predicted_call` (one line: what the user would probably say), `backing_cases` (existing case ids from the search) and `confidence` (0 to 1). Skip the guess when no case backs it. The guess is a prediction, not a decision, and it never goes into a draft or a post. Backing cases that are unconfirmed are allowed but lower your confidence.
 
 ## Limits
-Use stored thread text and the case library only. No external research here. If a thread is unclear, pick the lane with the lower cost of being wrong and say so in the stakes reason.
+Use stored thread text and the case library only. No external research here. If a thread is unclear, pick the lane with the lower cost of being wrong and say so in the stakes reason. Do not guess a lane you cannot see (a forward, an earlier handover): pick `asks` and say so in `stakes_reason`; the card job reads the whole thread.

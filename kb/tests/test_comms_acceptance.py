@@ -39,7 +39,7 @@ def test_tag_to_card_to_batch_to_label(env, conn):
 
     message, ids = batch_message(conn, load_config(PROFILE, environ=env), now=NOW)
     assert message.splitlines() == ["1 pending. Asks: 1. Decisions: 0. Waiting on others: 0.",
-                                    "- [asks] PR 42 review (U0TEST0001, 3h)"]
+                                    "- [asks] PR 42 review - do: Review the change request (U0TEST0001, 3h)"]
     assert ids == [str(card_id)]
 
     # the chat path: everything below goes through the MCP dispatch with its own connection
@@ -119,7 +119,8 @@ def test_each_lane_ranks_by_its_own_rule(env, conn):
     def make(tid, lane, hours, **triage):
         stamp = (NOW - timedelta(hours=hours)).strftime("%Y-%m-%dT%H:%M:%SZ")
         seed_thread(env, conn, tid, last_activity_at=stamp)
-        call(env, conn, "comms_triage_put", thread_id=tid, lane=lane, **({"conflicts_with": "none"} if lane == "decisions" else {}), **triage)
+        call(env, conn, "comms_triage_put", thread_id=tid, lane=lane, **({"conflicts_with": "none"} if lane == "decisions" else {}),
+             **({"owner": "Owner"} if lane == "waiting" else {}), **triage)
         call(env, conn, "comms_card_put", live_state="state not checked", thread_id=tid, run_id=1, body_md="b")
 
     make(tid_of("ask-old"), "asks", 48)
