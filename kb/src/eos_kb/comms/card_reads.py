@@ -142,8 +142,103 @@ def unread_resolves(conn: sqlite3.Connection, tool_calls: Sequence[Any],
 
 def flag_unread_cards(conn: sqlite3.Connection, findings: Sequence[tuple[int, list[str]]], run_id: int) -> None:
     """Keep each open card, but say on it that its reads were not verified (remark first, then a body line)."""
-    for card_id, missing in findings:
-        line = _NOT_VERIFIED.format(ids=", ".join(missing), run=run_id)
+    _flag(conn, [(card_id, _NOT_VERIFIED.format(ids=", ".join(missing), run=run_id))
+                 for card_id, missing in findings])
+
+
+_NOT_CHECKED = "Not verified: check '{what}' had no matching tool call in run {run}"
+_GH_PR_READ = re.compile(r"\s*gh\s+pr\s+(?:view|checks)\b[^;&|`$<>\n]*")
+_WHAT_LIMIT = 60
+_KIND_WORDS = (
+    ("schema", re.compile(r"schema|change[\s_-]?set")),
+    ("cdc", re.compile(r"cdc|connection|connector|source")),
+    ("logs", re.compile(r"log|alert|error|\bprod|incident")),
+    ("pr", re.compile(r"\bprs?\b|pull[\s_-]?request")))
+_ID_TOKEN = re.compile(r"[A-Za-z0-9_-]*\d[A-Za-z0-9_-]*|\b[0-9a-fA-F]{6,}\b")
+
+
+def check_kind(what: str) -> str:
+    """The call kind a claimed check needs: schema, cdc, logs, pr, or any."""
+    low = what.lower()
+    return next((kind for kind, pat in _KIND_WORDS if pat.search(low)), "any")
+
+
+def _id_tokens(what: str) -> list[str]:
+    return [t.lstrip("#").lower() for t in _ID_TOKEN.findall(what.replace("#", " ")) if t.strip("-_")]
+
+
+def _call_kinds(call: Any, servers: set[str]) -> tuple[set[str], str]:
+    """(kinds a successful allowed read call can verify, its stringified args); empty set when it counts for none."""
+    from .investigate import GATEWAY_SERVER, NOVA_CALL_TOOL, check_call, investigation_server, ref_kind
+
+    if getattr(call, "failed", False):
+        return set(), ""
+    name = str(getattr(call, "name", "") or "")
+    args = getattr(call, "args", None)
+    text = json.dumps(args, default=str, sort_keys=True).lower()
+    hit = investigation_server(name)
+    if hit is not None:
+        server, tool = hit
+        if re.sub(r"[^A-Za-z0-9_-]", "_", server) not in servers or check_call(server, tool, args) is not None:
+            return set(), ""
+        if server == GATEWAY_SERVER:
+            return ({"any", ref_kind(args.get("ref"))} if tool == NOVA_CALL_TOOL else {"any"}), text
+        return {"any", "logs"}, text
+    command = args.get("command") if isinstance(args, dict) else None
+    if name == "Bash" and isinstance(command, str) and _GH_PR_READ.fullmatch(command):
+        return {"any", "pr"}, text
+    return set(), ""
+
+
+def unverified_checks(conn: sqlite3.Connection, tool_calls: Sequence[Any], filters: Any,
+                      servers: Sequence[str], window: tuple[str, str]) -> list[tuple[int, list[str]]]:
+    """(card id, `what` of each claimed check) for cards created in `window` whose `checks_json` has a `result`
+    entry that no successful read call of the right kind backs. Each claimed check consumes one call of its kind
+    (schema change: nova_call with a schema-change ref; cdc: nova_call with a cdc ref; logs: a ctrlb read; pr:
+    `gh pr view|checks`; other: any allowed read); an id-like token in `what` must appear in that call's args.
+    The text is cut to 60 characters and replaced by `(filtered)` when the never-store terms hit it."""
+    from .filter import term_hit
+
+    wanted = {re.sub(r"[^A-Za-z0-9_-]", "_", s) for s in servers}
+    calls = [_call_kinds(c, wanted) for c in tool_calls]
+    claims: list[tuple[int, str, str, list[str]]] = []
+    for row in conn.execute("SELECT id, checks_json FROM cards WHERE created_at >= ? AND created_at <= ? "
+                            "AND checks_json IS NOT NULL ORDER BY id", window).fetchall():
+        try:
+            checks = json.loads(row["checks_json"])
+        except (TypeError, ValueError):
+            continue
+        for c in checks if isinstance(checks, list) else []:
+            if isinstance(c, dict) and c.get("result"):
+                what = " ".join(str(c.get("what", "")).split())
+                claims.append((int(row["id"]), what, check_kind(what), _id_tokens(what)))
+    used: set[int] = set()
+    bad: set[int] = set()
+    order = sorted(range(len(claims)), key=lambda i: (claims[i][2] == "any", not claims[i][3], i))
+    for i in order:
+        _, _, kind, tokens = claims[i]
+        pick = next((j for j, (kinds, text) in enumerate(calls)
+                     if j not in used and kind in kinds and all(t in text for t in tokens)), None)
+        if pick is None:
+            bad.add(i)
+        else:
+            used.add(pick)
+    out: dict[int, list[str]] = {}
+    for i, (card_id, what, _, _) in enumerate(claims):
+        if i in bad:
+            out.setdefault(card_id, []).append(
+                "(filtered)" if filters is not None and term_hit(what, filters) else what[:_WHAT_LIMIT])
+    return sorted(out.items())
+
+
+def flag_unverified_checks(conn: sqlite3.Connection, findings: Sequence[tuple[int, list[str]]],
+                           run_id: int) -> None:
+    _flag(conn, [(card_id, _NOT_CHECKED.format(what=what, run=run_id)) for card_id, whats in findings
+                 for what in whats])
+
+
+def _flag(conn: sqlite3.Connection, lines: Sequence[tuple[int, str]]) -> None:
+    for card_id, line in lines:
         row = conn.execute("SELECT remark, body_md FROM cards WHERE id = ? AND status = 'open'",
                            (card_id,)).fetchone()
         if row is None:

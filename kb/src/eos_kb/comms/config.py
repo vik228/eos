@@ -13,6 +13,7 @@ from eos_kb.paths import eos_root
 from eos_kb.remote_agents import ALLOWED_AGENTS_BY_PROFILE
 
 from .errors import CommsConfigError
+from .investigate import INVESTIGATION_SERVERS
 
 KNOWN_JOBS = ("sync", "light_check", "triage", "card_research", "batch_notify", "case_extract",
               "watch_refresh", "sitting_prep", "text_expiry", "store_check")
@@ -158,6 +159,8 @@ class CardConfig:
     read_max_threads: int = 4  # threads a card run may read in full: its own plus forwarded or linked originals
     read_max_messages: int = 200  # messages read per thread
     refresh_max_per_run: int = 5  # stale open cards a card run rewrites (0 = none)
+    investigate_max_calls: int = 4  # read-only investigation calls per card (0 = no investigation)
+    investigation_servers: tuple[str, ...] = INVESTIGATION_SERVERS  # MCP servers the investigation may use
 
 
 @dataclass(frozen=True)
@@ -505,6 +508,17 @@ def _check_caps(harness: HarnessConfig, jobs: dict[str, JobConfig]) -> None:
             raise _fail(f"harness.daily_caps.{agent}", "is required: every harness a job can run on needs a daily cap")
 
 
+def _investigation_servers(value: object) -> tuple[str, ...]:
+    items = _string_list(value, "card.investigation_servers")
+    for i, item in enumerate(items):
+        if item not in INVESTIGATION_SERVERS:
+            raise _fail(f"card.investigation_servers[{i}]",
+                        f"must be one of: {', '.join(INVESTIGATION_SERVERS)}")
+    if len(set(items)) != len(items):
+        raise _fail("card.investigation_servers", "has a duplicate server")
+    return items
+
+
 def parse_config(data: object, *, profile: str | None = None) -> CommsConfig:
     top = ("version", "profile", "self_channel", "sources", "filters", "text_window_days", "lanes",
            "delivery", "sitting", "shared", "harness", "jobs", "sync", "card")
@@ -527,7 +541,8 @@ def parse_config(data: object, *, profile: str | None = None) -> CommsConfig:
     sync = _mapping(root.get("sync") or {}, "sync", ("first_read_days", "reread_max_threads",
                                                          "reread_max_age_days", "dm_context_messages"))
     card = _mapping(root.get("card") or {}, "card", ("read_max_threads", "read_max_messages",
-                                                     "refresh_max_per_run"))
+                                                     "refresh_max_per_run", "investigate_max_calls",
+                                                     "investigation_servers"))
     return CommsConfig(
         version=1, profile=name, self_channel=_string(root["self_channel"], "self_channel"),
         sources=sources, filters=_parse_filters(root["filters"]),
@@ -544,7 +559,9 @@ def parse_config(data: object, *, profile: str | None = None) -> CommsConfig:
         card=CardConfig(
             _bounded_int(card.get("read_max_threads", 4), "card.read_max_threads", 1, 20),
             _bounded_int(card.get("read_max_messages", 200), "card.read_max_messages", 1, 1000),
-            _bounded_int(card.get("refresh_max_per_run", 5), "card.refresh_max_per_run", 0, 50)),
+            _bounded_int(card.get("refresh_max_per_run", 5), "card.refresh_max_per_run", 0, 50),
+            _bounded_int(card.get("investigate_max_calls", 4), "card.investigate_max_calls", 0, 20),
+            _investigation_servers(card.get("investigation_servers", list(INVESTIGATION_SERVERS)))),
     )
 
 

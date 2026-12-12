@@ -47,6 +47,8 @@ card:                              # optional; the card job reads whole threads,
   # read_max_threads: 4            # threads read in full per card: its own plus forwarded or linked originals
   # read_max_messages: 200         # messages read per thread
   # refresh_max_per_run: 5         # stale open cards (old format, or thread moved on) rewritten per run, 0-50 (optional)
+  # investigate_max_calls: 4       # read-only investigation calls per card, 0-20 (0 = no investigation)
+  # investigation_servers: ["nova-gateway", "ctrlb"]  # known investigation servers the card job may use
 
 lanes:
   urgent_judge: agent

@@ -123,7 +123,8 @@ def test_runner_passes_options_and_learns_servers_from_the_init_line(conn, env, 
     _, fake = run(conn, env, tmp_path, "sync", {"log": with_init(init(READ), (READ, {}))},
                   {"log": with_init(init(READ), (READ, {}))})
     first = fake.requests[0]
-    assert first.extra_env["CLAUDE_CODE_MCP_STARTUP_WAIT_MS"] == "60000" and first.extra_args == ()
+    assert first.extra_env["CLAUDE_CODE_MCP_STARTUP_WAIT_MS"] == "60000"
+    assert "--settings" not in first.extra_args and "--disable-slash-commands" in first.extra_args
     runner.run_job("work", "sync", cfg=cfg_with(), conn=conn, now=NOW + timedelta(hours=1), launcher=fake,
                    clock=Clock(), environ=env, online=lambda: True)
     denied = json.loads(fake.requests[1].extra_args[1])["deniedMcpServers"]

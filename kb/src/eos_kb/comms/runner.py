@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import fcntl
+import importlib
 import json
 import os
 import re
@@ -24,6 +25,7 @@ from .config import BUILT_AGENT_JOBS, BUILT_CODE_JOBS, CommsConfig, JobConfig
 from .errors import CommsError
 from .expiry import expire_text
 from .launch import LaunchOutcome, LaunchRequest, Launcher, make_default_launcher
+from .read_tools import normalize_server, split_mcp_name
 from .reread import GhCheck, pr_check_context, reread_context
 from .run_checks import (find_file_writes, find_gh_violations, find_governance_violations,
                          find_guess_leaks, items_touched)
@@ -265,10 +267,15 @@ def _extras(conn: sqlite3.Connection, cfg: CommsConfig, job: JobConfig, profile:
     if job.name == "sync":
         return {**reread_context(conn, cfg, now), "sync_limits": cfg.sync.context()}
     if job.name == "card_research":
-        return {"sync_limits": cfg.sync.context(),
-                "pr_check": pr_check_context(os.environ if environ is None else environ, gh_check),
-                "read_limits": {"max_threads": cfg.card.read_max_threads,
-                                "max_messages": cfg.card.read_max_messages}}
+        extra: dict[str, Any] = {
+            "sync_limits": cfg.sync.context(),
+            "pr_check": pr_check_context(os.environ if environ is None else environ, gh_check),
+            "read_limits": {"max_threads": cfg.card.read_max_threads,
+                            "max_messages": cfg.card.read_max_messages}}
+        inv = _investigate()
+        if inv is not None:
+            extra["investigation"] = inv.investigation_context(cfg)
+        return extra
     if job.name == "triage":
         return {"jev_hints": _jev_hints(conn, cfg, profile, environ)}
     if job.name == "case_extract":
@@ -393,12 +400,101 @@ def _describe(exc: BaseException, cfg: CommsConfig | None = None) -> str:
     return f"{name}: {detail}" if detail else name
 
 
+DEFAULT_INVESTIGATION_SERVERS = ("nova-gateway", "ctrlb")
+
+
+def _investigate() -> Any:
+    """The investigation module, or None when this tree does not have it (the checks then stay as before)."""
+    try:
+        return importlib.import_module("eos_kb.comms.investigate")
+    except ImportError:
+        return None
+
+
+def _investigation_servers(cfg: CommsConfig) -> tuple[str, ...]:
+    return tuple(getattr(cfg.card, "investigation_servers", DEFAULT_INVESTIGATION_SERVERS))
+
+
+def effective_servers(cfg: CommsConfig, job: JobConfig) -> tuple[str, ...] | None:
+    """The MCP servers a run keeps. A job's own list wins. card_research without one keeps the chat source
+    servers, the KB servers the other jobs name, and the investigation servers (when investigation is on).
+
+    When no other job names a KB server there is nothing to derive it from, so every server is kept: a card
+    run that cannot reach the KB is worse than one with extra connectors.
+    """
+    if job.mcp_servers is not None or job.name != "card_research":
+        return job.mcp_servers
+    sources = tuple(src.server for src in cfg.sources.values() if src.server)
+    kb = [n for other in cfg.jobs.values() if other.name != job.name for n in other.mcp_servers or ()
+          if n not in sources]
+    if not kb:
+        return None
+    keep: list[str] = []
+    investigating = getattr(cfg.card, "investigate_max_calls", 1) > 0
+    for name in (*sources, *kb, *(_investigation_servers(cfg) if investigating else ())):
+        if name not in keep:
+            keep.append(name)
+    return tuple(keep)
+
+
+def kept_investigation_servers(cfg: CommsConfig, job: JobConfig) -> tuple[str, ...]:
+    """The investigation servers a card_research run keeps (all of them when it keeps every server)."""
+    if job.name != "card_research" or getattr(cfg.card, "investigate_max_calls", 1) <= 0:
+        return ()
+    keep = effective_servers(cfg, job)
+    return tuple(s for s in _investigation_servers(cfg) if keep is None or s in keep)
+
+
+def _claude_config_dir(profile: str, environ: Mapping[str, str] | None) -> Path:
+    env = os.environ if environ is None else environ
+    if env.get("CLAUDE_CONFIG_DIR"):
+        return Path(env["CLAUDE_CONFIG_DIR"]).expanduser()
+    return Path(env.get("HOME") or "~").expanduser() / f".claude-{profile}"
+
+
+def _card_post_violations(cfg: CommsConfig, job: JobConfig, calls: Any) -> tuple[Any, list[str]]:
+    """For card_research: the calls the generic post check still judges, and the investigation findings.
+
+    A call on an investigation server is judged by `investigate` alone (its read tools are reads whatever
+    their names, a write tool or a non-read `nova_call` ref is a finding). Without that module nothing is
+    taken out and the generic check stays strict.
+    """
+    inv = _investigate() if job.name == "card_research" else None
+    if inv is None:
+        return calls, []
+    servers = {normalize_server(s) for s in _investigation_servers(cfg)}
+    on = lambda c: bool((p := split_mcp_name(c.name)) and normalize_server(p[0]) in servers)  # noqa: E731
+    rest = [c for c in calls if not on(c)]
+    findings = list(inv.investigation_findings(calls))
+    if getattr(cfg.card, "investigate_max_calls", 1) == 0:  # investigation is off: any call on these servers is out
+        findings = [f"{split_mcp_name(c.name)[0]}: called {split_mcp_name(c.name)[1]}, investigation is off"  # type: ignore[index]
+                     for c in calls if on(c)]
+    return rest, findings
+
+
+def _investigation_budget_note(conn: sqlite3.Connection, cfg: CommsConfig, log: Any,
+                               window: tuple[str, str]) -> str | None:
+    """A note when the run made more successful investigation calls than budget x cards written in the window."""
+    budget = getattr(cfg.card, "investigate_max_calls", 0)
+    if budget <= 0:
+        return None
+    servers = {normalize_server(s) for s in _investigation_servers(cfg)}
+    used = sum(1 for c in log.tool_calls if not c.failed and (p := split_mcp_name(c.name))
+               and normalize_server(p[0]) in servers)
+    cards = conn.execute("SELECT COUNT(*) FROM cards WHERE created_at >= ? AND created_at <= ?", window).fetchone()[0]
+    if used > budget * max(1, cards):
+        return f"investigation budget exceeded: {used} calls for {cards} cards"
+    return None
+
+
 def _violations(conn: sqlite3.Connection, cfg: CommsConfig, job: JobConfig, log: Any,
                 run_dir: Path | None, log_ok: bool) -> list[str]:
     """Every post check over one agent log."""
     source_servers = tuple(src.server for src in cfg.sources.values() if src.server)
-    found = find_post_violations(log.tool_calls, job.post, allowed_targets(conn, cfg),
+    checked, investigation = _card_post_violations(cfg, job, log.tool_calls)
+    found = find_post_violations(checked, job.post, allowed_targets(conn, cfg),
                                  job_servers=job.mcp_servers, source_servers=source_servers)
+    found += investigation
     found += find_file_writes(log.tool_calls, run_dir) if log_ok else []
     found += find_governance_violations(log.tool_calls, job.kb_write)
     found += find_gh_violations(log.tool_calls)
@@ -439,7 +535,8 @@ def _canonical_id(entry: object) -> str:
     return text if _SAFE_ID.match(text) else "unrecognised id"
 
 
-def _unread_card_notes(conn: sqlite3.Connection, run_id: int, log: Any, window: tuple[str, str]) -> list[str]:
+def _unread_card_notes(conn: sqlite3.Connection, cfg: CommsConfig, run_id: int, log: Any,
+                       window: tuple[str, str]) -> list[str]:
     """After a card_research run: flag the cards written without a read of their thread, and the threads
     resolved without one. Cards stay open. The cards are the run's own and the reads are the run's tool
     calls inside `window`, so an agent-passed run id cannot vouch for a card.
@@ -464,6 +561,11 @@ def _unread_card_notes(conn: sqlite3.Connection, run_id: int, log: Any, window: 
         card_reads.flag_unread_cards(conn, findings, run_id)
         notes += [f"card {card_id} flagged: thread not read ({', '.join(_canonical_id(t) for t in threads)})"
                   for card_id, threads in findings]
+    checks = getattr(card_reads, "unverified_checks", None)
+    if checks is not None:
+        unverified = checks(conn, log.tool_calls, cfg.filters, _investigation_servers(cfg), window)
+        card_reads.flag_unverified_checks(conn, unverified, run_id)
+        notes += [f"card {card_id} flagged: check not verified ({len(whats)})" for card_id, whats in unverified]
     resolves = getattr(card_reads, "unread_resolves", None)
     if resolves is not None:
         notes += [f"resolved without reading: {_canonical_id(t)}"
@@ -485,16 +587,20 @@ def _codex_home(agent: str, profile: str) -> Path | None:
 
 def _attempt(conn: sqlite3.Connection, cfg: CommsConfig, job: JobConfig, profile: str, pick: Pick,
              number: int, now: datetime, launcher: Launcher, clock: Any, skill: str,
-             extras: dict[str, Any], cache: Path, pre_notes: tuple[str, ...] = ()) -> _Attempt:
+             extras: dict[str, Any], cache: Path, pre_notes: tuple[str, ...] = (),
+             environ: Mapping[str, str] | None = None) -> _Attempt:
     run_id = ledger.start_run(conn, job.name, pick.agent, pick.model, now=now, attempt=number)
     prompt = build_prompt(skill, _context(profile, job, cfg, now, {"comms_run_id": run_id, **extras}))
     codex_home = _codex_home(pick.agent, profile)
-    args, env = harness.launch_options(pick.agent, job.mcp_servers, cache,
+    keep = effective_servers(cfg, job)
+    args, env = harness.launch_options(pick.agent, keep, cache,
                                        wait_seconds=cfg.harness.mcp_startup_wait_seconds,
-                                       codex_home=codex_home)
-    if pick.agent == "codex" and job.mcp_servers is not None and codex_home is not None:
+                                       codex_home=codex_home, trim=True,
+                                       config_dir=_claude_config_dir(profile, environ),
+                                       investigation_servers=kept_investigation_servers(cfg, job))
+    if pick.agent == "codex" and keep is not None and codex_home is not None:
         pre_notes += tuple(f"codex server left enabled (name not settable): {name[:60]}"
-                           for name in harness.codex_unsettable(job.mcp_servers, codex_home))
+                           for name in harness.codex_unsettable(keep, codex_home))
     env = {**env, JOB_RUN_ENV: "1"}
     started: dict[str, Any] = {}
 
@@ -556,7 +662,9 @@ def _finish_attempt(conn: sqlite3.Connection, cfg: CommsConfig, job: JobConfig, 
     if job.name in THREAD_READ_JOBS:  # whatever the final status: the cards it wrote stay open either way
         started_row = conn.execute("SELECT started_at FROM runs WHERE id = ?", (run_id,)).fetchone()
         window = (started_row["started_at"] if started_row else iso(now), iso(ended))
-        flagged = _unread_card_notes(conn, run_id, log, window)
+        flagged = _unread_card_notes(conn, cfg, run_id, log, window)
+        if job.name == "card_research" and (over := _investigation_budget_note(conn, cfg, log, window)):
+            flagged.append(over)
         if flagged:
             notes.extend(flagged)
             if status == "ok":  # `partial` lets the pre-batch sequence go on; failed and violated stay as they are
@@ -651,14 +759,15 @@ def _run_agent(conn: sqlite3.Connection, cfg: CommsConfig, job: JobConfig, profi
     if job.name in REINDEX_BEFORE:
         failure, _summary = refresh_case_index(conn, profile, environ, now)
         pre_notes = (failure,) if failure else ()
-    first = _attempt(conn, cfg, job, profile, pick, 1, now, run, clock, skill, extras, cache, pre_notes)
+    first = _attempt(conn, cfg, job, profile, pick, 1, now, run, clock, skill, extras, cache, pre_notes,
+                     environ)
     result = RunResult(job.name, first.status, run_ids=[first.run_id])
     last = first
     if first.rate_limited and first.status != "violated" and pick.which == "primary":
         retry = _fallback_pick(conn, cfg, job, now)
         if retry is not None:
             last = _attempt(conn, cfg, job, profile, retry, 2, now, run, clock, skill, extras, cache,
-                            pre_notes)
+                            pre_notes, environ)
             result.status = "violated" if "violated" in (first.status, last.status) else last.status
             result.run_ids.append(last.run_id)
     if result.status == "ok" and batch is not None:
@@ -731,9 +840,12 @@ def _plan(conn: sqlite3.Connection, cfg: CommsConfig, job: JobConfig, profile: s
         return RunResult(job.name, "skipped_cap", plan=plan)
     prompt = build_prompt(_skill_text(job, environ), _context(profile, job, cfg, now, {"comms_run_id": 0}))
     short = f"<prompt: {len(prompt)} characters, skill {job.skill}>"
-    args, env = harness.launch_options(pick.agent, job.mcp_servers, servers_cache(conn, profile, environ),
+    args, env = harness.launch_options(pick.agent, effective_servers(cfg, job),
+                                       servers_cache(conn, profile, environ),
                                        wait_seconds=cfg.harness.mcp_startup_wait_seconds,
-                                       codex_home=_codex_home(pick.agent, profile))
+                                       codex_home=_codex_home(pick.agent, profile), trim=True,
+                                       config_dir=_claude_config_dir(profile, environ),
+                                       investigation_servers=kept_investigation_servers(cfg, job))
     command, _, _ = _build_agent_command(profile=profile, agent=pick.agent, name=f"comms-{job.name}",
                                          session_id="dry-run", prompt=short, model=pick.model,
                                          skip_git_repo_check=(pick.agent == "codex"), extra_args=args)
@@ -836,6 +948,7 @@ def _next_batch_time(cfg: CommsConfig, started: datetime) -> datetime | None:
 # without the runtime lock; two deploys in that time can delete the release this process runs from, and a
 # lazy import after that fails. Importing them all first keeps them in memory.
 PRELOAD_MODULES = (
+    "eos_kb.comms.investigate",
     "eos_kb.comms.jev_gate",
     "eos_kb.comms.notify",
     "eos_kb.comms.kb_root",
