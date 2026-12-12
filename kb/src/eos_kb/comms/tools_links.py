@@ -14,6 +14,7 @@ from .argcheck import choice_arg, config, moment, store, text_arg, thread_row
 from .errors import CommsError
 from .links import KINDS, check_key, drop_pair, is_live, secondaries_of
 from .store import iso
+from .tools_card import check_watched
 
 
 def _same_matter(db: sqlite3.Connection, sec: dict[str, Any], pri: dict[str, Any], key: str,
@@ -58,6 +59,10 @@ def comms_link_put(profile: str, *, environ: Mapping[str, str] | None = None,
     at = iso(moment(now))
     with store(profile, environ, conn) as db, db:
         a, b = thread_row(db, tid), thread_row(db, oid)
+        if kind != "none":
+            watch_cfg = config(profile, environ)
+            for row in (a, b):
+                check_watched(db, watch_cfg, row["id"], row["conversation_id"])
         if kind == "none":
             drop_pair(db, tid, oid)
             db.execute("UPDATE threads SET matter_id = NULL WHERE id = ? AND matter_id = ?", (tid, oid))

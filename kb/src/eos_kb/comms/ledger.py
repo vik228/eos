@@ -48,6 +48,11 @@ def set_agent_run_id(conn: sqlite3.Connection, run_id: int, agent_run_id: str) -
         conn.execute("UPDATE runs SET agent_run_id = ? WHERE id = ?", (agent_run_id, run_id))
 
 
+def running_rows(conn: sqlite3.Connection) -> list[sqlite3.Row]:
+    """Every row still `running`, oldest first."""
+    return conn.execute("SELECT * FROM runs WHERE status = 'running' ORDER BY id").fetchall()
+
+
 def record_outcome(conn: sqlite3.Connection, job: str, status: str, *, harness: str | None = None,
                    now: datetime | None = None, attempt: int = 1, note: str | None = None) -> int:
     """One finished row for a run that never started an agent (skipped, not built)."""
@@ -59,7 +64,11 @@ def record_outcome(conn: sqlite3.Connection, job: str, status: str, *, harness: 
 
 def mark_stale_running(conn: sqlite3.Connection, job: str, timeout_minutes: int, *,
                        now: datetime) -> int:
-    """Mark `running` rows of this job older than its timeout as failed. Returns the count."""
+    """Fallback: mark `running` rows of this job older than its timeout as failed. Returns the count.
+
+    The runner first closes rows whose job lock is free (the run is dead) at the start of any job.
+    This covers a row whose lock is still held but that has outlived its timeout.
+    """
     rows = conn.execute("SELECT id, started_at FROM runs WHERE job = ? AND status = 'running'",
                         (job,)).fetchall()
     limit = timedelta(minutes=timeout_minutes)

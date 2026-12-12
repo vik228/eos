@@ -113,6 +113,11 @@ write tool (`comms_thread_upsert`, `comms_triage_put`, `comms_card_put`,
   open or waiting threads (conversation not excluded, active within the age
   limit) whose replies the agent reads again, least recently read first
   (`threads.last_read_at`), at most that many. `reread_limits` repeats both.
+- `sync.dm_context_messages` (default 20, 0-200): how many earlier messages of a
+  DM the agent reads before it judges a new DM message, so a reply that closes
+  the user's own earlier request ("switched it on, please check") is not made
+  an ask. 0 turns the read off. The runner passes it in the run context as
+  `sync_limits.dm_context_messages` (`SyncConfig.context()`).
 - `sources.<name>.workspace_url` is the base of permalinks:
   `<workspace_url>/archives/<channel id>/p<ts without the dot>`, plus
   `?thread_ts=<root ts>&cid=<channel id>` for a reply in a thread.
@@ -140,7 +145,7 @@ write tool (`comms_thread_upsert`, `comms_triage_put`, `comms_card_put`,
   such as "PR 42 merged (checked via gh)" or "state not checked"), `title` (a
   short human summary of the real ask; id-shaped titles are refused), `action`
   (the one thing the user must do, or `nothing now, waiting on <owner>`) and
-  `reads` (threads read in full, including the card's own). `remark` is required
+  `reads` (threads read in full, including the card's own; only thread ids `<conversation>:<ts>` or Slack permalinks, anything else is refused, and the canonical ids are what is stored). `remark` is required
   when the thread has a `maybe_same` link and must name the other thread. It
   takes `replaces` to refresh the open card. It refuses a closed, answered or
   info thread, a second open card, a card on a secondary thread of a matter, and
@@ -174,13 +179,76 @@ write tool (`comms_thread_upsert`, `comms_triage_put`, `comms_card_put`,
 - `card_research` reads the whole thread and any forwarded original with the
   source's thread tool (job `requires: [chat.read]`). Its run context carries
   `read_limits: {"max_threads": 4, "max_messages": 200}` (config section `card`:
-  `read_max_threads` 1-20, `read_max_messages` 1-1000; the section is optional)
+  `read_max_threads` 1-20, `read_max_messages` 1-1000, `refresh_max_per_run` 0-50; the section is optional)
   and `pr_check: {"tool": "gh", "available": <bool>}`: true when
   `gh` is on `PATH` and `gh auth status` succeeds. Comms jobs may run only
   `gh pr view|list|diff|checks|status`, `gh issue view|list` and `gh auth status`; any other `gh` command
   (merge, review, comment, close, edit, api, repo or issue writes), alone or
   chained, marks the run `violated`. `gh auth status -t` is refused (it prints the token). Known limit: indirect forms such as
   `$(command -v gh) ...` are not caught.
+
+### Card reads, refresh and context (migration 8)
+
+- Migration 8 adds `cards.reads_json` (the `reads` list as given) and
+  `cards.format_version` (NULL for a card written before versions; the current
+  format is 2, `CARD_FORMAT_VERSION`). `comms_card_put` stores both.
+- After a `card_research` run, `card_reads.unread_card_reads(conn, run_id,
+  tool_calls)` compares each card's `reads` with the run's successful
+  `slack_read_thread` calls (channel and ts; a thread id, a permalink or a
+  merged alias all match). `flag_unread_cards` keeps such a card open but puts
+  "Not verified: thread(s) ... were not read in run N" first in its remark and
+  last in its body, so an ask is never hidden and the user sees the gap. The
+  note names canonical thread ids only. `unread_card_reads(conn, run_id,
+  tool_calls, *, read_tools=("slack_read_thread",), window=None)`: with
+  `window=(started_at, ended_at)` it checks every card created in the window,
+  whatever its run id or status (flagging touches open cards only).
+  `unread_resolves(conn, tool_calls, read_tools=("slack_read_thread",))` returns
+  the thread ids resolved by a successful `comms_resolve` call without a
+  successful read of that thread in the same log.
+- `comms_threads(needs_card=true)` leaves out threads of conversations that are
+  not watched (they can never get a card, so they would clog the queue and the
+  refresh budget) and lists them in `unwatched_open`; nothing closes them.
+  It returns new threads first, then threads whose
+  open card is stale: `format_version` NULL or below the current one, or thread
+  activity newer than the card. Those rows carry `refresh_card_id`; the card job
+  rewrites them with `replaces`, or resolves the card when the re-read shows the
+  thread is closed. At most `card.refresh_max_per_run` (default 5, 0-50) stale
+  cards are returned per run, oldest card first.
+- A reply that closes or fulfils the user's own earlier request is not an ask.
+  `apply_reply` has no keyword rule for this: a reply from someone else closes
+  a waiting thread only with the plain close words ("done", "approved",
+  "merged" ...), as before. The fulfil path is agent-only and strict:
+  `comms_thread_upsert` takes `fulfils_user_request` (the ts, `<conversation>:<ts>`
+  or permalink of the user's earlier message the agent read). The thread is saved
+  closed with a `fulfils_user_request` label and never gets a card. It is
+  refused when: the stored thread exists and is not `waiting_on_other`, or has a
+  waiting trigger (the user's own commitment never auto-closes); the thread has
+  an open card (only `comms_resolve` closes a carded ask); the reference is in
+  another conversation or newer than the saved message; the message has a
+  question mark or any of you, your, kindly, pls, please, need, approve, review,
+  sign, fill, send, update, share, confirm, merge, reply, "let me know" (a
+  sentence-final "please check", "can you check", "pls check", "please verify"
+  or "check now" is removed first); or it is combined with a user reply, a
+  handover or a commitment.
+
+### Forwards from channels outside the watch list
+
+- Only the card job reads a forwarded original, and only in a channel or DM the
+  user is already a member of. It never joins a channel.
+- A Slack channel id (C or G) that is not on the source's `watch` list is not
+  stored: `comms_conversation_upsert` refuses it (an existing row is not
+  touched), and `comms_thread_upsert`, `comms_card_put` and `comms_link_put`
+  refuse a thread whose conversation is not on the list or whose `watch_state`
+  is not `watched`. DMs follow `direct_messages` as before. The DM test
+  trusts the stored `kind`, so `comms_conversation_upsert` validates it: one of
+  `channel`, `private_channel`, `dm`, `group_dm` (Slack `im` becomes `dm`, `mpim`
+  or `mpdm` becomes `group_dm`, `public_channel` becomes `channel`); anything
+  else is refused, and `dm` on a `C...` channel id is refused. A stored row
+  keeps its existing kind, so old data (`im`, `mpim`) still works. The card names the
+  forwarded original by permalink in its body; the forwarded text is not stored
+  anywhere else.
+- A watch entry given by a plain name (not an id) also matches the conversation
+  name.
 
 ### Read-only access the card job does not have yet
 

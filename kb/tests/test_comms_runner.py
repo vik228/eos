@@ -91,7 +91,8 @@ class Clock:
         return value
 
 
-CHAT_TOOLS = ("mcp__claude_ai_Slack__slack_read_channel", "mcp__claude_ai_Slack__slack_send_message")
+CHAT_TOOLS = ("mcp__claude_ai_Slack__slack_read_channel", "mcp__claude_ai_Slack__slack_read_thread",
+              "mcp__claude_ai_Slack__slack_send_message")
 
 
 def claude_log(*uses, usage=(120, 30), error: str | None = None) -> list[str]:
@@ -521,17 +522,185 @@ def test_missing_agent_log_fails_the_run(conn, env, tmp_path):
     assert "no agent log, post check impossible" in rows(conn)[0]["note"]
 
 
-def test_stale_running_rows_are_failed_on_next_run(conn, env, tmp_path):
+def test_dead_running_rows_are_failed_at_the_start_of_any_job(conn, env, tmp_path):
+    # Free job locks: nothing is running, so every `running` row is dead, whatever its age.
     old = ledger.start_run(conn, "sync", "claude", None, now=NOW - timedelta(hours=3))
     fresh = ledger.start_run(conn, "sync", "claude", None, now=NOW - timedelta(minutes=1))
-    other = ledger.start_run(conn, "triage", "claude", None, now=NOW - timedelta(hours=3))
-    run(conn, env, tmp_path, "sync")
+    other = ledger.start_run(conn, "triage", "claude", None, now=NOW - timedelta(minutes=1))
+    run(conn, env, tmp_path, "light_check")
     status = {r["id"]: (r["status"], r["note"]) for r in rows(conn)}
-    assert status[old] == ("failed", "stale running row")
-    assert status[fresh][0] == "running" and status[other][0] == "running"
+    for run_id in (old, fresh, other):
+        assert status[run_id] == ("failed", "runner died before the run finished")
+
+
+def test_a_running_row_whose_job_lock_is_held_is_alive(conn, env, tmp_path):
+    live = ledger.start_run(conn, "triage", "claude", None, now=NOW - timedelta(minutes=1))
+    with runner._job_lock(runner.lock_path(conn, "work", "triage", env)) as held:
+        assert held
+        run(conn, env, tmp_path, "light_check")
+    assert {r["id"]: r["status"] for r in rows(conn)}[live] == "running"
+
+
+def test_a_row_past_its_timeout_with_the_lock_held_still_falls_back_to_the_timeout(conn, env, tmp_path):
+    old = ledger.start_run(conn, "triage", "claude", None, now=NOW - timedelta(hours=3))
+    with runner._job_lock(runner.lock_path(conn, "work", "triage", env)):
+        ledger.mark_stale_running(conn, "triage", 20, now=NOW)
+    assert {r["id"]: (r["status"], r["note"]) for r in rows(conn)}[old] == ("failed", "stale running row")
+
+
+def _recorded_log(tmp_path, monkeypatch, lines):
+    """An agent run directory the ledger row can point at; remote_agents resolves it from here."""
+    from eos_kb import remote_agents
+
+    runs = tmp_path / "agent-runs"
+    (runs / "dead-agent").mkdir(parents=True)
+    (runs / "dead-agent" / "output.log").write_text("\n".join(lines) + "\n")
+    monkeypatch.setattr(remote_agents, "_runs_root", lambda profile: runs)
+
+
+def test_dead_run_gets_its_post_check_from_the_recorded_log(conn, env, tmp_path, monkeypatch):
+    _recorded_log(tmp_path, monkeypatch, claude_log(("Bash", {"command": "gh pr merge 5"})))
+    dead = ledger.start_run(conn, "sync", "claude", None, now=NOW - timedelta(minutes=1))
+    ledger.set_agent_run_id(conn, dead, "dead-agent")
+    run(conn, env, tmp_path, "light_check")
+    row = {r["id"]: r for r in rows(conn)}[dead]
+    assert row["status"] == "violated" and "runner died" in row["note"] and "gh pr merge" in row["note"]
+
+
+def test_dead_run_without_a_log_is_plain_failed(conn, env, tmp_path, monkeypatch):
+    _recorded_log(tmp_path, monkeypatch, claude_log())
+    dead = ledger.start_run(conn, "sync", "claude", None, now=NOW - timedelta(minutes=1))
+    ledger.set_agent_run_id(conn, dead, "no-such-agent")
+    run(conn, env, tmp_path, "light_check")
+    assert {r["id"]: r["status"] for r in rows(conn)}[dead] == "failed"
+
+
+def test_agent_run_id_is_on_the_row_while_the_agent_runs(conn, env, tmp_path):
+    seen = {}
+
+    def launcher(request):
+        request.on_started("agent-live", tmp_path / "live.log")
+        seen["row"] = dict(conn.execute("SELECT status, agent_run_id FROM runs WHERE id = ?",
+                                        (request.comms_run_id,)).fetchone())
+        (tmp_path / "live.log").write_text("\n".join(claude_log()) + "\n")
+        return LaunchOutcome("agent-live", 0, False, tmp_path / "live.log")
+
+    runner.run_job("work", "sync", cfg=make_cfg(), conn=conn, now=NOW, launcher=launcher, clock=Clock(), environ=env)
+    assert seen["row"] == {"status": "running", "agent_run_id": "agent-live"}
+
+
+def test_a_crash_in_the_post_check_fails_the_row_promptly(conn, env, tmp_path, monkeypatch):
+    def broken(*args, **kwargs):
+        raise ImportError("cannot import name 'apply_handed_over'")
+
+    monkeypatch.setattr(runner, "find_post_violations", broken)
+    result, _ = run(conn, env, tmp_path, "light_check")
+    (row,) = rows(conn)
+    assert result.status == "failed" and row["status"] == "failed" and row["ended_at"]
+    assert "run check crashed: ImportError" in row["note"] and "apply_handed_over" not in row["note"]
+    assert "post check could not run: ImportError" in row["note"]
+    assert row["agent_run_id"] == "agent-run-0"
+
+
+def test_a_crash_after_the_checks_still_records_the_violations(conn, env, tmp_path, monkeypatch):
+    def broken(*args, **kwargs):
+        raise OSError(5, "disk went away", "/private/path")
+
+    monkeypatch.setattr(runner.harness, "remember_servers", broken)
+    result, _ = run(conn, env, tmp_path, "light_check",
+                    {"log": [json.dumps({"type": "system", "subtype": "init", "tools": [], "mcp_servers": [{"name": "x"}]}),
+                             *claude_log(("Bash", {"command": "gh pr merge 5"}))]})
+    (row,) = rows(conn)
+    assert result.status == "violated" and row["status"] == "violated"
+    assert "run check crashed: OSError: errno 5: disk went away" in row["note"] and "/private/path" not in row["note"] and "gh pr merge" in row["note"]
+
+
+def test_a_launcher_crash_after_start_still_checks_the_log(conn, env, tmp_path):
+    log = tmp_path / "half.log"
+    log.write_text("\n".join(claude_log(("Bash", {"command": "gh pr merge 5"}))) + "\n")
+
+    def launcher(request):
+        request.on_started("agent-half", log)
+        raise RuntimeError("poll failed")
+
+    result = runner.run_job("work", "light_check", cfg=make_cfg(), conn=conn, now=NOW, launcher=launcher,
+                            clock=Clock(), environ=env)
+    (row,) = rows(conn)
+    assert result.status == "violated" and "launch failed: RuntimeError" in row["note"] and "poll failed" not in row["note"]
+    assert row["agent_run_id"] == "agent-half"
+
+
+def test_the_crash_note_is_short_and_one_line(conn, env, tmp_path, monkeypatch):
+    def broken(*args, **kwargs):
+        raise ValueError("line one\n" + "x" * 500)
+
+    monkeypatch.setattr(runner, "find_post_violations", broken)
+    run(conn, env, tmp_path, "light_check")
+    assert "\n" not in rows(conn)[0]["note"] and len(rows(conn)[0]["note"]) < 500
 
 
 def test_kb_read_tool_without_a_verb_is_not_a_violation(conn, env, tmp_path):
     log = claude_log(("mcp__claude_ai_comms__eos_rules", {}), ("mcp__claude_ai_comms__kb_brief", {}))
     result, _ = run(conn, env, tmp_path, "light_check", {"log": log})
     assert result.status == "ok"
+
+
+def test_a_called_process_error_leaves_only_its_type_in_the_note(conn, env, tmp_path):
+    import subprocess
+
+    def launcher(request):
+        raise subprocess.CalledProcessError(1, ["claude", "-p", "SECRET PROMPT " + "x" * 500])
+
+    runner.run_job("work", "light_check", cfg=make_cfg(), conn=conn, now=NOW, launcher=launcher,
+                   clock=Clock(), environ=env)
+    note = rows(conn)[0]["note"]
+    assert "launch failed: CalledProcessError" in note and "SECRET" not in note and "claude" not in note
+
+
+def test_describe_keeps_code_made_details_short_and_filtered():
+    import sqlite3
+
+    cfg = make_cfg()
+    assert runner._describe(ModuleNotFoundError("x", name="eos_kb.thing"), cfg) == "ModuleNotFoundError: eos_kb.thing"
+    assert runner._describe(sqlite3.OperationalError("no such table: cards"), cfg) == \
+        "OperationalError: no such table: cards"
+    assert runner._describe(sqlite3.OperationalError("t" * 400), cfg) == "OperationalError: " + "t" * 120
+    assert runner._describe(ValueError("anything else"), cfg) == "ValueError"
+
+
+def test_describe_drops_a_detail_that_hits_a_filter_term():
+    import sqlite3
+    from dataclasses import replace
+
+    cfg = make_cfg()
+    cfg = replace(cfg, filters=replace(cfg.filters, terms={"x": ("zebra",)}, never_store=("x",)))
+    assert runner._describe(sqlite3.OperationalError("no such table: zebra"), cfg) == "OperationalError"
+
+
+def test_pre_batch_does_not_hold_the_shared_runtime_lock_while_it_sleeps(conn, env, tmp_path, monkeypatch):
+    from contextlib import contextmanager
+    from datetime import timedelta
+
+    held = {"n": 0}
+
+    @contextmanager
+    def shared(environ=None, wait_seconds=None):
+        held["n"] += 1
+        try:
+            yield True
+        finally:
+            held["n"] -= 1
+
+    monkeypatch.setattr(runner.runtime_lock, "shared", shared)
+    seen = []
+
+    class SleepClock(Clock):
+        def sleep(self, seconds):
+            seen.append(held["n"])
+            self.w += seconds
+
+    start = NOW.replace(hour=4, minute=10)  # 20 minutes before the 10:00 (Asia/Kolkata) batch
+    fake = FakeLauncher(tmp_path)
+    runner.run_pre_batch("work", cfg=make_cfg(), conn=conn, now=start, launcher=fake, clock=SleepClock(),
+                         environ=env, online=lambda: True)
+    assert seen == [0], "the shared lock must be released while sleeping"

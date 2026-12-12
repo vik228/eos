@@ -9,6 +9,8 @@ cleanup_test_runtime() {
   rm -rf "$runtime_tmp"
 }
 trap cleanup_test_runtime EXIT
+# setup-kb looks at the live comms stores for running jobs; never let a test read the real ones.
+export EOS_COMMS_STATE_ROOT="$tmpdir/comms-state"
 
 make_argument_capturing_python() {
   local path="$1"
@@ -365,6 +367,101 @@ set -e
 [[ "$(readlink "$rollback_home/.venv")" == "$prior_target" ]]
 EOS_KB_HOME="$rollback_home" "$ROOT/scripts/kb" --help >/dev/null
 [[ "$(find "$rollback_home/releases" -mindepth 1 -maxdepth 1 -type d | wc -l | tr -d ' ')" -eq 1 ]]
+
+# Safe deploy: setup-kb waits for running comms jobs (shared runtime.lock) and refuses after
+# EOS_KB_DEPLOY_WAIT_SECONDS, leaving the active runtime and every release in place.
+lock_python="$(command -v python3)"
+deploy() { PATH="$fake_bin:/usr/bin:/bin" EOS_KB_HOME="$1" "${@:2}" "$ROOT/scripts/setup-kb"; }
+hold_lock() { # hold_lock <file> <LOCK_SH|LOCK_EX> <seconds>: a process that holds a flock, like a running job
+  exec "$lock_python" -c 'import fcntl, sys, time
+f = open(sys.argv[1], "a"); fcntl.flock(f, getattr(fcntl, sys.argv[2])); print("held", flush=True); time.sleep(float(sys.argv[3]))' "$1" "$2" "$3"
+}
+wait_held() { local out="$1"; for _ in $(seq 1 50); do [[ -s "$out" ]] && return 0; sleep 0.1; done; return 1; }
+
+safe_home="$runtime_tmp/safe-runtime"
+deploy "$safe_home" env >/dev/null
+deploy "$safe_home" env >/dev/null
+safe_first="$(dirname "$safe_home/$(readlink "$safe_home/.venv")")"
+safe_active_target="$(readlink "$safe_home/.venv")"
+[[ -f "$safe_home/runtime.lock" ]]
+# A running job (shared lock) blocks the third deploy, which would have removed the oldest release.
+oldest="$(ls -1t "$safe_home/releases" | tail -1)"
+hold_lock "$safe_home/runtime.lock" LOCK_SH 30 >"$tmpdir/hold.out" &
+holder=$!
+wait_held "$tmpdir/hold.out"
+set +e
+deploy "$safe_home" env EOS_KB_DEPLOY_WAIT_SECONDS=1 >"$tmpdir/refused.log" 2>&1
+refused_status=$?
+set -e
+kill "$holder" 2>/dev/null || true
+wait "$holder" 2>/dev/null || true
+[[ $refused_status -ne 0 ]]
+grep -Fq "EOS KB deploy refused: a comms job holds $safe_home/runtime.lock" "$tmpdir/refused.log"
+grep -Fq "Nothing was changed" "$tmpdir/refused.log"
+grep -Fq "EOS_KB_DEPLOY_WAIT_SECONDS" "$tmpdir/refused.log"
+[[ "$(readlink "$safe_home/.venv")" == "$safe_active_target" ]]
+[[ "$(find "$safe_home/releases" -mindepth 1 -maxdepth 1 -type d | wc -l | tr -d ' ')" -eq 2 ]]
+[[ -d "$safe_home/releases/$oldest" ]]
+EOS_KB_HOME="$safe_home" "$ROOT/scripts/kb" --help >/dev/null
+# Once the job ends, the deploy goes through and the oldest release is cleaned up.
+deploy "$safe_home" env >/dev/null
+[[ ! -e "$safe_home/releases/$oldest" ]]
+[[ "$(find "$safe_home/releases" -mindepth 1 -maxdepth 1 -type d | wc -l | tr -d ' ')" -eq 2 ]]
+
+# A deploy waits for a job that finishes within the wait time, and only then swaps.
+wait_home="$runtime_tmp/wait-runtime"
+deploy "$wait_home" env >/dev/null
+wait_before="$(readlink "$wait_home/.venv")"
+hold_lock "$wait_home/runtime.lock" LOCK_SH 12 >"$tmpdir/hold2.out" &
+holder=$!
+wait_held "$tmpdir/hold2.out"
+started=$SECONDS
+deploy "$wait_home" env EOS_KB_DEPLOY_WAIT_SECONDS=30 >"$tmpdir/waited.log" 2>&1
+wait "$holder" 2>/dev/null || true
+(( SECONDS - started >= 2 ))
+grep -Fq "waiting for running comms jobs" "$tmpdir/waited.log"
+[[ "$(readlink "$wait_home/.venv")" != "$wait_before" ]]
+
+# A `running` row in a live store whose job lock is held (a runner older than the runtime lock) blocks too.
+live_state="$runtime_tmp/live-state"
+mkdir -p "$live_state/work"
+"$lock_python" -c 'import sqlite3, sys
+c = sqlite3.connect(sys.argv[1]); c.execute("CREATE TABLE runs(id INTEGER PRIMARY KEY, job TEXT, status TEXT)")
+c.execute("INSERT INTO runs(job, status) VALUES (\"triage\", \"running\")"); c.commit()' "$live_state/work/comms.sqlite3"
+live_home="$runtime_tmp/live-runtime"
+deploy "$live_home" env >/dev/null
+live_before="$(readlink "$live_home/.venv")"
+db_before="$(shasum "$live_state/work/comms.sqlite3")"
+# no job lock held: the row is a dead run and does not block
+deploy "$live_home" env "EOS_COMMS_STATE_ROOT=$live_state" >/dev/null
+live_before="$(readlink "$live_home/.venv")"
+hold_lock "$live_state/work/comms-triage.lock" LOCK_EX 30 >"$tmpdir/hold3.out" &
+holder=$!
+wait_held "$tmpdir/hold3.out"
+set +e
+deploy "$live_home" env "EOS_COMMS_STATE_ROOT=$live_state" EOS_KB_DEPLOY_WAIT_SECONDS=1 >"$tmpdir/live-refused.log" 2>&1
+live_status=$?
+set -e
+kill "$holder" 2>/dev/null || true
+wait "$holder" 2>/dev/null || true
+[[ $live_status -ne 0 ]]
+grep -Fq "comms job still running: work/triage (run 1)" "$tmpdir/live-refused.log"
+[[ "$(readlink "$live_home/.venv")" == "$live_before" ]]
+[[ "$(shasum "$live_state/work/comms.sqlite3" | cut -d' ' -f1)" == "$(cut -d' ' -f1 <<<"$db_before")" ]]
+
+# eos-comms runs the release python by its real path, so a deploy that moves the `.venv` symlink while a
+# job runs cannot change which tree the job imports from.
+pin_home="$runtime_tmp/pin-runtime"
+mkdir -p "$pin_home/releases/release.A/.venv/bin" "$pin_home/releases/release.B/.venv/bin"
+for r in A B; do
+  printf '#!/usr/bin/env bash\necho "ran:$0"\n' >"$pin_home/releases/release.$r/.venv/bin/python"
+  chmod +x "$pin_home/releases/release.$r/.venv/bin/python"
+done
+ln -s releases/release.A/.venv "$pin_home/.venv"
+pin_out="$(env -i PATH="/usr/bin:/bin" HOME="$tmpdir/pin-home" EOS_CONFIG_FILE="$tmpdir/none" EOS_KB_HOME="$pin_home" \
+  "$ROOT/scripts/eos-comms" status)"
+pin_resolved="$(cd "$pin_home" && pwd -P)"
+[[ "$pin_out" == "ran:$pin_resolved/releases/release.A/.venv/bin/python" ]]
 
 grep -Fq 'setuptools==' "$ROOT/kb/pyproject.toml"
 grep -Fq 'uv sync --locked --no-dev --no-install-project' "$ROOT/scripts/setup-kb"

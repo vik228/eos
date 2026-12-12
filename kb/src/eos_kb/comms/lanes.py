@@ -24,6 +24,29 @@ def reply_effect(text: str) -> Literal["close", "keep_open"] | None:
     return None
 
 
+_VERIFY_TAIL = re.compile(r"[\s,;:\-]*(?:please check|can you check|pls check|please verify|check now)[\s?!.]*$", re.I)
+_ASK_WORDS = ("your", "you", "kindly", "pls", "please", "need", "approve", "review", "sign", "fill", "send",
+              "update", "share", "confirm", "merge", "reply", "let me know",
+              "check", "fix", "test", "try", "look", "ping", "add", "run", "rerun", "retry", "restart", "deploy",
+              "enable", "disable", "create", "delete", "remove", "change", "set", "open", "close", "schedule",
+              "call", "join", "when")
+_ASK_WORD = re.compile(r"(?<!\w)(?:" + "|".join(re.escape(w) for w in _ASK_WORDS) + r")(?!\w)", re.I)
+
+
+def new_ask_in(text: str) -> bool:
+    """True when the text may ask the user something. Strict on purpose: refusing is the safe side.
+
+    Each sentence loses a verify phrase that ends it ("please check", "can you check", "pls check",
+    "please verify", "check now"). Then any "?" or ask word (you, your, please, need, approve, review ...) in
+    what is left counts as a new ask.
+    """
+    for sentence in re.split(r"(?<=[.!;])\s+|\n+", text or ""):
+        rest = _VERIFY_TAIL.sub("", sentence)
+        if "?" in rest or _ASK_WORD.search(rest):
+            return True
+    return False
+
+
 def apply_user_reply(state: str, text: str) -> str:
     if state == "open_ask" and reply_effect(text) == "close":
         return "closed"

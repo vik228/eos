@@ -24,4 +24,11 @@ if [[ ! -x "$python_bin" ]]; then
   exit 1
 fi
 
+# Pin to the real release directory: a deploy that swaps the `.venv` symlink while this job runs must
+# not change which tree its later imports come from.
+python_dir="$(cd "$(dirname "$python_bin")" 2>/dev/null && pwd -P || true)"
+if [[ -n "$python_dir" && -x "$python_dir/$(basename "$python_bin")" ]]; then
+  python_bin="$python_dir/$(basename "$python_bin")"
+fi
+
 exec "$python_bin" -m eos_kb.comms.cli "$@"

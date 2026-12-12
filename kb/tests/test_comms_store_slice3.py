@@ -49,7 +49,7 @@ def slice2_store(path):
 
 
 def test_migration_5_is_the_shared_layer():
-    assert [v for v, _ in store.MIGRATIONS] == [1, 2, 3, 4, 5, 6, 7]
+    assert [v for v, _ in store.MIGRATIONS] == [1, 2, 3, 4, 5, 6, 7, 8]
     assert "seed_claims" in store.MIGRATIONS[4][1] and "seed_claims" not in store.MIGRATIONS[3][1]
 
 
@@ -61,8 +61,8 @@ def test_version_4_store_with_data_upgrades_to_latest(tmp_path):
     assert set(before.values()) == {1}
 
     conn = store.connect(path)
-    assert store.schema_version(conn) == 7
-    assert [r[0] for r in conn.execute("SELECT version FROM schema_version ORDER BY version")] == [1, 2, 3, 4, 5, 6, 7]
+    assert store.schema_version(conn) == 8
+    assert [r[0] for r in conn.execute("SELECT version FROM schema_version ORDER BY version")] == [1, 2, 3, 4, 5, 6, 7, 8]
     assert counts(conn) == before
     assert SLICE3_TABLES <= tables(conn)
     assert all(conn.execute(f"SELECT COUNT(*) FROM {t}").fetchone()[0] == 0 for t in SLICE3_TABLES)
@@ -77,4 +77,4 @@ def test_version_4_store_with_data_upgrades_to_latest(tmp_path):
     conn.close()
 
     again = store.connect(path)  # a second open is a no-op
-    assert store.schema_version(again) == 7 and counts(again) == before
+    assert store.schema_version(again) == 8 and counts(again) == before

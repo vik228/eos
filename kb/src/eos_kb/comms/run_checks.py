@@ -18,7 +18,7 @@ from .errors import CommsError
 from .notify import guess_hit
 from .thread_identity import canonical_thread_id
 from .agent_log import LOCAL_TOOLS, SEND_VERBS, ToolCall, _verb, _words
-from .shell_text import kb_comms_calls, simple_commands, unwrap
+from .shell_text import dynamic_findings, kb_comms_calls, simple_commands, unwrap
 
 # The comms write tools that save a thread, and the argument that names it.
 _THREAD_ARG = {"comms_thread_upsert": "id", "comms_triage_put": "thread_id", "comms_card_put": "thread_id",
@@ -230,6 +230,7 @@ def find_governance_violations(calls: Iterable[ToolCall], kb_write: str) -> list
     for call in calls:
         if call.name in _SHELL_TOOLS and isinstance(call.args.get("command"), str):
             found += [f"{call.name}: {text}" for text in _shell_governance(call.args["command"], kb_write)]
+            found += [f"{call.name}: {text}" for text in dynamic_findings(call.args["command"])]
         elif _tool_name(call.name) in _USER_SIGNAL_TOOLS:
             found.append(f"{call.name}: a job wrote a user-signal label, which is chat-only")
         elif kb_write == "none" and _tool_name(call.name) in _PROPOSE_TOOLS:
@@ -245,7 +246,7 @@ _GH_TOKEN_FLAG = re.compile(r"^(?:--show-token|-[A-Za-z]*t[A-Za-z]*)$")  # print
 _GH_VALUE_OPTIONS = frozenset({"-R", "--repo", "--hostname"})
 _WRAPPERS = frozenset({"env", "sudo", "command", "time", "nohup", "exec", "xargs", "builtin", "timeout"})
 _ASSIGNMENT = re.compile(r"^[A-Za-z_]\w*=")
-_GH_TEXT = re.compile(_CMD + r"(?:\S*/)?[\"']?gh[\"']?(?=\s)")
+_GH_TEXT = re.compile(_CMD + r"(?:\S*/)?[\"']?gh[\"']?(?=[\s)`\"'])")
 
 
 def _gh_command(words: list[str]) -> list[str] | None:
