@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -35,6 +36,15 @@ def _parser() -> argparse.ArgumentParser:
     run.add_argument("job")
     run.add_argument("--dry", action="store_true")
     sub.add_parser("status")
+    back = sub.add_parser("backfill", help="read older history of watched conversations (plan only without --yes)")
+    back.add_argument("--days", type=int, required=True, help="how far back to read, 1-90")
+    back.add_argument("--conversation", action="append", default=None, metavar="ID",
+                      help="a watched conversation id (repeatable; default: every watched conversation)")
+    back.add_argument("--max-messages", type=int, default=200, help="messages read per conversation (default 200)")
+    back.add_argument("--dry-run", action="store_true", help="print the plan and do nothing (the default)")
+    back.add_argument("--yes", action="store_true", help="actually run the backfill")
+    tokens = sub.add_parser("token-report", help="what one agent run loaded and spent, from its output log")
+    tokens.add_argument("agent_run_id", help="the agent run id (or a path to an output.log)")
     index = sub.add_parser("reindex", help="rebuild the case index from the KB")
     index.add_argument("--kb", default=None, help="KB root (default: the profile's knowledge root)")
     auto = sub.add_parser("autonomy", help="show the shadow and guess reports; grant or revoke at a terminal")
@@ -83,6 +93,41 @@ def _run(args: argparse.Namespace, cfg: CommsConfig) -> int:
         print(f"{result.job}: {result.status}" + (f" ({result.note})" if result.note else ""))
         code = max(code, result.exit_code)
     return code
+
+
+def _backfill(args: argparse.Namespace, cfg: CommsConfig) -> int:
+    from . import backfill
+
+    conn = store.open_store(cfg.profile)
+    try:
+        plan = backfill.build_plan(cfg, conn, days=args.days, conversations=args.conversation,
+                                   max_messages=args.max_messages)
+        dry = args.dry_run or not args.yes
+        print(backfill.render_plan(plan, dry=dry))
+        if dry:
+            return 0
+        result = backfill.run_backfill(cfg.profile, cfg=cfg, conn=conn, plan=plan)
+    finally:
+        conn.close()
+    print(f"{result.job}: {result.status}" + (f" ({result.note})" if result.note else ""))
+    return result.exit_code
+
+
+def _token_report(args: argparse.Namespace, cfg: CommsConfig) -> int:
+    from . import harness
+
+    path = Path(args.agent_run_id).expanduser()
+    if not path.is_file():
+        from eos_kb import remote_agents
+
+        run_id = args.agent_run_id
+        if not re.fullmatch(r"[A-Za-z0-9_.-]{1,80}", run_id):
+            raise CommsError(f"agent_run_id: {run_id!r} is not a run id", "agent_run_id")
+        path = remote_agents._runs_root(cfg.profile) / run_id / "output.log"
+    if not path.is_file():
+        raise CommsError(f"agent_run_id: no output log at {path}", "agent_run_id")
+    print(harness.render_token_report(harness.token_report(path)))
+    return 0
 
 
 def _status(cfg: CommsConfig, conn=None) -> int:
@@ -213,6 +258,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             return _run(args, cfg)
         if args.command == "status":
             return _status(cfg)
+        if args.command == "backfill":
+            return _backfill(args, cfg)
+        if args.command == "token-report":
+            return _token_report(args, cfg)
         if args.command == "reindex":
             return _reindex(args, cfg)
         if args.command == "autonomy":

@@ -104,9 +104,14 @@ COMMS_TOOL_DEFINITIONS: list[dict[str, Any]] = [
           "with 'nothing now, waiting on ' and a name. remark is one line, required when the thread has a "
           "maybe_same link, and must name each linked thread. reads lists the thread ids ('<conversation>:<ts>') or Slack permalinks you read "
           "in full (never message text; anything else is refused) and must include this thread; it is stored and checked against your real read calls. live_state is one line on what was checked just now, for "
-          "example 'PR 42 merged (checked via gh)' or 'state not checked'.",
+          "example 'PR 42 merged (checked via gh)' or 'state not checked'. checks (optional, at most 6) lists what the "
+          "read-only investigation looked at: each item is {what, result} or {what, not_checked}, one-line status "
+          "only (what at most 80 characters, result and not_checked at most 160), no data rows, no log lines, "
+          "no secrets; text that looks like a secret or connection string is refused.",
           {"thread_id": _S, "run_id": {"type": ["integer", "string"]}, "body_md": _S, "live_state": _S,
            "title": _S, "action": _S, "remark": _S, "reads": {"type": "array", "items": _S},
+           "checks": {"type": "array", "maxItems": 6, "items": {"type": "object", "properties": {
+               "what": _S, "result": _S, "not_checked": _S}, "required": ["what"]}},
            "replaces": _I, "pointers": {"type": ["array", "object"]}},
           ("thread_id", "run_id", "body_md", "live_state", "title", "action", "reads"), write=True),
     _tool("comms_link_put", "Link two threads. kind same_matter: thread_id is the secondary (for example a "
