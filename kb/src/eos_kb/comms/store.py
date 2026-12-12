@@ -166,9 +166,14 @@ ALTER TABLE cards ADD COLUMN reads_json TEXT;
 ALTER TABLE cards ADD COLUMN format_version INTEGER;
 """
 
+# What the card job checked (or could not check): a JSON list of {what, result} or {what, not_checked}.
+_MIGRATION_9 = """
+ALTER TABLE cards ADD COLUMN checks_json TEXT;
+"""
+
 MIGRATIONS: tuple[tuple[int, str], ...] = (
     (1, _MIGRATION_1), (2, _MIGRATION_2), (3, _MIGRATION_3), (4, _MIGRATION_4), (5, _MIGRATION_5),
-    (6, _MIGRATION_6), (7, _MIGRATION_7), (8, _MIGRATION_8))
+    (6, _MIGRATION_6), (7, _MIGRATION_7), (8, _MIGRATION_8), (9, _MIGRATION_9))
 
 
 def _migration_6_step(conn: sqlite3.Connection, now: str) -> None:

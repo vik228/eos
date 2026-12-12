@@ -192,6 +192,17 @@ write tool (`comms_thread_upsert`, `comms_triage_put`, `comms_card_put`,
 - Migration 8 adds `cards.reads_json` (the `reads` list as given) and
   `cards.format_version` (NULL for a card written before versions; the current
   format is 2, `CARD_FORMAT_VERSION`). `comms_card_put` stores both.
+- Migration 9 adds `cards.checks_json`. `comms_card_put` takes an optional `checks` list (at most 6) of
+  `{what, result}` or `{what, not_checked}`, one line each, filtered like the other card fields. The body gets
+  `Checked: <what> - <result>` or `Not checked: <what> (<reason>)` lines when absent.
+- Investigation (`comms/investigate.py`): the card job may do read-only checks per ask type (schema change set
+  and CDC through `nova-gateway` `nova_call` read refs, prod issues through `ctrlb` read tools, PRs through
+  `gh`). Config `card.investigate_max_calls` (default 4, 0-20, 0 = off) and `card.investigation_servers`
+  (default `["nova-gateway", "ctrlb"]`; only known servers). The allow-lists are code constants. The run context
+  key `investigation` holds `budget_calls_per_card`, `servers` and `ask_types`.
+  `investigation_findings(tool_calls)` returns one note per call on an investigation server to a tool that is not
+  a read tool, or a `nova_call` whose ref (final segment) is not a read ref. Notes name tools and refs only.
+  An unreachable server is recorded as a `not_checked` entry, never retried elsewhere.
 - After a `card_research` run, `card_reads.unread_card_reads(conn, run_id,
   tool_calls)` compares each card's `reads` with the run's successful
   `slack_read_thread` calls (channel and ts; a thread id, a permalink or a
@@ -250,14 +261,35 @@ write tool (`comms_thread_upsert`, `comms_triage_put`, `comms_card_put`,
 - A watch entry given by a plain name (not an id) also matches the conversation
   name.
 
-### Read-only access the card job does not have yet
+### Investigation access
 
-The card says "state not checked" for these until a read-only tool exists:
+The card job checks state through read-only tools only: `nova-gateway` (schema
+change sets, CDC and connection status through allow-listed `nova_call` refs),
+`ctrlb` (logs and alerts) and read-only `gh`. When a server is not reachable in
+the job's environment, the card says "Not checked: <what> (<server> not
+reachable)". A call to a write tool or a write ref on these servers makes the run
+`violated`. A card that claims a check with no matching successful call in the run
+is flagged "Not verified".
 
-- Data Layer change sets: a read-only change-set status or list API or MCP tool.
-- Prod issues: read-only log or alert search, for example an observability
-  MCP's search tools.
-- Connection state: a read-only health or connection status endpoint.
+### Backfill
+
+`eos-comms backfill --days N [--conversation ID]... [--max-messages 200] [--yes]` reads history older
+than `sync.first_read_days` for watched conversations, through the sync job's agent and skill. Without
+`--yes` (or with `--dry-run`) it only prints the plan: conversations, window, estimated runs (5
+conversations per run) and today's cap use. It respects the daily cap, the runtime lock and the job
+lock, and also holds the sync lock, so no sync runs meanwhile. Each batch is a `runs` row with job
+`backfill`. It never moves a live cursor: the agent is told not to save one, and any cursor that
+changed is restored and the run is `violated`.
+
+### Token trim
+
+Every claude comms run starts with `--disable-slash-commands` (the job skill is already in the prompt),
+`--disallowedTools` (Workflow, Cron*, PublishPlugin, DesignSync, RemoteTrigger, NotebookEdit,
+Agent/Task, Skill, WebSearch, WebFetch, worktree tools, Monitor, PushNotification, ScheduleWakeup), and
+the plugins from the config's `enabledPlugins` switched off through the one `--settings` argument. The
+claude.ai connectors and the KB stay. card_research without `mcp_servers` keeps the chat source servers,
+the KB servers named by the other jobs, and `card.investigation_servers`. Measure a run with
+`eos-comms token-report <agent_run_id>`.
 
 ## Slice 2: cases, guesses, sitting, autonomy
 

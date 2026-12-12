@@ -76,7 +76,7 @@ def migrated(tmp_path):
 
 def test_v5_store_with_data_migrates(tmp_path):
     conn, (c1, c2, c3) = migrated(tmp_path)
-    assert store.schema_version(conn) == 8
+    assert store.schema_version(conn) == 9
     ids = {r["id"] for r in conn.execute("SELECT id FROM threads")}
     assert ids == {K, REPLY, OTHER}
     root = conn.execute("SELECT * FROM threads WHERE id = ?", (K,)).fetchone()

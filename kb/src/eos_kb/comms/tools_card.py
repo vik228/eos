@@ -137,14 +137,59 @@ def _refresh_error(tid: str, open_id: int) -> CommsError:
                       "replaces")
 
 
-def _with_lines(body: str, live: str, action: str, remark: str | None, linked: list[str]) -> str:
-    """Append Action, Remark and Linked lines, then the Live state line last, each only when absent."""
+MAX_CHECKS = 6
+_CHECK_LIMITS = {"what": 80, "result": 160, "not_checked": 160}
+_SECRET_PATTERNS = tuple(re.compile(p, re.IGNORECASE) for p in (
+    r"[a-z][a-z0-9+.-]*://[^\s/@:]+:[^\s/@]+@", r"password\s*[=:]", r"passwd\s*=", r"token\s*[=:]", r"secret\s*[=:]",
+    r"bearer\s", r"AKIA[0-9A-Z]{16}", r"xox[abpr]-", r"-----BEGIN", r"[A-Za-z0-9+/=_-]{40,}",
+    r"(?:postgres(?:ql)?|mysql|mongodb(?:\+srv)?|redis|rediss|amqp)://"))
+
+
+def _check_text(value: object, label: str, kind: str) -> str:
+    text = _one_line(value, label)
+    if len(text) > _CHECK_LIMITS[kind]:
+        raise CommsError(f"{label} is over {_CHECK_LIMITS[kind]} characters; write a one-line status", "checks")
+    if any(p.search(text) for p in _SECRET_PATTERNS):
+        raise CommsError(f"{label} looks like a secret or connection string; checks hold a one-line status "
+                         "only, no data rows, log lines or secrets", "checks")
+    return text
+
+
+def _clean_checks(checks: object) -> list[dict[str, str]]:
+    """Validate the optional `checks` list: {what, result} or {what, not_checked}, one line each, at most 6."""
+    if checks is None:
+        return []
+    if not isinstance(checks, list) or len(checks) > MAX_CHECKS:
+        raise CommsError(f"checks must be a list of at most {MAX_CHECKS} objects", "checks")
+    out: list[dict[str, str]] = []
+    for i, item in enumerate(checks):
+        if not isinstance(item, dict) or not set(item) <= {"what", "result", "not_checked"} or "what" not in item:
+            raise CommsError(f"checks[{i}] must be {{what, result}} or {{what, not_checked}}", "checks")
+        if ("result" in item) == ("not_checked" in item):
+            raise CommsError(f"checks[{i}] needs exactly one of result or not_checked", "checks")
+        key = "result" if "result" in item else "not_checked"
+        out.append({"what": _check_text(item["what"], f"checks[{i}].what", "what"),
+                    key: _check_text(item[key], f"checks[{i}].{key}", key)})
+        if not out[-1]["what"] or not out[-1][key]:
+            raise CommsError(f"checks[{i}] has an empty field", "checks")
+    return out
+
+
+def _check_lines(checks: list[dict[str, str]]) -> list[str]:
+    return [f"Checked: {c['what']} - {c['result']}" if "result" in c else f"Not checked: {c['what']} ({c['not_checked']})"
+            for c in checks]
+
+
+def _with_lines(body: str, live: str, action: str, remark: str | None, linked: list[str],
+                checks: list[dict[str, str]] | None = None) -> str:
+    """Append Action, Remark, Linked and check lines, then the Live state line last, each only when absent."""
     present = {line.strip().lower() for line in body.splitlines()}
     have = lambda prefix: any(p.startswith(prefix) for p in present)  # noqa: E731
     extra = []
     for prefix, value in (("Action:", action), ("Remark:", remark), ("Linked:", ", ".join(linked))):
         if value and not have(prefix.lower()):
             extra.append(f"{prefix} {value}")
+    extra.extend(line for line in _check_lines(checks or []) if line.strip().lower() not in present)
     if not have(_LIVE_PREFIX):
         extra.append(f"Live state: {live}")
     return "\n".join([body.rstrip(), *extra]) if extra else body
@@ -154,19 +199,21 @@ def comms_card_put(profile: str, *, environ: Mapping[str, str] | None = None,
                    conn: sqlite3.Connection | None = None, now: datetime | None = None,
                    thread_id: str = "", run_id: Any = None, body_md: str = "", live_state: str = "",
                    replaces: Any = None, pointers: Any = None, title: Any = None, action: Any = None,
-                   remark: Any = None, reads: Any = None) -> dict[str, Any]:
+                   remark: Any = None, reads: Any = None, checks: Any = None) -> dict[str, Any]:
     tid, body = text_arg(thread_id, "thread_id"), text_arg(body_md, "body_md")
     live = text_arg(live_state, "live_state")
     if "\n" in live:
         raise CommsError("live_state must be one line", "live_state")
     title_text, action_text = _one_line(title, "title"), _one_line(action, "action")
     remark_text = None if remark is None or remark == "" else _one_line(remark, "remark")
+    check_list = _clean_checks(checks)
     _check_title(title_text)
     _check_no_reply("body_md", body)
     _check_no_reply("live_state", live)
     filters = config(profile, environ).filters
     for field, value in (("body_md", body), ("live_state", live), ("title", title_text),
-                         ("action", action_text), ("remark", remark_text or "")):
+                         ("action", action_text), ("remark", remark_text or ""),
+                         *((f"checks[{i}]", " ".join(c.values())) for i, c in enumerate(check_list))):
         hit = term_hit(value, filters)
         if hit is not None:
             raise CommsError(f"{field} contains a {hit} term; rewrite the card without sensitive content", field)
@@ -191,7 +238,7 @@ def comms_card_put(profile: str, *, environ: Mapping[str, str] | None = None,
         _check_secondary_reads(db, tid, reads)
         _check_action(action_text, row["state"], row["lane"])
         _check_remark(db, tid, remark_text)
-        body = _with_lines(body, live, action_text, remark_text, linked_ids(db, tid))
+        body = _with_lines(body, live, action_text, remark_text, linked_ids(db, tid), check_list)
         open_card = db.execute("SELECT id FROM cards WHERE thread_id = ? AND status = 'open'", (tid,)).fetchone()
         if open_card is not None and replaces_id != open_card["id"]:
             raise _refresh_error(tid, open_card["id"])
@@ -202,10 +249,10 @@ def comms_card_put(profile: str, *, environ: Mapping[str, str] | None = None,
         try:
             cur = db.execute(
                 "INSERT INTO cards(thread_id, run_id, created_at, body_md, pointers_json, status, title, action, "
-                "remark, reads_json, format_version) VALUES (?,?,?,?,?, 'open', ?,?,?,?,?)",
+                "remark, reads_json, format_version, checks_json) VALUES (?,?,?,?,?, 'open', ?,?,?,?,?,?)",
                 (tid, run_id, iso(moment(now)), body, json.dumps(pointers if pointers is not None else []),
                  title_text, action_text, remark_text, json.dumps(reads),
-                 CARD_FORMAT_VERSION))
+                 CARD_FORMAT_VERSION, json.dumps(check_list) if check_list else None))
             db.execute("UPDATE threads SET title = ? WHERE id = ?", (title_text, tid))
         except sqlite3.IntegrityError as exc:  # the one-open-card index
             raise CommsError(f"thread {tid} already has an open card; pass replaces with its id", "replaces") from exc
