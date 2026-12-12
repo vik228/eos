@@ -8,7 +8,7 @@ from pathlib import Path
 import pytest
 import yaml
 from comms_case_support import case_text, kb, user_confirms  # noqa: F401
-from comms_support import NOW, PROFILE, call, conn, seed_thread  # noqa: F401
+from comms_support import NOW, PROFILE, call, conn, seed_thread, tid_of  # noqa: F401
 from comms_support import env as base_env
 
 from eos_kb.comms.errors import CommsError
@@ -83,16 +83,16 @@ def test_observation_put_filters_and_counts(env, conn, kb):
 
 
 def _guess(env, conn, backing):
-    seed_thread(env, conn, "T1")
-    return call(env, conn, "comms_guess_put", thread_id="T1", predicted_call="pair the migrations",
+    seed_thread(env, conn, tid_of("T1"))
+    return call(env, conn, "comms_guess_put", thread_id=tid_of("T1"), predicted_call="pair the migrations",
                 backing_cases=backing, confidence=0.7)["guess_id"]
 
 
 def test_guess_put_validates_backing_cases_and_stores_kind(env, conn, kb):
     indexed(conn, kb)
-    seed_thread(env, conn, "T1")
+    seed_thread(env, conn, tid_of("T1"))
     with pytest.raises(CommsError) as exc:
-        call(env, conn, "comms_guess_put", thread_id="T1", predicted_call="x", backing_cases=["nope"], confidence=0.5)
+        call(env, conn, "comms_guess_put", thread_id=tid_of("T1"), predicted_call="x", backing_cases=["nope"], confidence=0.5)
     assert exc.value.key == "backing_cases"
     gid = _guess(env, conn, ["migration-ordering"])
     row = conn.execute("SELECT * FROM guesses WHERE id = ?", (gid,)).fetchone()
@@ -131,35 +131,35 @@ def test_guess_score_has_no_by_argument(env):
 
 def test_decisions_lane_needs_a_latest_conflict_or_none(env, conn, kb):
     indexed(conn, kb)
-    seed_thread(env, conn, "T1")
+    seed_thread(env, conn, tid_of("T1"))
     with pytest.raises(CommsError) as exc:
-        call(env, conn, "comms_triage_put", thread_id="T1", lane="decisions")
+        call(env, conn, "comms_triage_put", thread_id=tid_of("T1"), lane="decisions")
     assert exc.value.key == "conflicts_with"
     with pytest.raises(CommsError) as exc:
-        call(env, conn, "comms_triage_put", thread_id="T1", lane="decisions", conflicts_with="migration-ordering#1")
+        call(env, conn, "comms_triage_put", thread_id=tid_of("T1"), lane="decisions", conflicts_with="migration-ordering#1")
     assert "migration-ordering#2" in str(exc.value) and "migration-ordering#3" in str(exc.value)
-    assert conn.execute("SELECT lane FROM threads WHERE id = 'T1'").fetchone()[0] is None
+    assert conn.execute("SELECT lane FROM threads WHERE id = ?", (tid_of("T1"),)).fetchone()[0] is None
     with pytest.raises(CommsError):
-        call(env, conn, "comms_triage_put", thread_id="T1", lane="decisions", conflicts_with="migration-ordering#9")
-    call(env, conn, "comms_triage_put", thread_id="T1", lane="decisions", conflicts_with="migration-ordering#3")
-    assert conn.execute("SELECT lane, conflicts_with FROM threads WHERE id = 'T1'").fetchone()[:] == (
+        call(env, conn, "comms_triage_put", thread_id=tid_of("T1"), lane="decisions", conflicts_with="migration-ordering#9")
+    call(env, conn, "comms_triage_put", thread_id=tid_of("T1"), lane="decisions", conflicts_with="migration-ordering#3")
+    assert conn.execute("SELECT lane, conflicts_with FROM threads WHERE id = ?", (tid_of("T1"),)).fetchone()[:] == (
         "decisions", "migration-ordering#3")
-    call(env, conn, "comms_triage_put", thread_id="T1", lane="decisions", conflicts_with="none")
-    assert conn.execute("SELECT conflicts_with FROM threads WHERE id = 'T1'").fetchone()[0] == "none"
+    call(env, conn, "comms_triage_put", thread_id=tid_of("T1"), lane="decisions", conflicts_with="none")
+    assert conn.execute("SELECT conflicts_with FROM threads WHERE id = ?", (tid_of("T1"),)).fetchone()[0] == "none"
 
 
 def test_conflicts_with_is_not_allowed_with_other_lanes(env, conn, kb):
     indexed(conn, kb)
-    seed_thread(env, conn, "T1")
+    seed_thread(env, conn, tid_of("T1"))
     for lane in ("asks", "waiting", None):
         with pytest.raises(CommsError) as exc:
-            call(env, conn, "comms_triage_put", thread_id="T1", lane=lane, conflicts_with="none")
+            call(env, conn, "comms_triage_put", thread_id=tid_of("T1"), lane=lane, conflicts_with="none")
         assert exc.value.key == "conflicts_with"
     with pytest.raises(CommsError):  # without a lane in the same call
-        call(env, conn, "comms_triage_put", thread_id="T1", conflicts_with="none")
-    call(env, conn, "comms_triage_put", thread_id="T1", lane="decisions", conflicts_with="none")
-    call(env, conn, "comms_triage_put", thread_id="T1", lane="asks")
-    assert conn.execute("SELECT conflicts_with FROM threads WHERE id = 'T1'").fetchone()[0] is None
+        call(env, conn, "comms_triage_put", thread_id=tid_of("T1"), conflicts_with="none")
+    call(env, conn, "comms_triage_put", thread_id=tid_of("T1"), lane="decisions", conflicts_with="none")
+    call(env, conn, "comms_triage_put", thread_id=tid_of("T1"), lane="asks")
+    assert conn.execute("SELECT conflicts_with FROM threads WHERE id = ?", (tid_of("T1"),)).fetchone()[0] is None
 
 
 def test_dispatch_resolves_kb_root_internally(env, kb):
@@ -202,10 +202,10 @@ def test_new_kb_comms_verbs_work_through_the_cli(env, kb, monkeypatch, capsys):
     assert code == ExitCode.SUCCESS and out["data"]["results"][0]["case_id"] == "hotfix-review"
     assert run("observation-put", text="Pairs backfills", category="process", case_ref="hotfix-review")[0] == 0
     conv = {"id": "C0TEST0001", "source": "chat", "name": "team-a", "kind": "channel"}
-    thread = {"id": "T1", "conversation_id": "C0TEST0001", "root_ts": "1", "permalink": "https://example.slack.com/a",
+    thread = {"conversation_id": "C0TEST0001", "root_ts": "1", "permalink": "https://example.slack.com/a",
               "parts": [{"text": "Please review PR 42"}], "state": "open_ask"}
     assert run("conversation-upsert", **conv)[0] == 0 and run("thread-upsert", **thread)[0] == 0
-    code, out = run("guess-put", thread_id="T1", predicted_call="ship it", backing_cases=[], confidence=0.5)
+    code, out = run("guess-put", thread_id="C0TEST0001:1", predicted_call="ship it", backing_cases=[], confidence=0.5)
     gid = out["data"]["guess_id"]
     code, out = run("guess-score", guess_id=gid, real_call="ship it", verdict="match")
     assert code == ExitCode.SUCCESS and out["data"]["score"] == "match"
@@ -218,7 +218,7 @@ def test_new_kb_comms_verbs_work_through_the_cli(env, kb, monkeypatch, capsys):
 def test_stored_guess_is_shown_with_its_id_and_auto_scored(env, conn, kb):
     indexed(conn, kb)
     gid = _guess(env, conn, ["migration-ordering"])
-    call(env, conn, "comms_card_put", thread_id="T1", run_id=1, body_md="[decisions] T1")
+    call(env, conn, "comms_card_put", live_state="state not checked", thread_id=tid_of("T1"), run_id=1, body_md="[decisions] T1")
     card_id = conn.execute("SELECT id FROM cards").fetchone()[0]
     threads = call(env, conn, "comms_threads")
     guess = threads["threads"][0]["guesses"][0]

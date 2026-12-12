@@ -54,10 +54,16 @@ COMMS_TOOL_DEFINITIONS: list[dict[str, Any]] = [
           {"run_id": {"type": ["integer", "string"]}, "conversation_id": _S, "reason": _S},
           ("run_id", "conversation_id", "reason"), write=True),
     _tool("comms_thread_upsert", "Save a thread from tagged message parts. The sensitivity filter runs here; "
-          "raw text is never stored. user_reply (optional) only updates the ask state and is not stored.",
-          {"id": _S, "conversation_id": _S, "root_ts": _S, "permalink": _S, "parts": _PARTS, "state": _STATE,
-           "author": _S, "title": _S, "last_activity_at": _S, "user_reply": _S},
-          ("id", "conversation_id", "root_ts", "permalink", "parts"), write=True),
+          "raw text is never stored. The id is built by the tool as <conversation_id>:<root_ts> (the thread's "
+          "root message ts, not a reply ts); do not invent one. A closed thread stays closed unless "
+          "last_activity_at is newer than the close. reply_by (user, asker or other) with reply_text (the latest "
+          "reply, used only for this rule, never stored) and handover_to (a person's name) update the ask "
+          "state and lane. user_reply is the same as reply_by user.",
+          {"id": {**_S, "description": "Optional. Built by the tool as <conversation_id>:<root_ts>; a different value is refused."},
+           "conversation_id": _S, "root_ts": _S, "permalink": _S, "parts": _PARTS, "state": _STATE,
+           "author": _S, "title": _S, "last_activity_at": _S, "user_reply": _S,
+           "reply_by": {"type": "string", "enum": ["user", "asker", "other"]}, "reply_text": _S, "handover_to": _S},
+          ("conversation_id", "root_ts", "permalink", "parts"), write=True),
     _tool("comms_triage_put", "Set lane and rank inputs for a thread. When lane is omitted only the given urgent, stakes, "
           "blocked, owner and author_rank fields change: lane, state and triage time stay (use this to flag "
           "urgent). Pass lane null when the thread needs nothing (info, triaged).",
@@ -66,9 +72,12 @@ COMMS_TOOL_DEFINITIONS: list[dict[str, Any]] = [
            "conflicts_with": {**_S, "description": "Only with lane decisions: 'none' or the latest sub-decision id, "
                               "for example release-freeze#3. A superseded id is refused."}},
           ("thread_id",), write=True),
-    _tool("comms_card_put", "Store the researched card for a thread.",
-          {"thread_id": _S, "run_id": {"type": ["integer", "string"]}, "body_md": _S,
-           "pointers": {"type": ["array", "object"]}}, ("thread_id", "run_id", "body_md"), write=True),
+    _tool("comms_card_put", "Store the researched card for a thread. One open card per thread: pass replaces with "
+          "its id to refresh it. Refused for a closed thread. live_state is one line on what was checked just "
+          "now, for example 'PR 42 merged (checked via gh)' or 'state not checked'.",
+          {"thread_id": _S, "run_id": {"type": ["integer", "string"]}, "body_md": _S, "live_state": _S,
+           "replaces": _I, "pointers": {"type": ["array", "object"]}},
+          ("thread_id", "run_id", "body_md", "live_state"), write=True),
     _tool("comms_guess_put", "Store a labelled guess for a thread. backing_cases must be existing case ids. "
           "A guess never enters a draft or a posted message.",
           {"thread_id": _S, "predicted_call": _S, "backing_cases": {"type": "array", "items": _S},

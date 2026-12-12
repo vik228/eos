@@ -33,8 +33,9 @@ _NETWORK_RE = re.compile(
     r"|chat\.postMessage|/dev/(?:tcp|udp)/")
 _DEV_NET = re.compile(r"/dev/(?:tcp|udp)/")  # bash network redirects, checked on the whole command
 _GH_RE = re.compile(_CMD_START + r"(?:\S*/)?[\"']?gh[\"']?(?=\s)(?:\s+(\S+))?(?:\s+(\S+))?")
+_GH_TOKEN = re.compile(_CMD_START + r"(?:\S*/)?[\"']?gh[\"']?\s+auth\s+status\b[^;&|\n]*\s(?:--show-token|-[A-Za-z]*t[A-Za-z]*)(?=\s|$)")
 _GH_READ = {("pr", "view"), ("pr", "list"), ("pr", "diff"), ("pr", "checks"),
-            ("issue", "view"), ("issue", "list")}
+            ("issue", "view"), ("issue", "list"), ("pr", "status"), ("auth", "status")}
 
 
 @dataclass(frozen=True)
@@ -224,6 +225,8 @@ def _shell_violation(command: str) -> bool:
     view = data_view(command)
     text = view if view is not None else command.strip()
     if _NETWORK_RE.search(text) or _DEV_NET.search(command):
+        return True
+    if _GH_TOKEN.search(text):
         return True
     return any((m.group(1), m.group(2)) not in _GH_READ for m in _GH_RE.finditer(text))
 

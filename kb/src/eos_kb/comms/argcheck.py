@@ -10,6 +10,7 @@ from typing import Any, Iterator, Mapping, Sequence
 from .config import CommsConfig, load_config
 from .errors import CommsError
 from .store import open_store, utc_now
+from .thread_identity import unknown_thread_error
 
 
 def text_arg(value: object, key: str, *, required: bool = True) -> str | None:
@@ -71,5 +72,5 @@ def moment(now: datetime | None) -> datetime:
 def thread_row(conn: sqlite3.Connection, thread_id: str) -> dict[str, Any]:
     row = conn.execute("SELECT * FROM threads WHERE id = ?", (thread_id,)).fetchone()
     if row is None:
-        raise CommsError(f"unknown thread: {thread_id}", "thread_id")
+        raise unknown_thread_error(conn, thread_id)
     return dict(row)

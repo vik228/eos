@@ -14,7 +14,9 @@ import sqlite3
 from pathlib import Path
 from typing import Any, Iterable
 
+from .errors import CommsError
 from .notify import guess_hit
+from .thread_identity import canonical_thread_id
 from .agent_log import LOCAL_TOOLS, SEND_VERBS, ToolCall, _verb, _words
 from .shell_text import kb_comms_calls, simple_commands, unwrap
 
@@ -36,6 +38,23 @@ def _tool_name(name: str) -> str:
     return name.split("__")[-1]
 
 
+def _thread_key(tool: str, args: dict[str, Any]) -> str | None:
+    """The thread a save names. `comms_thread_upsert` builds its id from conversation_id and root_ts, so a
+    call without `id` is keyed by the canonical id; a given id is the fallback."""
+    key = _THREAD_ARG.get(tool)
+    if not key:
+        return None
+    value = args.get(key)
+    if tool == "comms_thread_upsert" and args.get("conversation_id") is not None and args.get("root_ts") is not None:
+        try:
+            return canonical_thread_id(str(args["conversation_id"]), str(args["root_ts"]))
+        except CommsError:
+            pass
+    if isinstance(value, (str, int)) and str(value).strip():
+        return str(value).strip()
+    return None
+
+
 def items_touched(calls: Iterable[ToolCall]) -> int:
     """Distinct threads the agent saved through a comms write tool or `kb comms` command that did not fail."""
     seen: set[str] = set()
@@ -46,10 +65,9 @@ def items_touched(calls: Iterable[ToolCall]) -> int:
         if call.name in _SHELL_TOOLS and isinstance(call.args.get("command"), str):
             saves = [("comms_" + verb.replace("-", "_"), args) for verb, args in kb_comms_calls(call.args["command"])]
         for tool, args in saves:
-            key = _THREAD_ARG.get(tool)
-            value = args.get(key) if key else None
-            if key and isinstance(value, (str, int)) and str(value).strip():
-                seen.add(str(value).strip())
+            thread = _thread_key(tool, args)
+            if thread:
+                seen.add(thread)
     return len(seen)
 
 
@@ -217,6 +235,90 @@ def find_governance_violations(calls: Iterable[ToolCall], kb_write: str) -> list
         elif kb_write == "none" and _tool_name(call.name) in _PROPOSE_TOOLS:
             found.append(f"{call.name}: proposed to the KB in a job with kb_write none")
     return found
+
+
+# `gh` is allowed read-only: look at a pull request, or check that gh is signed in. Everything else
+# (merge, review, comment, close, edit, api, repo and issue writes) is a violation.
+_GH_ALLOWED = frozenset({("pr", "view"), ("pr", "list"), ("pr", "checks"), ("pr", "status"), ("pr", "diff"),
+                         ("issue", "view"), ("issue", "list"), ("auth", "status")})
+_GH_TOKEN_FLAG = re.compile(r"^(?:--show-token|-[A-Za-z]*t[A-Za-z]*)$")  # prints the auth token
+_GH_VALUE_OPTIONS = frozenset({"-R", "--repo", "--hostname"})
+_WRAPPERS = frozenset({"env", "sudo", "command", "time", "nohup", "exec", "xargs", "builtin", "timeout"})
+_ASSIGNMENT = re.compile(r"^[A-Za-z_]\w*=")
+_GH_TEXT = re.compile(_CMD + r"(?:\S*/)?[\"']?gh[\"']?(?=\s)")
+
+
+def _gh_command(words: list[str]) -> list[str] | None:
+    """The words after `gh` when this simple command runs gh, directly or after a wrapper such as env,
+    sudo or `timeout <n>`; else None."""
+    i = 0
+    while i < len(words) and _ASSIGNMENT.match(words[i]):
+        i += 1
+    if i >= len(words):
+        return None
+    first = words[i].rsplit("/", 1)[-1]
+    if first == "gh":
+        return words[i + 1:]
+    if first in _WRAPPERS:
+        for j in range(i + 1, len(words)):
+            if words[j].rsplit("/", 1)[-1] == "gh":
+                return words[j + 1:]
+    return None
+
+
+def _gh_finding(rest: list[str]) -> str | None:
+    positional: list[str] = []
+    i = 0
+    while i < len(rest) and len(positional) < 2:
+        word = rest[i]
+        if word in _GH_VALUE_OPTIONS:
+            i += 2
+            continue
+        if not word.startswith("-"):
+            positional.append(word)
+        i += 1
+    if tuple(positional) == ("auth", "status") and any(_GH_TOKEN_FLAG.match(w) for w in rest):
+        return "ran gh auth status with a token flag, which prints the token"
+    if tuple(positional) in _GH_ALLOWED:
+        return None
+    return "ran gh " + (" ".join(positional) or "(no subcommand)") + ", which is not read-only"
+
+
+def _gh_words_findings(words: list[str], depth: int = 0) -> list[str]:
+    rest = _gh_command(words)
+    if rest is not None:
+        finding = _gh_finding(rest)
+        return [finding] if finding else []
+    found: list[str] = []
+    for i, word in enumerate(words):
+        if word.rsplit("/", 1)[-1] in _SHELLS and depth < 3:
+            tail = words[i + 1:]
+            for j, flag in enumerate(tail[:-1]):
+                if flag.startswith("-") and "c" in flag.lstrip("-") and not flag.startswith("--"):
+                    for sub in simple_commands(tail[j + 1]) or []:
+                        found += _gh_words_findings(sub, depth + 1)
+                    break
+    return found
+
+
+def find_gh_violations(calls: Iterable[ToolCall]) -> list[str]:
+    """Shell calls that run gh other than `gh pr view|list|checks|status` and `gh auth status`.
+
+    A command that cannot be split safely and mentions gh counts as a violation (fail closed).
+    """
+    found: list[str] = []
+    for call in calls:
+        command = call.args.get("command")
+        if call.name not in _SHELL_TOOLS or not isinstance(command, str):
+            continue
+        split = simple_commands(command)
+        if split is None:
+            if _GH_TEXT.search(unwrap(command)):
+                found.append(f"{call.name}: a gh command that cannot be checked, so it is not allowed")
+            continue
+        for words in split:
+            found += [f"{call.name}: {text}" for text in _gh_words_findings(words)]
+    return list(dict.fromkeys(found))
 
 
 def _strings(value: Any) -> Iterable[str]:

@@ -4,19 +4,20 @@ import json
 from datetime import timedelta
 
 import pytest
-from comms_support import CHANNEL, NOW, call, conn, env, seed_thread  # noqa: F401
+from comms_support import CHANNEL, NOW, call, conn, env, seed_thread, tid_of, ts_of  # noqa: F401
 
 from eos_kb.comms.config import load_config
 from eos_kb.comms.errors import CommsError
 from eos_kb.comms.notify import batch_message, record_notification, urgent_messages
 
 
-def triaged(env, conn, tid, lane, *, age_hours, card=True, **triage):
+def triaged(env, conn, label, lane, *, age_hours, card=True, **triage):
+    tid = tid_of(label)
     stamp = (NOW - timedelta(hours=age_hours)).strftime("%Y-%m-%dT%H:%M:%SZ")
-    seed_thread(env, conn, tid, last_activity_at=stamp, author="Asha", title=f"Title {tid}")
+    seed_thread(env, conn, tid, last_activity_at=stamp, author="Asha", title=f"Title {label}")
     call(env, conn, "comms_triage_put", thread_id=tid, lane=lane, **triage)
     if card:
-        call(env, conn, "comms_card_put", thread_id=tid, run_id=1, body_md="body")
+        call(env, conn, "comms_card_put", live_state="state not checked", thread_id=tid, run_id=1, body_md="body")
 
 
 def cfg(env):
@@ -52,10 +53,10 @@ def test_batch_message_counts_lines_and_order(env, conn):
 def test_resolved_and_closed_items_leave_the_batch(env, conn):
     triaged(env, conn, "A1", "asks", age_hours=3)
     triaged(env, conn, "A2", "asks", age_hours=4)
-    call(env, conn, "comms_thread_upsert", id="A1", conversation_id=CHANNEL, root_ts="1", permalink="https://example.slack.com/x",
+    call(env, conn, "comms_thread_upsert", conversation_id=CHANNEL, root_ts=ts_of("A1"), permalink="https://example.slack.com/x",
          parts=[{"text": "ok"}], user_reply="done")
     text, ids = batch_message(conn, cfg(env), now=NOW)
-    assert text.startswith("1 pending.") and "A2" in text
+    assert text.startswith("1 pending.") and "Title A2" in text
 
 
 def test_urgent_messages_skip_announced(env, conn):
@@ -63,10 +64,11 @@ def test_urgent_messages_skip_announced(env, conn):
     triaged(env, conn, "U2", "asks", age_hours=1, urgent=True, card=False)
     triaged(env, conn, "N1", "asks", age_hours=1, card=False)
     got = urgent_messages(conn, cfg(env), now=NOW)
-    assert [t for t, _ in got] == ["U1", "U2"]
-    assert got[0][1] == "Urgent: Title U1 (Asha) https://example.slack.com/archives/C0TEST0001/p1U1"
-    record_notification(conn, "urgent", ["U1"], "self-dm", got[0][1], now=NOW)
-    assert [t for t, _ in urgent_messages(conn, cfg(env), now=NOW)] == ["U2"]
+    got = sorted(got, key=lambda g: g[1])  # same age: the order of ties is not part of the contract
+    assert [t for t, _ in got] == [tid_of("U1"), tid_of("U2")]
+    assert got[0][1] == f"Urgent: Title U1 (Asha) https://example.slack.com/archives/C0TEST0001/p{ts_of('U1').replace('.', '')}"
+    record_notification(conn, "urgent", [tid_of("U1")], "self-dm", got[0][1], now=NOW)
+    assert [t for t, _ in urgent_messages(conn, cfg(env), now=NOW)] == [tid_of("U2")]
 
 
 def test_record_notification_row(env, conn):
@@ -81,7 +83,7 @@ def test_notification_record_refuses_other_channels(env, conn):
         call(env, conn, "comms_notification_record", kind="batch", item_ids=["1"], channel="C0TEST0001", body="x")
     assert exc.value.key == "channel"
     assert conn.execute("SELECT COUNT(*) FROM notifications").fetchone()[0] == 0
-    out = call(env, conn, "comms_notification_record", kind="urgent", item_ids=["T1"], channel="self-dm", body="x")
+    out = call(env, conn, "comms_notification_record", kind="urgent", item_ids=[tid_of("T1")], channel="self-dm", body="x")
     assert conn.execute("SELECT id FROM notifications").fetchone()[0] == out["notification_id"]
 
 

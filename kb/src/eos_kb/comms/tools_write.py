@@ -13,7 +13,9 @@ from .decisions_lane import check_conflicts_with
 from .errors import CommsError
 from .guesses import prepare_guess
 from .filter import apply_filter, parse_parts, term_hit
-from .lanes import LANES, STATES, apply_user_reply
+from .lanes import LANES, REPLY_BY, STATES, apply_reply
+from .thread_identity import resolve_thread_id
+from .tools_card import comms_card_put  # noqa: F401  (re-exported for eos_kb.comms.tools)
 from .store import iso
 
 _UNSET: Any = object()  # lane not given, as opposed to lane=None
@@ -101,17 +103,49 @@ def _is_self_channel(db: sqlite3.Connection, cid: str, self_channel: str) -> boo
     return cid == _self_id(self_channel) or (row is not None and row["watch_state"] == "excluded")
 
 
+_OPEN_STATES = ("open_ask", "waiting_on_other", "answered")
+
+
+def _reopen_guard(old: Any, base: str, activity: str | None, *, explicit_state: str | None,
+                  reply_by: str | None) -> tuple[str, bool, bool]:
+    """Returns (state, reopened, kept_closed).
+
+    A closed or resolved thread reopens only when a message newer than the close arrives, the call passes an
+    explicit state open_ask or waiting_on_other, and the reply is from the asker or the user.
+    """
+    if old is None or base not in _OPEN_STATES:
+        return base, False, False
+    closed = old["state"] == "closed" or old["resolved_at"] is not None
+    if not closed:
+        return base, False, False
+    marks = [m for m in (old["last_activity_at"], old["resolved_at"]) if m]
+    if (activity is not None and all(activity > m for m in marks)
+            and explicit_state in ("open_ask", "waiting_on_other") and reply_by in ("asker", "user")):
+        return base, True, False
+    return old["state"], False, True
+
+
 def comms_thread_upsert(profile: str, *, environ: Mapping[str, str] | None = None,
                         conn: sqlite3.Connection | None = None, now: datetime | None = None,
-                        id: str = "", conversation_id: str = "", root_ts: str = "", permalink: str = "",
+                        id: str | None = None, conversation_id: str = "", root_ts: str = "", permalink: str = "",
                         parts: Any = None, state: str | None = None, author: str | None = None,
                         title: str | None = None, last_activity_at: str | None = None,
-                        user_reply: str | None = None) -> dict[str, Any]:
-    tid, cid = text_arg(id, "id"), text_arg(conversation_id, "conversation_id")
+                        user_reply: str | None = None, reply_by: str | None = None,
+                        reply_text: str | None = None, handover_to: str | None = None) -> dict[str, Any]:
+    cid = text_arg(conversation_id, "conversation_id")
     root_ts, permalink = text_arg(root_ts, "root_ts"), text_arg(permalink, "permalink")
+    tid = resolve_thread_id(conversation_id=cid, root_ts=root_ts, permalink=permalink or None,
+                            given_id=text_arg(id, "id", required=False) if id else None)
     state = choice_arg(state, "state", STATES, optional=True)
     author, title = text_arg(author, "author", required=False), text_arg(title, "title", required=False)
     user_reply = text_arg(user_reply, "user_reply", required=False)
+    reply_by = choice_arg(reply_by, "reply_by", REPLY_BY, optional=True)
+    reply_text = text_arg(reply_text, "reply_text", required=False)
+    handover_to = text_arg(handover_to, "handover_to", required=False)
+    if user_reply:
+        reply_by, reply_text = reply_by or "user", reply_text or user_reply
+    if reply_by == "asker" and not reply_text:
+        raise CommsError("reply_text is required with reply_by asker", "reply_text")
     activity = _stamp(last_activity_at, "last_activity_at")
     cfg, at = config(profile, environ), moment(now)
     result = apply_filter(parse_parts(parts), cfg.filters)
@@ -128,8 +162,10 @@ def comms_thread_upsert(profile: str, *, environ: Mapping[str, str] | None = Non
         base = state or (old["state"] if old else None)
         if base is None:
             raise CommsError("state is required for a new thread", "state")
-        if user_reply:
-            base = apply_user_reply(base, user_reply)
+        base, reopened, kept_closed = _reopen_guard(old, base, activity, explicit_state=state, reply_by=reply_by)
+        new_lane = new_owner = None
+        if reply_by and not kept_closed:
+            base, new_lane, new_owner = apply_reply(base, by=reply_by, text=reply_text or "", handover_to=handover_to)
         expires = iso(at + timedelta(days=cfg.text_window_days))
         if old is None:
             db.execute(
@@ -144,11 +180,23 @@ def comms_thread_upsert(profile: str, *, environ: Mapping[str, str] | None = Non
             db.execute(
                 "UPDATE threads SET conversation_id=?, root_ts=?, permalink=?, state=?, "
                 "last_activity_at=COALESCE(?, last_activity_at), text=?, text_expires_at=?, filtered_parts=?, "
-                "author=COALESCE(?, author), title=COALESCE(?, title) WHERE id=?",
+                "author=COALESCE(?, author), title=COALESCE(?, title), last_read_at=? WHERE id=?",
                 (cid, root_ts, permalink, base, activity, kept, old["text_expires_at"] if expired else expires,
-                 old["filtered_parts"] if expired else result.filtered_parts + extra_cut, author, title, tid))
+                 old["filtered_parts"] if expired else result.filtered_parts + extra_cut, author, title, iso(at), tid))
+            if reopened:
+                if old["resolved_at"] is not None:
+                    db.execute(
+                        "INSERT INTO labels(subject_kind, subject_id, kind, value, source, created_at) "
+                        "VALUES ('thread', ?, 'reopen_note', ?, 'reopen', ?)",
+                        (tid, f"{old['resolution'] or 'closed'} at {old['resolved_at']} reopened by a newer message",
+                         iso(at)))
+                db.execute("UPDATE threads SET resolved_at=NULL, resolution=NULL WHERE id=?", (tid,))
+        if new_lane:  # the thread was triaged already, so triaged_at stays
+            db.execute("UPDATE threads SET lane=?, owner=? WHERE id=?", (new_lane, new_owner, tid))
     note = "whole message dropped" if result.dropped_whole else f"{result.filtered_parts + extra_cut} part(s) cut"
-    return {"text": f"Thread {tid} saved as {base} ({note}).", "id": tid, "state": base,
+    extra = " Kept closed: no message newer than the close." if kept_closed else ""
+    return {"text": f"Thread {tid} saved as {base} ({note}).{extra}", "id": tid, "state": base,
+            "kept_closed": kept_closed, "reopened": reopened, "lane": new_lane, "owner": new_owner,
             "text_stored": kept is not None, "filtered_parts": result.filtered_parts + extra_cut, "title_dropped": bool(extra_cut),
             "dropped_whole": result.dropped_whole}
 
@@ -189,6 +237,9 @@ def comms_triage_put(profile: str, *, environ: Mapping[str, str] | None = None,
             now_urgent = bool(db.execute("SELECT urgent FROM threads WHERE id=?", (tid,)).fetchone()[0])
             return {"text": f"Thread {tid} flags updated{', urgent' if now_urgent else ''}; lane and state unchanged.",
                     "thread_id": tid, "lane": row["lane"], "state": state, "urgent": now_urgent}
+        holder = owner if owner is not None else row["owner"]
+        if lane == "asks" and state == "waiting_on_other" and holder:
+            raise CommsError(f"thread is waiting on {holder}; use lane waiting", "lane")
         conflict = check_conflicts_with(db, lane, conflicts_with)
         if lane is None:
             state = "info"
@@ -200,30 +251,6 @@ def comms_triage_put(profile: str, *, environ: Mapping[str, str] | None = None,
             (lane, state, stakes_level, reason, int(urgent), int(blocked), owner, rank, iso(moment(now)), conflict, tid))
     return {"text": f"Thread {tid} triaged: {lane or 'no lane'}{', urgent' if urgent else ''}.",
             "thread_id": tid, "lane": lane, "state": state, "urgent": urgent}
-
-
-def comms_card_put(profile: str, *, environ: Mapping[str, str] | None = None,
-                   conn: sqlite3.Connection | None = None, now: datetime | None = None,
-                   thread_id: str = "", run_id: Any = None, body_md: str = "",
-                   pointers: Any = None) -> dict[str, Any]:
-    tid, body = text_arg(thread_id, "thread_id"), text_arg(body_md, "body_md")
-    hit = term_hit(body, config(profile, environ).filters)
-    if hit is not None:
-        raise CommsError(f"body_md contains a {hit} term; rewrite the card without sensitive content", "body_md")
-    if isinstance(run_id, str) and run_id.strip().isdigit():
-        run_id = int(run_id)
-    if isinstance(run_id, bool) or not isinstance(run_id, (int, str)) or run_id in ("", 0):
-        raise CommsError("run_id is required (use the run id from the run context)", "run_id")
-    if pointers is not None and not isinstance(pointers, (list, dict)):
-        raise CommsError("pointers must be a list or an object", "pointers")
-    with store(profile, environ, conn) as db, db:
-        thread_row(db, tid)
-        db.execute("UPDATE cards SET status = 'superseded' WHERE thread_id = ? AND status = 'open'", (tid,))
-        cur = db.execute(
-            "INSERT INTO cards(thread_id, run_id, created_at, body_md, pointers_json, status) "
-            "VALUES (?,?,?,?,?, 'open')",
-            (tid, run_id, iso(moment(now)), body, json.dumps(pointers if pointers is not None else [])))
-    return {"text": f"Card #{cur.lastrowid} saved for thread {tid}.", "card_id": cur.lastrowid, "run_id": run_id}
 
 
 def comms_guess_put(profile: str, *, environ: Mapping[str, str] | None = None,
@@ -288,9 +315,13 @@ def comms_resolve(profile: str, *, environ: Mapping[str, str] | None = None,
     cid = int_arg(card_id, "card_id", minimum=1)
     outcome = choice_arg(outcome, "outcome", OUTCOMES)
     with store(profile, environ, conn) as db, db:
-        card = db.execute("SELECT thread_id FROM cards WHERE id = ?", (cid,)).fetchone()
+        card = db.execute("SELECT * FROM cards WHERE id = ?", (cid,)).fetchone()
         if card is None:
             raise CommsError(f"unknown card: {cid}", "card_id")
+        if card["status"] != "open":
+            hint = (f"; resolve #{card['merged_into']}"
+                    if card["status"] == "merged" and card["merged_into"] else "")
+            raise CommsError(f"card #{cid} is {card['status']}{hint}", "card_id")
         db.execute("UPDATE cards SET status = 'resolved' WHERE id = ?", (cid,))
         db.execute("UPDATE threads SET resolved_at = ?, resolution = ?, "
                    "state = CASE WHEN ? IN ('replied','done') THEN 'closed' ELSE state END WHERE id = ?",

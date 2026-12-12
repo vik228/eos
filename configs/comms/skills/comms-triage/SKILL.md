@@ -14,6 +14,9 @@ You never post anywhere. Never reply, react, approve or merge for the user.
 Use the comms_* MCP tools. If they are not in your tool list, search for them once with ToolSearch: it waits for servers that are still connecting. If they are still missing, use `kb comms <verb> --json` with the arguments as one single-quoted JSON object (`--args-json '{...}'`). Never open the SQLite file.
 
 
+## Thread ids
+A thread id is `<conversation_id>:<root_ts>` (root ts = the thread parent's ts, never a reply's). Never invent or reformat one: use the id the tools return.
+
 ## Files
 Message text leaves you only through the comms tools, after their filter. Never write message text, digests or notes to a file, and never use the shell or a script to process message text. The only file you may write is the handoff file in your run directory. The runner checks this after the run: a file written anywhere else marks the run `violated`.
 
@@ -22,7 +25,7 @@ Message text leaves you only through the comms tools, after their filter. Never 
 
 ## Steps
 For each untriaged thread, call `comms_triage_put` with:
-- lane: `asks` when someone is waiting on the user, `waiting` when the user asked someone else, `decisions` when the thread is a discussion that conflicts with a recorded decision or has no decision recorded at all (see below). For a thread that needs nothing, pass `lane` as null explicitly (state becomes `info`, triaged). Leaving `lane` out means "do not change the lane", which is not what you want here.
+- lane: `asks` when someone is waiting on the user, `waiting` when the user asked someone else or handed the thread to a named person (set `owner` to that person; such a thread is never `asks`), `decisions` when the thread is a discussion that conflicts with a recorded decision or has no decision recorded at all (see below). For a thread that needs nothing, pass `lane` as null explicitly (state becomes `info`, triaged). Leaving `lane` out means "do not change the lane", which is not what you want here.
 - stakes_level (low, medium, high) and stakes_reason: one line covering two things, how hard it is to undo and how much breaks if it is wrong. A trivial config change can still be high stakes.
 - blocked: true when someone is blocked on the user (asks) or the user is blocked (waiting).
 - author_rank: a small integer for the author's role and weight, higher means more important. Use 0 when unknown.

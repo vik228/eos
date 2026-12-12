@@ -22,7 +22,9 @@ from .config import BUILT_AGENT_JOBS, BUILT_CODE_JOBS, CommsConfig, JobConfig
 from .errors import CommsError
 from .expiry import expire_text
 from .launch import LaunchOutcome, LaunchRequest, Launcher, make_default_launcher
-from .run_checks import find_file_writes, find_governance_violations, find_guess_leaks, items_touched
+from .reread import GhCheck, pr_check_context, reread_context
+from .run_checks import (find_file_writes, find_gh_violations, find_governance_violations,
+                         find_guess_leaks, items_touched)
 from .store import iso, store_path, utc_now
 
 SLEEP_DRIFT_SECONDS = 120
@@ -209,13 +211,18 @@ def build_prompt(skill: str, context: dict[str, Any]) -> str:
 
 
 def _extras(conn: sqlite3.Connection, cfg: CommsConfig, job: JobConfig, profile: str, now: datetime,
-            environ: Mapping[str, str] | None, batch: tuple[str | None, list[str]] | None) -> dict[str, Any]:
+            environ: Mapping[str, str] | None, batch: tuple[str | None, list[str]] | None,
+            gh_check: GhCheck | None = None) -> dict[str, Any]:
+    if job.name == "sync":
+        return reread_context(conn, cfg, now)
+    if job.name == "card_research":
+        return {"pr_check": pr_check_context(os.environ if environ is None else environ, gh_check)}
     if job.name == "triage":
         return {"jev_hints": _jev_hints(conn, cfg, profile, environ)}
     if job.name == "case_extract":
         return _case_extract_extras(conn, cfg)
     if job.name == "light_check":
-        return {"urgent_to_announce": _urgent(conn, cfg, now)}
+        return {"urgent_to_announce": _urgent(conn, cfg, now), **reread_context(conn, cfg, now)}
     if job.name == "batch_notify" and batch is not None:
         return {"batch_text": batch[0], "card_ids": batch[1]}
     return {}
@@ -344,6 +351,7 @@ def _attempt(conn: sqlite3.Connection, cfg: CommsConfig, job: JobConfig, profile
                                       job_servers=job.mcp_servers, source_servers=source_servers)
     violations += find_file_writes(log.tool_calls, run_dir) if log_ok else []
     violations += find_governance_violations(log.tool_calls, job.kb_write)
+    violations += find_gh_violations(log.tool_calls)
     violations += find_guess_leaks(conn, log.tool_calls)
     if violations:
         status = "violated"
@@ -375,7 +383,8 @@ def _attempt(conn: sqlite3.Connection, cfg: CommsConfig, job: JobConfig, profile
 
 
 def _run_agent(conn: sqlite3.Connection, cfg: CommsConfig, job: JobConfig, profile: str, now: datetime,
-               launcher: Launcher | None, clock: Any, environ: Mapping[str, str], online: Online) -> RunResult:
+               launcher: Launcher | None, clock: Any, environ: Mapping[str, str], online: Online,
+               gh_check: GhCheck | None = None) -> RunResult:
     if not online():
         # Not a failure: no harness is chosen, no cap is used and nothing is retried.
         run_id = ledger.record_outcome(conn, job.name, "skipped_offline", now=now, note="no network connection")
@@ -390,7 +399,7 @@ def _run_agent(conn: sqlite3.Connection, cfg: CommsConfig, job: JobConfig, profi
                                        note="harness at daily cap, no fallback available")
         return RunResult(job.name, "skipped_cap", "harness at daily cap", [run_id])
     skill = _skill_text(job, environ)
-    extras = _extras(conn, cfg, job, profile, now, environ, batch)
+    extras = _extras(conn, cfg, job, profile, now, environ, batch, gh_check)
     run = launcher or make_default_launcher(environ)
     before_id = _last_notification_id(conn)
     ledger.mark_stale_running(conn, job.name, job.timeout_minutes, now=now)
@@ -514,7 +523,7 @@ def _catch_up_batch(conn: sqlite3.Connection, cfg: CommsConfig, profile: str, no
 def run_job(profile: str, job_name: str, *, cfg: CommsConfig, conn: sqlite3.Connection, dry: bool = False,
             now: datetime | None = None, launcher: Launcher | None = None, clock: Any = None,
             environ: Mapping[str, str] | None = None, online: Online | None = None,
-            catch_up: bool = True) -> RunResult:
+            catch_up: bool = True, gh_check: GhCheck | None = None) -> RunResult:
     env = os.environ if environ is None else environ
     check = online or (lambda: default_online(env))
     job = cfg.jobs.get(job_name)
@@ -532,7 +541,8 @@ def run_job(profile: str, job_name: str, *, cfg: CommsConfig, conn: sqlite3.Conn
         if job_name not in BUILT_AGENT_JOBS:
             run_id = ledger.record_outcome(conn, job_name, "not_built", now=when, note="not built yet")
             return RunResult(job_name, "not_built", "not built yet", [run_id])
-        result = _run_agent(conn, cfg, job, profile, when, launcher, clock or SystemClock(), env, check)
+        result = _run_agent(conn, cfg, job, profile, when, launcher, clock or SystemClock(), env, check,
+                            gh_check)
     if catch_up and job_name != "batch_notify" and result.status not in ("skipped_offline", "violated"):
         late = _catch_up_batch(conn, cfg, profile, now or utc_now(), launcher, clock or SystemClock(), env, check)
         if late is not None:

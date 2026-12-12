@@ -227,11 +227,11 @@ def test_due_reads_only_its_own_store(env, tmp_path, conn):
 
 
 def test_due_in_status_and_batch_line(env, conn):
-    from comms_support import seed_thread
+    from comms_support import seed_thread, tid_of
     assert call(env, conn, "comms_status")["cross_side_match"]["due"] is False
     seed_thread(env, conn, "A1", last_activity_at="2026-12-10T10:00:00Z")
-    call(env, conn, "comms_triage_put", thread_id="A1", lane="asks")
-    call(env, conn, "comms_card_put", thread_id="A1", run_id=1, body_md="b")
+    call(env, conn, "comms_triage_put", thread_id=tid_of("A1"), lane="asks")
+    call(env, conn, "comms_card_put", live_state="state not checked", thread_id=tid_of("A1"), run_id=1, body_md="b")
     assert "Cross-side match" not in call(env, conn, "comms_batch_preview")["message"]
     for n in range(5):
         obs(conn, f"t{n}", "reasoning_style", f"C{n}")

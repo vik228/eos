@@ -77,3 +77,70 @@ def test_parse_parts():
 def test_parse_parts_bad_shape(raw):
     with pytest.raises(CommsError):
         parse_parts(raw)
+
+
+from eos_kb.comms.filter import scrub_text, term_hit
+
+ALL = FilterConfig(never_store=("leave", "compensation", "performance_of_person", "role_change_of_person",
+                                "health", "family", "personal_finance"), terms={})
+
+
+@pytest.mark.parametrize("text", [
+    "Owner Asha is out", "Ravi is away tomorrow", "She is on leave till Monday", "out of office until 12th",
+    "OOO this week", "Taking PTO on Friday", "He has a day off", "On vacation next week",
+    "Card: Reconnect the mailbox | Owner Asha is out | next step: reply",
+])
+def test_default_patterns_catch_availability(text):
+    assert term_hit(text, ALL) == "leave"
+
+
+@pytest.mark.parametrize("text,category", [
+    ("Discussing his salary revision", "compensation"),
+    ("Performance review is due", "performance_of_person"),
+    ("She resigned yesterday", "role_change_of_person"),
+    ("He was hospitalised after surgery", "health"),
+    ("Family emergency, back soon", "family"),
+    ("Needs a home loan statement", "personal_finance"),
+    ("Asha has a PIP", "performance_of_person"),
+])
+def test_default_patterns_other_categories(text, category):
+    assert term_hit(text, ALL) == category
+
+
+@pytest.mark.parametrize("text", [
+    "We rolled out the fix", "checkout page fails", "user logged out", "request time out after 30s",
+    "Release is out for review", "I'll check the PR", "pip install failed", "feature flag is off",
+    "Please reconnect the mailbox and reply to the asker",
+    "There is a performance issue on the tracking API", "The job is not performing", "We diagnosed the timeout",
+    "Hospital is the client and wants a report", "Ownership transferred to the platform team",
+    "Config transferred to the new account", "Change promoted to prod", "Release is out.", "Hotfix is out.", "The fix is out.", "API is off.", "Deploy is off today",
+    "Release is out today", "The webhook fired twice",
+])
+def test_neutral_work_text_has_no_hit(text):
+    assert term_hit(text, ALL) is None
+
+
+def test_default_patterns_only_for_listed_categories():
+    assert term_hit("Owner Asha is out", FilterConfig(never_store=("family",), terms={})) is None
+
+
+def test_scrub_text_removes_sentences_and_reports_categories():
+    text = "Reconnect the mailbox. Owner Asha is out. Reply when done!"
+    out, cats = scrub_text(text, ALL)
+    assert out == "Reconnect the mailbox. Reply when done!" and cats == ["leave"]
+    assert scrub_text("Nothing here", ALL) == ("Nothing here", [])
+    assert scrub_text("Ravi is away tomorrow", ALL) == (None, ["leave"])
+    assert scrub_text(None, ALL) == (None, [])
+    out, cats = scrub_text("Step one | Ravi is away tomorrow | step two")
+    assert out == "Step one | step two" and cats == ["leave"]
+
+
+def test_scrub_text_keeps_other_lines_and_newlines():
+    body = "Ask: reconnect.\n\nOwner Asha is out.\n- point one\n- point two. Ravi is away tomorrow.\nNext: reply."
+    out, cats = scrub_text(body, ALL)
+    assert out == "Ask: reconnect.\n\n- point one\n- point two.\nNext: reply." and cats == ["leave", "leave"]
+
+
+def test_named_person_out_without_time_word_when_clause_ends():
+    assert term_hit("Asha is out; Ravi owns it.", ALL) == "leave"
+    assert scrub_text("Asha is out; user is the tagged owner.", ALL) == ("user is the tagged owner.", ["leave"])

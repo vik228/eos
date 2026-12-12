@@ -19,6 +19,9 @@ The run context lists `required_tools`. If one is not in your tool list, search 
 ## Permalinks
 Build a permalink from the source's `workspace_url` in the run context: `<workspace_url>/archives/<conversation id>/p<message ts without the dot>`. For a reply inside a thread, add `?thread_ts=<root ts>&cid=<conversation id>`. Example: ts `1796917468.668409` in `C0TEST0101` gives `<workspace_url>/archives/C0TEST0101/p1796917468668409`. If the source has no `workspace_url`, leave the permalink out.
 
+## Thread ids
+The tool builds the thread id from the conversation id and the root ts: `<conversation_id>:<root_ts>`. The root ts is the thread parent's ts, never a reply's ts. Pass `conversation_id`, `root_ts` and `permalink`; never invent or reformat an id. Use the id the tools return, everywhere.
+
 ## Files
 Message text leaves you only through the comms tools, after their filter. Never write message text, digests or notes to a file, and never use the shell or a script to process message text. The only file you may write is the handoff file in your run directory. The runner checks this after the run: a file written anywhere else marks the run `violated`.
 
@@ -27,7 +30,7 @@ The run context gives the profile, the self channel, the never_store categories 
 
 ## Steps
 1. Read recent mentions and DMs. Split each into parts and tag sensitive parts with a never_store category or `unsure`. Availability facts are `leave`. Opinions about a named person's performance are `performance_of_person`.
-2. For each conversation, call `comms_conversation_upsert` first, then save each thread with `comms_thread_upsert` (parts only, never raw text). Save the cursor with `comms_cursor_put` after each conversation.
+2. For each conversation, call `comms_conversation_upsert` first, then save every thread you read that has new information, urgent or not, including a closing reply ("fixed, thanks"), with `comms_thread_upsert` (parts only, never raw text) and `reply_by` (`asker`, `user` or `other`), `reply_text`, `handover_to` for the latest reply. For a thread in `open_threads_to_reread` use its id, `conversation_id` and `root_ts`; do not create a second thread for it. Never save an older state over a newer one, and never pass a state that reopens a closed thread without a newer message. Save the cursor with `comms_cursor_put` after each conversation.
 3. Judge urgency. A thread is urgent when someone is blocked on the user now, or stakes are high and the thread is moving. Set it with `comms_triage_put` with thread_id, urgent true and a stakes reason. Do not pass lane: leaving it out keeps the thread open for the triage job.
 4. After flagging, call `comms_urgent_preview` (or use `urgent_to_announce` from the run context). It lists only urgent threads not yet announced. Post only those, one short message each, to the self channel. Then call `comms_notification_record` with kind `urgent`, the thread ids you posted, the self channel and the posted text. Then stop. If the preview is empty, post nothing.
 

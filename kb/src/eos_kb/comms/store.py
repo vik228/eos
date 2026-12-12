@@ -133,8 +133,29 @@ CREATE TABLE observation_matches(id INTEGER PRIMARY KEY, match_id TEXT NOT NULL 
 CREATE TABLE shared_match_runs(id INTEGER PRIMARY KEY, ran_at TEXT NOT NULL, other_profile TEXT NOT NULL);
 """
 
+# One canonical thread id per real thread. thread_aliases maps an old id to the canonical one (used
+# only to word errors, never to redirect a write). cards.status 'merged' is a duplicate card closed by
+# the merge. The one-open-card index is created by the Python step after the merge (see below).
+_MIGRATION_6 = """
+CREATE TABLE thread_aliases(alias_id TEXT PRIMARY KEY, canonical_id TEXT NOT NULL, merged_at TEXT NOT NULL);
+CREATE INDEX idx_thread_aliases_canonical ON thread_aliases(canonical_id);
+ALTER TABLE threads ADD COLUMN last_read_at TEXT;
+ALTER TABLE cards ADD COLUMN merged_into INTEGER;
+"""
+
 MIGRATIONS: tuple[tuple[int, str], ...] = (
-    (1, _MIGRATION_1), (2, _MIGRATION_2), (3, _MIGRATION_3), (4, _MIGRATION_4), (5, _MIGRATION_5))
+    (1, _MIGRATION_1), (2, _MIGRATION_2), (3, _MIGRATION_3), (4, _MIGRATION_4), (5, _MIGRATION_5),
+    (6, _MIGRATION_6))
+
+
+def _migration_6_step(conn: sqlite3.Connection, now: str) -> None:
+    from .thread_merge import run_migration_6
+
+    run_migration_6(conn, now)
+
+
+# A migration may also run a Python step after its SQL script, inside the same transaction.
+PYTHON_STEPS = {6: _migration_6_step}
 
 
 def utc_now() -> datetime:
@@ -215,14 +236,21 @@ def migrate(conn: sqlite3.Connection) -> int:
                 continue
             for statement in _statements(script):
                 conn.execute(statement)
-            conn.execute("INSERT INTO schema_version(version, applied_at) VALUES (?, ?)",
-                         (version, iso(utc_now())))
+            applied = iso(utc_now())
+            step = PYTHON_STEPS.get(version)
+            if step is not None:
+                step(conn, applied)
+            conn.execute("INSERT INTO schema_version(version, applied_at) VALUES (?, ?)", (version, applied))
             conn.execute("COMMIT")
         except StoreError:
             if conn.in_transaction:
                 conn.execute("ROLLBACK")
             raise
         except sqlite3.Error as exc:
+            if conn.in_transaction:
+                conn.execute("ROLLBACK")
+            raise StoreError(f"migration {version} failed: {exc}", "schema_version") from exc
+        except Exception as exc:  # a Python step failed: nothing is recorded, version stays put
             if conn.in_transaction:
                 conn.execute("ROLLBACK")
             raise StoreError(f"migration {version} failed: {exc}", "schema_version") from exc
