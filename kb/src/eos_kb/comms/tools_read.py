@@ -133,7 +133,7 @@ def comms_threads(profile: str, *, environ: Mapping[str, str] | None = None,
     if untriaged:
         where.append("triaged_at IS NULL")
     if needs_card:
-        where.append("lane IS NOT NULL AND state != 'closed' AND resolved_at IS NULL AND NOT EXISTS "
+        where.append("lane IS NOT NULL AND state NOT IN ('closed', 'answered', 'info') AND resolved_at IS NULL AND NOT EXISTS "
                      "(SELECT 1 FROM cards c WHERE c.thread_id = threads.id AND c.status = 'open')")
     with store(profile, environ, conn) as db:
         rows = [dict(r) for r in db.execute(

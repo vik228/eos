@@ -19,6 +19,9 @@ The run context lists `required_tools`. If one is not in your tool list, search 
 ## Permalinks
 Build a permalink from the source's `workspace_url` in the run context: `<workspace_url>/archives/<conversation id>/p<message ts without the dot>`. For a reply inside a thread, add `?thread_ts=<root ts>&cid=<conversation id>`. Example: ts `1796917468.668409` in `C0TEST0101` gives `<workspace_url>/archives/C0TEST0101/p1796917468668409`. If the source has no `workspace_url`, leave the permalink out.
 
+## Thread ids
+The tool builds the thread id from the conversation id and the root ts: `<conversation_id>:<root_ts>`. The root ts is the thread parent's ts, never a reply's ts. Pass `conversation_id`, `root_ts` and `permalink`; never invent or reformat an id. Use the id the tools return, everywhere.
+
 ## Files
 Message text leaves you only through the comms tools, after their filter. Never write message text, digests or notes to a file, and never use the shell or a script to process message text. The only file you may write is the handoff file in your run directory. The runner checks this after the run: a file written anywhere else marks the run `violated`.
 
@@ -37,15 +40,20 @@ The run context gives the profile, the watch list, whether filtered DMs are on, 
    - Availability facts ("X is away tomorrow") are `leave`.
    - Opinions about a named person's performance are `performance_of_person`.
    - Example: "I am on leave tomorrow, family function. Please look at PR 42, the migration order looks wrong." becomes part 1 `leave`, part 2 `family`, part 3 untagged: "Please look at PR 42, the migration order looks wrong."
-4. Call `comms_thread_upsert` with id, conversation_id, root_ts, permalink, the tagged parts, state, author, title, last_activity_at. The title is a short neutral work summary with no sensitive content (no leave, pay, health, family, performance or finance details); a title that hits the filter is dropped. Pass parts only. Never pass raw text to any tool or write it anywhere else.
+4. Call `comms_thread_upsert` with conversation_id, root_ts, permalink, the tagged parts, state, author, title, last_activity_at. The title is a short neutral work summary with no sensitive content (no leave, pay, health, family, performance or finance details); a title that hits the filter is dropped. Pass parts only. Never pass raw text to any tool or write it anywhere else.
 5. Guess scoring. When a message in a thread is the user's own reply (author is the user), call `comms_threads` for that thread id and look at its `guesses`. For each guess with `unscored: true`, compare the reply with `predicted_call`. Call `comms_guess_score` with `guess_id`, `real_call` (one short neutral line of what the user decided) and `verdict`: `match` or `contradict` only when the reply clearly matches or contradicts the predicted call, otherwise `unclear` (it goes to the user's sitting). Skip guesses that already have a score. Never mention a guess in any post, reply or note; scoring is the only use. Sync is where the user's replies are first seen, so scoring lives here.
-6. Right after each conversation, call `comms_cursor_put` once with its newest cursor, even when nothing was new (pass the same cursor). Do not wait until the end. The runner counts a watched conversation as read only when its cursor was saved in this run; any other one makes the run `partial`.
+6. Re-read open threads. For every item in `open_threads_to_reread` (run context; at most `reread_limits.max_threads`, quiet for no more than `reread_limits.max_age_days` days), read the thread's replies (`slack_read_thread` or the source's thread tool). Then call `comms_thread_upsert` with the item's `conversation_id`, `root_ts` and `permalink`, `reply_by`, `reply_text`, `handover_to` when it applies, and `last_activity_at` of the latest relevant reply. `reply_by` is `asker`, `user` or `other`. A reply that adds nothing new needs no call. Rules:
+   - The asker confirming it is fixed or done closes the thread.
+   - The user's reply that answers it closes it or marks it answered.
+   - A handover to a named person (by the user, or picked up by that person) moves it to waiting with that person as owner (`handover_to`).
+   - A short "checking" or "looking" keeps it open.
+   - Never pass a state that reopens a closed thread without a newer message.
+7. Right after each conversation, call `comms_cursor_put` once with its newest cursor, even when nothing was new (pass the same cursor). Do not wait until the end. The runner counts a watched conversation as read only when its cursor was saved in this run; any other one makes the run `partial`.
 
 ## Thread states
 - `open_ask`: someone waits on the user.
-- `waiting_on_other`: the user asked someone else.
-- `answered`, `info`, `closed` as they apply.
-- A short "checking" or "looking" reply from the user keeps an ask open. "done" or "approved" closes it.
+- `waiting_on_other`: the user asked someone else, or handed it to a named person.
+- `answered`, `info`, `closed` as they apply. The reply rule in step 6 decides the state of a thread you re-read.
 
 ## Limits
 Finish within the run timeout. If a conversation fails, record it with `comms_sync_skip` and move on; the saved cursors keep progress. Report the number of threads touched.

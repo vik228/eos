@@ -11,7 +11,7 @@ from eos_kb.comms import runner
 from eos_kb.comms.config import load_config
 from eos_kb.comms.launch import LaunchOutcome, LaunchRequest
 
-from comms_support import NOW, PROFILE, call, conn, env, seed_thread  # noqa: F401
+from comms_support import NOW, PROFILE, call, conn, env, seed_thread, tid_of  # noqa: F401
 
 
 @pytest.fixture(autouse=True)
@@ -47,20 +47,20 @@ def test_tag_to_card_to_batch_to_draft_label(env, conn, tmp_path):  # noqa: F811
     env = {**env, "EOS_COMMS_NO_CAFFEINATE": "1"}
     cfg = load_config(PROFILE, environ=env)
     seed_thread(env, conn, "T42", text="Can you review PR 42? The migration order looks wrong.")
-    call(env, conn, "comms_triage_put", thread_id="T42", lane="asks", stakes_level="medium",
+    call(env, conn, "comms_triage_put", thread_id=tid_of("T42"), lane="asks", stakes_level="medium",
          stakes_reason="easy to revert, blocks one person", blocked=True)
 
     def research(request: LaunchRequest):
-        call(env, conn, "comms_card_put", thread_id="T42", run_id=request.comms_run_id,
+        call(env, conn, "comms_card_put", live_state="state not checked", thread_id=tid_of("T42"), run_id=request.comms_run_id,
              body_md="[asks] PR 42 review", pointers=["https://example.slack.com/archives/C0TEST0001/p42"])
-        return [("mcp__kb__comms_card_put", {"thread_id": "T42"})]
+        return [("mcp__kb__comms_card_put", {"thread_id": tid_of("T42")})]
 
     card_run = runner.run_job(PROFILE, "card_research", cfg=cfg, conn=conn, now=NOW,
                               launcher=_agent(tmp_path, research), clock=_Clock(), environ=env)
     assert card_run.status == "ok"
 
     pending = call(env, conn, "comms_pending", lane="asks")
-    assert "PR 42" in pending["text"] or "T42" in pending["text"]
+    assert "PR 42" in pending["text"] or "Thread T42" in pending["text"]
     card_id = pending["lanes"]["asks"][0]["card_id"]
     card = call(env, conn, "comms_card", id=card_id)
     assert card["agent_run_id"] == "agent-card_research"
@@ -79,7 +79,7 @@ def test_tag_to_card_to_batch_to_draft_label(env, conn, tmp_path):  # noqa: F811
     rows = conn.execute("SELECT kind, channel FROM notifications").fetchall()
     assert [(r["kind"], r["channel"]) for r in rows] == [("batch", cfg.self_channel)]
 
-    call(env, conn, "comms_draft_record", thread_id="T42", draft="Order is fine.",
+    call(env, conn, "comms_draft_record", thread_id=tid_of("T42"), draft="Order is fine.",
          approved_text="Order is fine, but add a rollback step.")
     labels = call(env, conn, "comms_labels", last=1)
     assert "draft_edit" in labels["text"]
@@ -89,8 +89,8 @@ def test_batch_posting_elsewhere_is_violated_and_not_recorded(env, conn, tmp_pat
     env = {**env, "EOS_COMMS_NO_CAFFEINATE": "1"}
     cfg = load_config(PROFILE, environ=env)
     seed_thread(env, conn, "T7")
-    call(env, conn, "comms_triage_put", thread_id="T7", lane="asks")
-    call(env, conn, "comms_card_put", thread_id="T7", run_id="manual", body_md="[asks] T7")
+    call(env, conn, "comms_triage_put", thread_id=tid_of("T7"), lane="asks")
+    call(env, conn, "comms_card_put", live_state="state not checked", thread_id=tid_of("T7"), run_id="manual", body_md="[asks] T7")
 
     def notify(request: LaunchRequest):
         return [("mcp__slack__slack_send_message", {"channel_id": "C0TEST0099", "message": "batch"})]

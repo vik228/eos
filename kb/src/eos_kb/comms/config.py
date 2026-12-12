@@ -108,6 +108,8 @@ class SharedConfig:
 @dataclass(frozen=True)
 class SyncConfig:
     first_read_days: int = 7  # how far back the first sync of a conversation reads
+    reread_max_threads: int = 40  # open threads whose replies a sync re-reads per run
+    reread_max_age_days: int = 14  # threads quiet for longer are not re-read
 
 
 @dataclass(frozen=True)
@@ -467,7 +469,8 @@ def parse_config(data: object, *, profile: str | None = None) -> CommsConfig:
     _check_caps(harness, jobs)
     sources = _parse_sources(root.get("sources"))
     _check_requires(sources, jobs)
-    sync = _mapping(root.get("sync") or {}, "sync", ("first_read_days",))
+    sync = _mapping(root.get("sync") or {}, "sync", ("first_read_days", "reread_max_threads",
+                                                         "reread_max_age_days"))
     return CommsConfig(
         version=1, profile=name, self_channel=_string(root["self_channel"], "self_channel"),
         sources=sources, filters=_parse_filters(root["filters"]),
@@ -476,7 +479,10 @@ def parse_config(data: object, *, profile: str | None = None) -> CommsConfig:
         delivery=_parse_delivery(root["delivery"]), sitting=_parse_sitting(root.get("sitting")),
         shared=SharedConfig(_allow_list(shared.get("allow_list", []))),
         harness=harness, jobs=jobs,
-        sync=SyncConfig(_positive_int(sync.get("first_read_days", 7), "sync.first_read_days")),
+        sync=SyncConfig(
+            _positive_int(sync.get("first_read_days", 7), "sync.first_read_days"),
+            _positive_int(sync.get("reread_max_threads", 40), "sync.reread_max_threads"),
+            _positive_int(sync.get("reread_max_age_days", 14), "sync.reread_max_age_days")),
     )
 
 
