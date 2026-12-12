@@ -39,6 +39,8 @@ text_window_days: 90
 
 sync:
   first_read_days: 7               # the first sync of a conversation reads only this far back
+  # reread_max_threads: 40         # open threads whose replies each sync re-reads (optional)
+  # reread_max_age_days: 14        # threads quiet for longer than this are not re-read (optional)
 
 lanes:
   urgent_judge: agent

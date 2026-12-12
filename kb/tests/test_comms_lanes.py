@@ -12,7 +12,7 @@ def ids(rows):
 def test_checking_keeps_open_done_closes():
     assert apply_user_reply("open_ask", "Checking this now") == "open_ask"
     assert apply_user_reply("open_ask", "done, merged") == "closed"
-    assert apply_user_reply("open_ask", "on it, will be done by evening") == "closed"
+    assert apply_user_reply("open_ask", "on it, will be done by evening") == "open_ask"  # keep-open wins
     assert apply_user_reply("waiting_on_other", "done") == "waiting_on_other"
     assert apply_user_reply("open_ask", "thanks") == "open_ask"
 

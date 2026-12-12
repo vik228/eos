@@ -140,3 +140,16 @@ def test_watch_entries_take_an_id_with_a_readable_name():
           "sources.chat.watch[0].topic")
     fails(mutate(lambda d: d["sources"]["chat"].update({"watch": ["C1", {"id": "C1"}]})),
           "sources.chat.watch[1].id")
+
+
+def test_sync_reread_limits_default_and_validation():
+    sync = parse_config(base()).sync
+    assert (sync.reread_max_threads, sync.reread_max_age_days) == (40, 14)
+    data = mutate(lambda d: d.update({"sync": {"reread_max_threads": 10, "reread_max_age_days": 3}}))
+    sync = parse_config(data).sync
+    assert (sync.reread_max_threads, sync.reread_max_age_days) == (10, 3)
+    assert sync.first_read_days == 7
+    for key in ("reread_max_threads", "reread_max_age_days", "first_read_days"):
+        fails(mutate(lambda d, k=key: d.update({"sync": {k: 0}})), f"sync.{key}")
+        fails(mutate(lambda d, k=key: d.update({"sync": {k: True}})), f"sync.{key}")
+    fails(mutate(lambda d: d.update({"sync": {"reread_max": 5}})), "sync.reread_max")

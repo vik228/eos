@@ -4,7 +4,7 @@ import inspect
 import re
 
 import pytest
-from comms_support import NOW, conn, env, seed_thread  # noqa: F401
+from comms_support import NOW, conn, env, seed_thread # noqa: F401
 
 from eos_kb import mcp_tools
 from eos_kb.chat_rules import SERVER_INSTRUCTIONS
@@ -51,9 +51,9 @@ def test_dispatch_through_mcp(env, monkeypatch, tmp_path):
                         {"id": "C0TEST0001", "source": "chat", "name": "team-a", "kind": "channel"})
     assert "saved" in out["text"]
     out = dispatch_tool(kb_root, "work", "comms_thread_upsert", {
-        "id": "T1", "conversation_id": "C0TEST0001", "root_ts": "1", "permalink": "https://example.slack.com/a",
+        "conversation_id": "C0TEST0001", "root_ts": "1", "permalink": "https://example.slack.com/a",
         "parts": [{"text": "Please review"}], "state": "open_ask"})
-    assert "T1" in out["text"]
+    assert "C0TEST0001:1" in out["text"]
     assert "1 threads." in dispatch_tool(kb_root, "work", "comms_threads", {"untriaged": True})["text"]
     assert dispatch_tool(kb_root, "work", "comms_pending", None)["text"] == "Nothing pending."
 

@@ -69,7 +69,7 @@ def _seed_comms(profile: str, allow: list[str], marker: str, env: dict[str, str]
         TOOL_FUNCTIONS["comms_conversation_upsert"](
             profile, environ=env, conn=conn, now=NOW, id="C0TEST0001", source="chat", name="team-a", kind="channel")
         TOOL_FUNCTIONS["comms_thread_upsert"](
-            profile, environ=env, conn=conn, now=NOW, id="T1", conversation_id="C0TEST0001", root_ts="1.1",
+            profile, environ=env, conn=conn, now=NOW, conversation_id="C0TEST0001", root_ts="1.1",
             permalink="https://example.slack.com/archives/C0TEST0001/p1",
             parts=[{"text": f"Please look at {marker}", "category": None}], state="open_ask",
             author="U0TEST0001", title=f"Thread about {marker}")

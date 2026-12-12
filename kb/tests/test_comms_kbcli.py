@@ -9,8 +9,9 @@ from eos_kb.cli import COMMAND_OWNERSHIP, NESTED_COMMANDS, ExitCode, main
 from eos_kb.comms.kbcli import VERBS
 from eos_kb.comms.tools import TOOL_FUNCTIONS
 
+TID = "C0TEST0001:1"
 CONV = {"id": "C0TEST0001", "source": "chat", "name": "team-a", "kind": "channel"}
-THREAD = {"id": "T1", "conversation_id": "C0TEST0001", "root_ts": "1", "permalink": "https://example.slack.com/a",
+THREAD = {"conversation_id": "C0TEST0001", "root_ts": "1", "permalink": "https://example.slack.com/a",
           "parts": [{"text": "Please review PR 42"}], "state": "open_ask", "author": "U0TEST0001", "title": "PR 42"}
 
 
@@ -46,18 +47,18 @@ def test_writes_and_reads_through_args_json(capsys):
     assert run(capsys, "conversation-upsert", "--profile", "work", "--args-json", json.dumps(CONV))[0] == 0
     assert run(capsys, "thread-upsert", "--profile", "work", "--args-json", json.dumps(THREAD))[0] == 0
     code, out = run(capsys, "threads", "--profile", "work", "--untriaged", "--limit", "5")
-    assert code == 0 and [t["id"] for t in out["data"]["threads"]] == ["T1"]
+    assert code == 0 and [t["id"] for t in out["data"]["threads"]] == [TID]
     assert run(capsys, "triage-put", "--profile", "work", "--args-json",
-               json.dumps({"thread_id": "T1", "lane": "asks"}))[0] == 0
+               json.dumps({"thread_id": TID, "lane": "asks"}))[0] == 0
     code, out = run(capsys, "card-put", "--profile", "work", "--args-json",
-                    json.dumps({"thread_id": "T1", "run_id": 3, "body_md": "[asks] PR 42"}))
+                    json.dumps({"thread_id": TID, "run_id": 3, "body_md": "[asks] PR 42", "live_state": "state not checked"}))
     card_id = out["data"]["card_id"]
     code, out = run(capsys, "pending", "--profile", "work", "--lane", "asks")
     assert out["data"]["lanes"]["asks"][0]["card_id"] == card_id
     code, out = run(capsys, "card", "--profile", "work", "--id", str(card_id))
     assert code == 0 and out["data"]["run_id"] == 3
     run(capsys, "draft-record", "--profile", "work", "--args-json",
-        json.dumps({"thread_id": "T1", "draft": "ok", "approved_text": "ok, add a rollback"}))
+        json.dumps({"thread_id": TID, "draft": "ok", "approved_text": "ok, add a rollback"}))
     code, out = run(capsys, "labels", "--profile", "work", "--last", "1")
     assert out["data"]["labels"][0]["source"] == "draft_edit"
     assert run(capsys, "resolve", "--profile", "work", "--args-json",

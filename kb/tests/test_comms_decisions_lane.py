@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import pytest
 from comms_case_support import kb  # noqa: F401
-from comms_support import NOW, PROFILE, call, conn, env, seed_thread  # noqa: F401
+from comms_support import NOW, PROFILE, call, conn, env, seed_thread, tid_of  # noqa: F401
 
 from eos_kb.comms.decisions_lane import check_conflicts_with
 from eos_kb.comms.errors import CommsError
@@ -41,13 +41,13 @@ def test_superseded_error_names_every_latest_id(indexed):
 
 def test_decisions_card_shows_the_conflict_and_other_lanes_do_not(env, indexed):
     conn = indexed
-    for tid, lane, extra in (("D1", "decisions", {"conflicts_with": "migration-ordering#3"}), ("A1", "asks", {})):
+    for tid, lane, extra in ((tid_of("D1"), "decisions", {"conflicts_with": "migration-ordering#3"}), (tid_of("A1"), "asks", {})):
         seed_thread(env, conn, tid)
         call(env, conn, "comms_triage_put", thread_id=tid, lane=lane, stakes_level="high", **extra)
-        call(env, conn, "comms_card_put", thread_id=tid, run_id=1, body_md=f"[{lane}] {tid}")
+        call(env, conn, "comms_card_put", live_state="state not checked", thread_id=tid, run_id=1, body_md=f"[{lane}] {tid}")
     pending = call(env, conn, "comms_pending")
     decision = pending["lanes"]["decisions"][0]
-    assert decision["thread_id"] == "D1" and decision["conflicts_with"] == "migration-ordering#3"
+    assert decision["thread_id"] == tid_of("D1") and decision["conflicts_with"] == "migration-ordering#3"
     assert "conflicts with migration-ordering#3" in pending["text"]
     assert pending["lanes"]["asks"][0]["conflicts_with"] is None
     card = call(env, conn, "comms_card", id=decision["card_id"])
@@ -56,10 +56,10 @@ def test_decisions_card_shows_the_conflict_and_other_lanes_do_not(env, indexed):
 
 def test_high_stakes_decision_ranks_first(env, indexed):
     conn = indexed
-    for tid, stakes in (("low", "low"), ("high", "high")):
+    for tid, stakes in ((tid_of("low"), "low"), (tid_of("high"), "high")):
         seed_thread(env, conn, tid)
         call(env, conn, "comms_triage_put", thread_id=tid, lane="decisions", stakes_level=stakes,
              conflicts_with="none")
-        call(env, conn, "comms_card_put", thread_id=tid, run_id=1, body_md=tid)
+        call(env, conn, "comms_card_put", live_state="state not checked", thread_id=tid, run_id=1, body_md=tid)
     order = [r["thread_id"] for r in call(env, conn, "comms_pending", lane="decisions")["lanes"]["decisions"]]
-    assert order == ["high", "low"]
+    assert order == [tid_of("high"), tid_of("low")]

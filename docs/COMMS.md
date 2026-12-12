@@ -108,9 +108,52 @@ write tool (`comms_thread_upsert`, `comms_triage_put`, `comms_card_put`,
   it drops the claude.ai connectors too. Codex runs get neither option.
 - `sync.first_read_days` (default 7): the first sync of a conversation reads
   only this far back. History is not part of a normal sync.
+- `sync.reread_max_threads` (default 40) and `sync.reread_max_age_days` (default
+  14): the sync and light_check run context lists `open_threads_to_reread`, the
+  open or waiting threads (conversation not excluded, active within the age
+  limit) whose replies the agent reads again, least recently read first
+  (`threads.last_read_at`), at most that many. `reread_limits` repeats both.
 - `sources.<name>.workspace_url` is the base of permalinks:
   `<workspace_url>/archives/<channel id>/p<ts without the dot>`, plus
   `?thread_ts=<root ts>&cid=<channel id>` for a reply in a thread.
+
+### Thread identity, replies and cards
+
+- A thread id is `<conversation_id>:<root_ts>`, built by the tool from the
+  conversation id and the root ts (the thread parent's ts, never a reply's; a
+  16-digit Slack ts gets its dot). `comms_thread_upsert` takes no free-form id:
+  a given id that is not canonical is refused with the canonical one named.
+- Reply rule. `comms_thread_upsert` takes `reply_by` (`user`, `asker`, `other`),
+  `reply_text` (read for the decision, never stored) and `handover_to`:
+
+  | Latest reply | Result |
+  |---|---|
+  | asker says it is fixed or done | closed |
+  | user answers | closed or answered |
+  | handover to a named person | `waiting_on_other`, that person as owner |
+  | short "checking" | stays open |
+
+  A state that would reopen a closed thread needs a newer message.
+- One open card per thread. `comms_card_put` needs `live_state` (one short line,
+  such as "PR 42 merged (checked via gh)" or "state not checked") and takes
+  `replaces` to refresh the open card. It refuses a closed, answered or info
+  thread and a second open card.
+- Card status `merged`: a duplicate card closed by the migration below, kept
+  apart from `resolved` and `superseded`; `cards.merged_into` names the survivor.
+- Migration 6 merges threads that were saved under variant ids into the
+  canonical one, records each old id in `thread_aliases` (an old id in a tool
+  call is refused with "merged into <canonical>", never silently redirected),
+  closes duplicate open cards as `merged`, adds `threads.last_read_at`, scrubs
+  stored text with the never-store patterns, and adds a unique index so a thread
+  has one open card.
+- The never-store filter applies built-in patterns (for example availability and
+  leave) on top of configured terms, to card `body_md`, titles and `live_state`.
+- `card_research` gets `pr_check: {"tool": "gh", "available": <bool>}`: true when
+  `gh` is on `PATH` and `gh auth status` succeeds. Comms jobs may run only
+  `gh pr view|list|diff|checks|status`, `gh issue view|list` and `gh auth status`; any other `gh` command
+  (merge, review, comment, close, edit, api, repo or issue writes), alone or
+  chained, marks the run `violated`. `gh auth status -t` is refused (it prints the token). Known limit: indirect forms such as
+  `$(command -v gh) ...` are not caught.
 
 ## Slice 2: cases, guesses, sitting, autonomy
 
@@ -259,7 +302,7 @@ confirmed for patterns or the shared layer.
   watch state. Threads whose conversation id equals `self_channel`, or whose
   stored row is `excluded`, are ignored.
 - The shell check on agent tool calls is a best-effort deny list (curl, wget, nc,
-  ssh, scp, mail, gh writes, quoted or not, git push, at any path). An
+  ssh, scp, mail, gh other than the read-only commands above, quoted or not, git push, at any path). An
   interpreter such as `python -c` with urllib cannot be caught by a regex. The
   arguments of `kb comms` are data for the local store, so a permalink in them
   is not a network write. This holds only when the whole command is a plain list

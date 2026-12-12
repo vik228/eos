@@ -6,7 +6,9 @@ from typing import Any, Literal, Mapping, Sequence
 STATES = ("open_ask", "answered", "waiting_on_other", "closed", "info")
 LANES = ("asks", "decisions", "waiting")
 _KEEP_OPEN = ("checking", "looking", "will check", "will look", "on it", "give me", "later today")
-_CLOSE = ("done", "approved", "merged", "fixed", "resolved", "lgtm", "shipped", "closed")
+_CLOSE = ("done", "approved", "merged", "fixed", "resolved", "lgtm", "shipped", "closed", "works",
+          "working now", "sorted")
+REPLY_BY = ("user", "asker", "other")
 _STAKES = {"high": 3, "medium": 2, "low": 1}
 
 
@@ -15,10 +17,10 @@ def _has(text: str, words: Sequence[str]) -> bool:
 
 
 def reply_effect(text: str) -> Literal["close", "keep_open"] | None:
+    if _has(text, _KEEP_OPEN):  # a keep-open word wins when both kinds appear
+        return "keep_open"
     if _has(text, _CLOSE):
         return "close"
-    if _has(text, _KEEP_OPEN):
-        return "keep_open"
     return None
 
 
@@ -26,6 +28,31 @@ def apply_user_reply(state: str, text: str) -> str:
     if state == "open_ask" and reply_effect(text) == "close":
         return "closed"
     return state
+
+
+def apply_reply(state: str, *, by: str, text: str = "", handover_to: str | None = None
+                ) -> tuple[str, str | None, str | None]:
+    """Pure reply rule. Returns (state, lane, owner); lane and owner are None when unchanged."""
+    if state in ("closed", "info"):
+        return state, None, None
+    effect = reply_effect(text or "")
+    if by == "asker":
+        return ("closed" if effect == "close" else state), None, None
+    if by == "user":
+        if effect == "keep_open":
+            return state, None, None
+        if effect == "close":
+            return "closed", None, None
+        if handover_to:
+            return "waiting_on_other", "waiting", handover_to
+        return ("answered" if state == "open_ask" else state), None, None
+    if by == "other":
+        if handover_to:
+            return "waiting_on_other", "waiting", handover_to
+        if state == "waiting_on_other" and effect == "close":
+            return "closed", None, None
+        return state, None, None
+    raise ValueError(f"unknown reply_by: {by}")
 
 
 def _age_key(row: Mapping[str, Any]) -> str:
