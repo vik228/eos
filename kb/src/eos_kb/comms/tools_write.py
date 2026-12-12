@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import difflib
 import json
+import re
 import sqlite3
 from datetime import datetime, timedelta, timezone
 from typing import Any, Mapping
@@ -13,10 +14,11 @@ from .decisions_lane import check_conflicts_with
 from .errors import CommsError
 from .guesses import prepare_guess
 from .filter import apply_filter, parse_parts, term_hit
-from .lanes import LANES, REPLY_BY, STATES, apply_handed_over, apply_reply
-from .thread_identity import orphan_fold_target, resolve_thread_id
+from .config import normalize_kind, on_watch_list
+from .lanes import LANES, REPLY_BY, STATES, apply_handed_over, apply_reply, new_ask_in
+from .thread_identity import normalize_ts, orphan_fold_target, permalink_root, resolve_thread_id
 from .thread_merge import fold_orphan
-from .tools_card import comms_card_put  # noqa: F401  (re-exported for eos_kb.comms.tools)
+from .tools_card import check_watched, comms_card_put  # noqa: F401  (re-exported for eos_kb.comms.tools)
 from .store import iso
 
 _UNSET: Any = object()  # lane not given, as opposed to lane=None
@@ -53,6 +55,18 @@ def comms_conversation_upsert(profile: str, *, environ: Mapping[str, str] | None
     if is_self:
         watch_state = "excluded"
     with store(profile, environ, conn) as db, db:
+        old = db.execute("SELECT kind FROM conversations WHERE id = ?", (cid,)).fetchone()
+        exists = old is not None
+        if not (exists and old["kind"] == kind):  # a stored row keeps the kind it already has
+            try:
+                kind = normalize_kind(kind)
+            except ValueError as exc:
+                raise CommsError(str(exc), "kind") from exc
+        if kind == "dm" and not is_self and not exists and re.match(r"^C[A-Z0-9]{6,}$", cid):
+            raise CommsError(f"{cid} is a channel id (C...), not a direct message (D...); use kind channel", "kind")
+        if not is_self and not exists and not on_watch_list(cfg.sources[source], cid, name, kind):
+            raise CommsError(f"conversation {cid} is not on the watch list of source {source}; it is not saved. "
+                             "A forward from it is named by permalink in the card body only", "id")
         # A name never marks a row excluded, and an existing row keeps its watch_state
         # unless it is the configured self channel id.
         update_state = ", watch_state=excluded.watch_state" if is_self else ""
@@ -126,6 +140,71 @@ def _reopen_guard(old: Any, base: str, activity: str | None, *, explicit_state: 
     return old["state"], False, True
 
 
+_REF_PERMALINK = re.compile(r"/archives/([A-Za-z0-9]+)/p(\d{16})(?:$|[/?#])")
+_REF_TS = re.compile(r"\d{9,}\.\d+")
+
+
+def _ts_key(ts: str) -> tuple[int, int]:
+    sec, _, frac = normalize_ts(ts).partition(".")
+    return int(sec), int(frac.ljust(6, "0")[:6] or 0)
+
+
+def _ref_message(ref: str) -> tuple[str | None, str]:
+    """(conversation id or None, message ts) of a permalink, '<conv>:<ts>' or a bare ts; refuses anything else."""
+    match = _REF_PERMALINK.search(ref) if ref.startswith(("http://", "https://", "<http")) else None
+    if match is not None:
+        return match.group(1), normalize_ts(match.group(2))
+    conv, sep, ts = ref.rpartition(":")
+    conv, ts = (conv, normalize_ts(ts)) if sep else (None, normalize_ts(ref))
+    if not _REF_TS.fullmatch(ts) or (sep and not conv):
+        raise CommsError("fulfils_user_request must be the ts, '<conversation>:<ts>' or permalink of the user's "
+                         "own earlier message", "fulfils_user_request")
+    return conv, ts
+
+
+def _fulfils_ref(value: object, parts: Any, reply_text: str | None, *, reply_by: str | None,
+                 others: tuple[str | None, ...]) -> tuple[str, str | None, str] | None:
+    """(ref, conversation id, message ts) of the user's earlier message this message fulfils, or None.
+
+    Agent-only and strict: refuses when unsure. The stored-state checks run later, in `_check_fulfils_state`.
+    """
+    ref = text_arg(value, "fulfils_user_request", required=False)
+    if ref is None:
+        return None
+    ref = ref.strip()
+    conv, ts = _ref_message(ref)
+    if reply_by == "user" or any(others):
+        raise CommsError("fulfils_user_request cannot be combined with a user reply, a handover or a commitment",
+                         "fulfils_user_request")
+    if any(new_ask_in(p.text) for p in parts) or new_ask_in(reply_text or ""):
+        raise CommsError("the message may also ask the user something (a question mark, 'your', 'you', 'please', "
+                         "'need', 'approve', 'review' and similar words, other than a closing 'please check'); "
+                         "save it without fulfils_user_request so the ask is kept", "fulfils_user_request")
+    return ref, conv, ts
+
+
+def _check_fulfils_state(db: sqlite3.Connection, fulfils: tuple[str, str | None, str], *, tid: str, cid: str,
+                         root_ts: str, activity: str | None, old: Any) -> None:
+    """Only the user's own waiting request can be closed this way, never a thread with an open card."""
+    ref, conv, ts = fulfils
+    key = "fulfils_user_request"
+    if old is not None and (old["state"] != "waiting_on_other" or old["waiting_trigger"]):
+        raise CommsError(f"fulfils_user_request only closes a request the user is waiting on (state "
+                         f"waiting_on_other, no waiting trigger); thread {tid} is {old['state']}", key)
+    if conv is not None and conv != cid:
+        raise CommsError(f"fulfils_user_request {ref} is in conversation {conv}, not {cid}", key)
+    if activity is not None:
+        limit = _ts_key(f"{int(datetime.fromisoformat(activity.replace('Z', '+00:00')).timestamp())}.999999")
+    else:
+        limit = _ts_key(root_ts)
+    if _ts_key(ts) > limit:
+        raise CommsError("fulfils_user_request must point to a message that is not newer than the one saved", key)
+    card = db.execute("SELECT id FROM cards WHERE thread_id = ? AND status = 'open'", (tid,)).fetchone()
+    if card is not None:
+        raise CommsError(f"thread {tid} has open card #{card['id']}; close it with comms_resolve, not "
+                         "fulfils_user_request", key)
+
+
 def comms_thread_upsert(profile: str, *, environ: Mapping[str, str] | None = None,
                         conn: sqlite3.Connection | None = None, now: datetime | None = None,
                         id: str | None = None, conversation_id: str = "", root_ts: str = "", permalink: str = "",
@@ -134,7 +213,8 @@ def comms_thread_upsert(profile: str, *, environ: Mapping[str, str] | None = Non
                         user_reply: str | None = None, reply_by: str | None = None,
                         reply_text: str | None = None, handover_to: str | None = None,
                         handed_over_to: str | None = None, commitment: str | None = None,
-                        waiting_trigger: str | None = None, owner: str | None = None) -> dict[str, Any]:
+                        waiting_trigger: str | None = None, owner: str | None = None,
+                        fulfils_user_request: str | None = None) -> dict[str, Any]:
     cid = text_arg(conversation_id, "conversation_id")
     root_ts, permalink = text_arg(root_ts, "root_ts"), text_arg(permalink, "permalink")
     given_id = text_arg(id, "id", required=False) if id else None
@@ -169,7 +249,10 @@ def comms_thread_upsert(profile: str, *, environ: Mapping[str, str] | None = Non
         raise CommsError("reply_text is required with reply_by asker", "reply_text")
     activity = _stamp(last_activity_at, "last_activity_at")
     cfg, at = config(profile, environ), moment(now)
-    result = apply_filter(parse_parts(parts), cfg.filters)
+    parsed = parse_parts(parts)
+    fulfils = _fulfils_ref(fulfils_user_request, parsed, reply_text, reply_by=reply_by,
+                           others=(commitment, handover_to, handed_over_to))
+    result = apply_filter(parsed, cfg.filters)
     extra_cut = 0
     if title is not None and term_hit(title, cfg.filters) is not None:
         title, extra_cut = None, 1
@@ -181,18 +264,23 @@ def comms_thread_upsert(profile: str, *, environ: Mapping[str, str] | None = Non
         if db.execute("SELECT 1 FROM conversations WHERE id = ?", (cid,)).fetchone() is None:
             raise CommsError(f"unknown conversation: {cid}; call comms_conversation_upsert first",
                              "conversation_id")
+        check_watched(db, cfg, tid, cid)
         if pending_fold is not None:  # every argument check above has passed: fold in its own transaction
             if not fold_orphan(db, pending_fold[0], tid, iso(at)):
                 raise pending_fold[1]
             db.commit()
             merged_from.append(pending_fold[0])
         old = db.execute("SELECT * FROM threads WHERE id = ?", (tid,)).fetchone()
+        if fulfils is not None:
+            _check_fulfils_state(db, fulfils, tid=tid, cid=cid, root_ts=root_ts, activity=activity, old=old)
         base = state or (old["state"] if old else None)
         if base is None:
             raise CommsError("state is required for a new thread", "state")
         base, reopened, kept_closed = _reopen_guard(
             old, base, activity, explicit_state="waiting_on_other" if commitment and not state else state,
             reply_by=reply_by)
+        if fulfils is not None and not kept_closed:
+            base = "closed"  # the message closes the user's own request: not an ask, never a card
         new_lane = new_owner = None
         if reply_by == "asker" and (commitment or handed_over_to) and not kept_closed:
             base, new_lane, new_owner = apply_handed_over(base, by="asker", text=reply_text or "", handed_over_to="-")
@@ -258,6 +346,11 @@ def comms_thread_upsert(profile: str, *, environ: Mapping[str, str] | None = Non
             db.execute("UPDATE threads SET waiting_trigger=NULL WHERE id=?", (tid,))
         elif not kept_closed and commitment:
             db.execute("UPDATE threads SET waiting_trigger=? WHERE id=?", (waiting_trigger, tid))
+    if fulfils is not None and not kept_closed:
+        with store(profile, environ, conn) as db, db:
+            db.execute("INSERT INTO labels(subject_kind, subject_id, kind, value, source, created_at) "
+                       "VALUES ('thread', ?, 'fulfils_user_request', ?, 'sync', ?)",
+                       (tid, f"closed: replies to the user's own earlier message {fulfils[0]}", iso(at)))
     note = "whole message dropped" if result.dropped_whole else f"{result.filtered_parts + extra_cut} part(s) cut"
     extra = " Kept closed: no message newer than the close." if kept_closed else ""
     return {"text": f"Thread {tid} saved as {base} ({note}).{extra}", "id": tid, "state": base,

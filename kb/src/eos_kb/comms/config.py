@@ -69,6 +69,42 @@ class SourceConfig:
         return data
 
 
+_CHANNEL_ID = re.compile(r"^[CG][A-Z0-9]{6,}$")
+DM_KINDS = ("dm", "im", "mpim", "group_dm")  # "im" and "mpim" only for rows stored before kinds were validated
+CONVERSATION_KINDS = ("channel", "private_channel", "dm", "group_dm")
+_KIND_ALIASES = {"im": "dm", "mpim": "group_dm", "mpdm": "group_dm", "public_channel": "channel",
+                 "private": "private_channel"}
+
+
+def normalize_kind(kind: str) -> str:
+    """The conversation kind as one of CONVERSATION_KINDS. Known Slack aliases are mapped; anything else is refused."""
+    value = (kind or "").strip().lower()
+    value = _KIND_ALIASES.get(value, value)
+    if value not in CONVERSATION_KINDS:
+        raise ValueError(f"kind must be one of: {', '.join(CONVERSATION_KINDS)} "
+                         f"(Slack im = dm, mpim or mpdm = group_dm)")
+    return value
+
+
+def on_watch_list(source: SourceConfig | None, cid: str, name: str | None = None, kind: str | None = None) -> bool:
+    """Whether a Slack channel id (C or G) is on the source's watch list.
+
+    Anything that is not a channel id (a DM, an MPIM kind, an email source id) is not decided here: DMs follow
+    `direct_messages`. A watch entry given by name (not an id) also matches the conversation's name.
+    """
+    if not _CHANNEL_ID.match(cid or "") or (kind or "") in DM_KINDS:
+        return True
+    if source is None:
+        return False
+    plain = (name or "").strip().lstrip("#")
+    for entry in source.watch:
+        if entry.id == cid:
+            return True
+        if not _CHANNEL_ID.match(entry.id) and plain and plain in (entry.id.lstrip("#"), (entry.name or "").lstrip("#")):
+            return True
+    return False
+
+
 @dataclass(frozen=True)
 class FilterConfig:
     never_store: tuple[str, ...]
@@ -110,12 +146,18 @@ class SyncConfig:
     first_read_days: int = 7  # how far back the first sync of a conversation reads
     reread_max_threads: int = 40  # open threads whose replies a sync re-reads per run
     reread_max_age_days: int = 14  # threads quiet for longer are not re-read
+    dm_context_messages: int = 20  # earlier messages of a DM the agent reads before judging a new DM message
+
+    def context(self) -> dict[str, int]:
+        """The sync keys the agent sees in its run context."""
+        return {"dm_context_messages": self.dm_context_messages}
 
 
 @dataclass(frozen=True)
 class CardConfig:
     read_max_threads: int = 4  # threads a card run may read in full: its own plus forwarded or linked originals
     read_max_messages: int = 200  # messages read per thread
+    refresh_max_per_run: int = 5  # stale open cards a card run rewrites (0 = none)
 
 
 @dataclass(frozen=True)
@@ -483,8 +525,9 @@ def parse_config(data: object, *, profile: str | None = None) -> CommsConfig:
     sources = _parse_sources(root.get("sources"))
     _check_requires(sources, jobs)
     sync = _mapping(root.get("sync") or {}, "sync", ("first_read_days", "reread_max_threads",
-                                                         "reread_max_age_days"))
-    card = _mapping(root.get("card") or {}, "card", ("read_max_threads", "read_max_messages"))
+                                                         "reread_max_age_days", "dm_context_messages"))
+    card = _mapping(root.get("card") or {}, "card", ("read_max_threads", "read_max_messages",
+                                                     "refresh_max_per_run"))
     return CommsConfig(
         version=1, profile=name, self_channel=_string(root["self_channel"], "self_channel"),
         sources=sources, filters=_parse_filters(root["filters"]),
@@ -496,10 +539,12 @@ def parse_config(data: object, *, profile: str | None = None) -> CommsConfig:
         sync=SyncConfig(
             _positive_int(sync.get("first_read_days", 7), "sync.first_read_days"),
             _positive_int(sync.get("reread_max_threads", 40), "sync.reread_max_threads"),
-            _positive_int(sync.get("reread_max_age_days", 14), "sync.reread_max_age_days")),
+            _positive_int(sync.get("reread_max_age_days", 14), "sync.reread_max_age_days"),
+            _bounded_int(sync.get("dm_context_messages", 20), "sync.dm_context_messages", 0, 200)),
         card=CardConfig(
             _bounded_int(card.get("read_max_threads", 4), "card.read_max_threads", 1, 20),
-            _bounded_int(card.get("read_max_messages", 200), "card.read_max_messages", 1, 1000)),
+            _bounded_int(card.get("read_max_messages", 200), "card.read_max_messages", 1, 1000),
+            _bounded_int(card.get("refresh_max_per_run", 5), "card.refresh_max_per_run", 0, 50)),
     )
 
 

@@ -42,6 +42,10 @@ def _parser() -> argparse.ArgumentParser:
     auto.add_argument("kind", nargs="?", default=None)
     backup = sub.add_parser("backup")
     backup.add_argument("--dest", default=None)
+    scan = sub.add_parser("store-scan", help="count (and with --apply remove) never-store text already in the store")
+    scan.add_argument("--apply", action="store_true", help="remove it, after a verified backup under pre-store-scan/")
+    scan.add_argument("--keep-raw-backup", action="store_true",
+                      help="keep the pre-scan backup as is (it then still holds the removed text)")
     return parser
 
 
@@ -170,6 +174,19 @@ def _backup(args: argparse.Namespace, cfg: CommsConfig) -> int:
     return 0 if info["integrity"] == "ok" else 1
 
 
+def _store_scan(args: argparse.Namespace, cfg: CommsConfig) -> int:
+    from . import store_scan
+
+    conn = store.open_store(cfg.profile)
+    try:
+        result = store_scan.scan_with_backup(conn, store.store_path(cfg.profile).parent, cfg.filters,
+                                             apply=args.apply, keep_raw_backup=args.keep_raw_backup)
+    finally:
+        conn.close()
+    print(store_scan.render(result))
+    return 0
+
+
 def _install(args: argparse.Namespace, cfg: CommsConfig) -> int:
     report = schedule.install(cfg, _platform(args.platform))
     for path in report.written:
@@ -202,6 +219,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             return _autonomy(args, cfg)
         if args.command == "backup":
             return _backup(args, cfg)
+        if args.command == "store-scan":
+            return _store_scan(args, cfg)
         if args.command == "install":
             return _install(args, cfg)
         for path in schedule.uninstall(cfg, _platform(args.platform)):

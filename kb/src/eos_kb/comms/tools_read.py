@@ -16,6 +16,7 @@ from .links import HIDDEN_SECONDARY_SQL, links_for
 from .pending import item_line, ranked_by_lane
 from .shared_due import match_due
 from .store import iso
+from .tools_card import CARD_FORMAT_VERSION, unwatched_conversation_ids
 
 
 def _guesses_for(db: sqlite3.Connection, thread_ids: list[str]) -> dict[str, list[dict[str, Any]]]:
@@ -134,14 +135,43 @@ def comms_threads(profile: str, *, environ: Mapping[str, str] | None = None,
             params.append(value)
     if untriaged:
         where.append("triaged_at IS NULL")
+    refresh_limit = 0
     if needs_card:
-        where.append("lane IS NOT NULL AND state NOT IN ('closed', 'answered', 'info') AND resolved_at IS NULL AND NOT EXISTS "
-                     "(SELECT 1 FROM cards c WHERE c.thread_id = threads.id AND c.status = 'open') "
+        where.append("lane IS NOT NULL AND state NOT IN ('closed', 'answered', 'info') AND resolved_at IS NULL "
                      f"AND NOT {HIDDEN_SECONDARY_SQL}")
+        cfg = config(profile, environ)
+        refresh_limit = cfg.card.refresh_max_per_run
+    order = "ORDER BY COALESCE(threads.created_at, threads.last_activity_at), threads.id LIMIT ?"
+    unwatched: list[dict[str, Any]] = []
     with store(profile, environ, conn) as db:
-        rows = [dict(r) for r in db.execute(
-            f"SELECT * FROM threads WHERE {' AND '.join(where)} ORDER BY COALESCE(created_at, last_activity_at), id LIMIT ?",
-            (*params, limit))]
+        if needs_card:
+            # A thread of an unwatched conversation can never get a card: keep it out of the queue and the
+            # refresh budget, and list it apart so the card skill can report it (it is not closed here).
+            skip = unwatched_conversation_ids(db, cfg)
+            if skip:
+                marks = ",".join("?" * len(skip))
+                unwatched = [dict(r) for r in db.execute(
+                    f"SELECT id, conversation_id, state, lane, title, permalink FROM threads WHERE "
+                    f"{' AND '.join(where)} AND conversation_id IN ({marks}) {order}", (*params, *skip, limit))]
+                where.append(f"threads.conversation_id NOT IN ({marks})")
+                params.extend(skip)
+        if not needs_card:
+            rows = [dict(r) for r in db.execute(
+                f"SELECT * FROM threads WHERE {' AND '.join(where)} {order}", (*params, limit))]
+        else:
+            # New cards first. Then open cards that are stale (an old format, or the thread moved on since the
+            # card), oldest card first, at most card.refresh_max_per_run per run.
+            rows = [dict(r) for r in db.execute(
+                f"SELECT threads.*, NULL AS refresh_card_id FROM threads WHERE {' AND '.join(where)} AND NOT EXISTS "
+                f"(SELECT 1 FROM cards c WHERE c.thread_id = threads.id AND c.status = 'open') {order}",
+                (*params, limit))]
+            room = min(refresh_limit, limit - len(rows))
+            if room > 0:
+                rows += [dict(r) for r in db.execute(
+                    f"SELECT threads.*, c.id AS refresh_card_id FROM threads JOIN cards c ON c.thread_id = threads.id "
+                    f"AND c.status = 'open' WHERE {' AND '.join(where)} AND (c.format_version IS NULL "
+                    f"OR c.format_version < ? OR threads.last_activity_at > c.created_at) "
+                    f"ORDER BY c.created_at, c.id LIMIT ?", (*params, CARD_FORMAT_VERSION, room))]
         by_thread = _guesses_for(db, [r["id"] for r in rows])
         for r in rows:
             r["links"] = links_for(db, r["id"])
@@ -152,12 +182,20 @@ def comms_threads(profile: str, *, environ: Mapping[str, str] | None = None,
                 f"({r['author'] or 'unknown'}) conversation {r['conversation_id']} {r['permalink']}")
         if r["matter_id"]:
             head += f" [part of the matter of {r['matter_id']}]"
+        if r.get("refresh_card_id"):
+            head += f" [refresh: rewrite open card #{r['refresh_card_id']} with replaces]"
         if r["waiting_trigger"]:
             head += f" [waiting trigger: {r['waiting_trigger']}]"
         head += "".join(f" [{k['kind']}: {k['other_id']}]" for k in r["links"])
         blocks.append(head + (f"\n  text: {r['text']}" if r["text"] else "\n  text: (none stored)"))
         blocks.extend(_guess_lines(r["guesses"]))
-    return {"text": "\n".join([f"{len(rows)} threads.", *blocks]), "threads": rows}
+    if unwatched:
+        blocks.append(f"{len(unwatched)} open thread(s) in unwatched conversations, not carded: "
+                      + ", ".join(u["id"] for u in unwatched))
+    out: dict[str, Any] = {"text": "\n".join([f"{len(rows)} threads.", *blocks]), "threads": rows}
+    if needs_card:
+        out["unwatched_open"] = unwatched
+    return out
 
 
 def comms_conversations(profile: str, *, environ: Mapping[str, str] | None = None,

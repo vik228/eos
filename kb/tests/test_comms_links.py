@@ -151,7 +151,7 @@ def test_migration_7_repairs_lane_state_and_keeps_all_rows(tmp_path):
     path = tmp_path / "c.sqlite3"
     v6_store(path).close()
     db = store.connect(path)
-    assert store.schema_version(db) == 7
+    assert store.schema_version(db) == 8
     got = {r["id"]: (r["state"], r["lane"]) for r in db.execute("SELECT * FROM threads")}
     assert got == {"C1:1.1": ("waiting_on_other", "waiting"), "C1:2.1": ("open_ask", "asks"),
                    "C1:3.1": ("open_ask", "waiting"), "C1:4.1": ("open_ask", "asks"),

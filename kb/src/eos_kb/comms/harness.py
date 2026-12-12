@@ -6,14 +6,23 @@ timeout. A job that lists its MCP servers gets every other known server blocked 
 `--settings` `deniedMcpServers` list, the documented way to block a claude.ai connector by name.
 `--strict-mcp-config` is not used: it drops the claude.ai connectors too. Claude Code has no
 per-run allow list for connectors, so the known server names come from earlier runs' `init` lines.
-Codex gets neither: its MCP servers start before its first turn and it has no claude.ai connectors.
+Codex starts every MCP server in its config home before its first turn and has no claude.ai
+connectors, so there is nothing to wait for. A job that lists its MCP servers gets every other server in
+the Codex `config.toml` switched off for the run with `-c mcp_servers.<name>.enabled=false` (checked
+against codex-cli 0.174.0: `codex -c mcp_servers.x.enabled=false mcp list` reports `x` as disabled).
+Job server names are written for Claude Code (`claude.ai Slack`), Codex names are the keys of its
+`[mcp_servers.*]` tables, so the two are compared by `server_key`: lower case, a leading `claude.ai `
+dropped, every other run of non-alphanumeric characters one `_`. `claude.ai Slack` keeps a Codex server
+`slack`; `claude.ai comms` keeps `comms`. A job with `mcp_servers` None keeps every server.
 """
 
 from __future__ import annotations
 
 import json
 import os
+import re
 import tempfile
+import tomllib
 from pathlib import Path
 from typing import Iterable, Sequence
 
@@ -51,9 +60,59 @@ def known_servers(cache: Path) -> list[str]:
     return [n for n in data if isinstance(n, str)] if isinstance(data, list) else []
 
 
+_BARE_KEY = re.compile(r"^[A-Za-z0-9_-]+$")
+
+
+def server_key(name: str) -> str:
+    """A server name reduced for comparing a job's Claude Code name with a Codex table key."""
+    text = name.strip().lower()
+    if text.startswith("claude.ai "):
+        text = text[len("claude.ai "):]
+    return re.sub(r"[^a-z0-9]+", "_", text).strip("_")
+
+
+def codex_servers(codex_home: Path) -> list[str]:
+    """Names of the `[mcp_servers.*]` tables in `<codex_home>/config.toml`; [] when it cannot be read."""
+    try:
+        data = tomllib.loads((codex_home / "config.toml").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    table = data.get("mcp_servers")
+    return sorted(str(name) for name in table) if isinstance(table, dict) else []
+
+
+def codex_disable_args(keep: Sequence[str], codex_home: Path) -> list[str]:
+    """`-c mcp_servers.<name>.enabled=false` for every Codex server the job does not keep.
+
+    Only a name made of letters, digits, `_` and `-` can be written as a `-c` key (a quoted key is not
+    parsed by this Codex version), so a server named any other way cannot be switched off and is left on.
+    """
+    kept = {server_key(name) for name in keep}
+    args: list[str] = []
+    for name in codex_servers(codex_home):
+        if server_key(name) not in kept and _BARE_KEY.match(name):
+            args += ["-c", f"mcp_servers.{name}.enabled=false"]
+    return args
+
+
+def codex_unsettable(keep: Sequence[str], codex_home: Path) -> list[str]:
+    """Codex servers the job does not keep but whose name cannot be a `-c` key, so they stay enabled."""
+    kept = {server_key(name) for name in keep}
+    return [name for name in codex_servers(codex_home)
+            if server_key(name) not in kept and not _BARE_KEY.match(name)]
+
+
 def launch_options(agent: str, keep: Sequence[str] | None, cache: Path,
-                   *, wait_seconds: int) -> tuple[list[str], dict[str, str]]:
-    """Extra command-line arguments and environment for one run of `agent`."""
+                   *, wait_seconds: int, codex_home: Path | None = None) -> tuple[list[str], dict[str, str]]:
+    """Extra command-line arguments and environment for one run of `agent`.
+
+    `codex_home` is the CODEX_HOME the run uses (see `remote_agents._codex_home`); without it Codex
+    gets no arguments.
+    """
+    if agent == "codex":
+        if keep is None or codex_home is None:
+            return [], {}
+        return codex_disable_args(keep, codex_home), {}
     if agent != "claude":
         return [], {}
     wait = str(wait_seconds * 1000)

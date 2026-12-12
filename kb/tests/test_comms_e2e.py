@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -34,6 +35,12 @@ def _claude_log(*tool_uses: tuple[str, dict]) -> str:
     return "\n".join(json.dumps(line) for line in lines) + "\n"
 
 
+def _with_read_tool(cfg):
+    """card_research needs a connector source with a read tool, or it refuses to run unchecked."""
+    sources = {n: replace(s, kind="connector", read_tool="slack_read_thread") for n, s in cfg.sources.items()}
+    return replace(cfg, sources=sources)
+
+
 def _agent(tmp_path: Path, act):
     def launch(request: LaunchRequest) -> LaunchOutcome:
         tool_uses = act(request)
@@ -45,7 +52,7 @@ def _agent(tmp_path: Path, act):
 
 def test_tag_to_card_to_batch_to_draft_label(env, conn, tmp_path):  # noqa: F811
     env = {**env, "EOS_COMMS_NO_CAFFEINATE": "1"}
-    cfg = load_config(PROFILE, environ=env)
+    cfg = _with_read_tool(load_config(PROFILE, environ=env))
     seed_thread(env, conn, "T42", text="Can you review PR 42? The migration order looks wrong.")
     call(env, conn, "comms_triage_put", thread_id=tid_of("T42"), lane="asks", stakes_level="medium",
          stakes_reason="easy to revert, blocks one person", blocked=True)
@@ -53,7 +60,9 @@ def test_tag_to_card_to_batch_to_draft_label(env, conn, tmp_path):  # noqa: F811
     def research(request: LaunchRequest):
         call(env, conn, "comms_card_put", live_state="state not checked", thread_id=tid_of("T42"), run_id=request.comms_run_id,
              body_md="[asks] PR 42 review", pointers=["https://example.slack.com/archives/C0TEST0001/p42"])
-        return [("mcp__kb__comms_card_put", {"thread_id": tid_of("T42")})]
+        return [("mcp__claude_ai_Slack__slack_read_thread",
+                 {"channel_id": "C0TEST0001", "message_ts": tid_of("T42").split(":", 1)[1]}),
+                ("mcp__kb__comms_card_put", {"thread_id": tid_of("T42")})]
 
     card_run = runner.run_job(PROFILE, "card_research", cfg=cfg, conn=conn, now=NOW,
                               launcher=_agent(tmp_path, research), clock=_Clock(), environ=env)

@@ -24,6 +24,9 @@ class LaunchRequest:
     comms_run_id: int
     extra_args: tuple[str, ...] = ()  # harness-specific, from comms.harness.launch_options
     extra_env: dict[str, str] = field(default_factory=dict)
+    # Called once the agent process has started, with its run id and output log path, so the ledger row
+    # can name the log before the run ends. A runner that dies mid-run leaves that trail for recovery.
+    on_started: Callable[[str, Path | None], None] | None = field(default=None, compare=False)
 
 
 @dataclass(frozen=True)
@@ -59,6 +62,8 @@ def make_default_launcher(environ: Mapping[str, str] | None = None) -> Launcher:
         )
         run_id = str(meta["run_id"])
         run_dir = agents._runs_root(request.profile) / run_id
+        if request.on_started is not None:
+            request.on_started(run_id, run_dir / "output.log")
         exit_file = run_dir / "exit_code"
         poll = float(env.get("EOS_COMMS_POLL_SECONDS", "2"))
         deadline = time.monotonic() + request.timeout_seconds

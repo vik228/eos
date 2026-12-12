@@ -9,7 +9,7 @@ import pytest
 
 from eos_kb import mcp_tools
 from eos_kb.comms.agent_log import ToolCall, find_post_violations, parse_log
-from eos_kb.comms.read_tools import closed_read_tool_names
+from eos_kb.comms.read_tools import NOT_COMMS_READS, closed_read_tool_names
 from eos_kb.comms.run_checks import find_file_writes, find_governance_violations
 
 KB = "claude_ai_example-Kb"
@@ -32,7 +32,7 @@ def test_read_set_is_derived_from_the_tool_definitions():
     expected = {d["name"] for d in mcp_tools.TOOL_DEFINITIONS
                 if d.get("annotations", {}).get("readOnlyHint") is True
                 and d.get("annotations", {}).get("openWorldHint") is False}
-    assert closed_read_tool_names() == expected
+    assert closed_read_tool_names() == expected - NOT_COMMS_READS
     assert {"eos_rules", "eos_skill", "shared_profile", "comms_status"} <= expected
     assert not {"kb_context", "kb_log", "kb_propose", "agent_start", "agent_followup", "agent_stop", "comms_label"} & expected
 
@@ -81,9 +81,16 @@ def test_raw_source_server_name_is_not_exempt(server):
     assert check(f"mcp__{server}__eos_rules", servers=None)
 
 
-@pytest.mark.parametrize("tool", ["agent_list", "agent_status", "agent_logs", "agent_wait"])
+@pytest.mark.parametrize("tool", ["agent_list", "agent_status", "agent_logs"])
 def test_agent_reads(tool):
     assert check(kb(tool)) == []
+
+
+@pytest.mark.parametrize("tool", ["agent_wait", "agent_start", "agent_followup", "agent_stop"])
+def test_agent_tools_that_move_a_cursor_or_a_session_are_not_reads(tool):
+    # agent_wait is annotated read-only, but it moves another session's read cursor.
+    assert tool in NOT_COMMS_READS and tool not in closed_read_tool_names()
+    assert check(kb(tool)) != []
 
 
 def test_shared_profile_read():

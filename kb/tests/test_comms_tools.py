@@ -240,22 +240,22 @@ def test_missing_config_is_a_comms_error(tmp_path, env):
 
 def test_name_match_never_excludes_or_flips_watch_state(env, conn):
     # self_channel is "self-dm"; an agent upsert with that NAME on another id is a normal row
-    out = call(env, conn, "comms_conversation_upsert", id="C0TEST0077", source="chat", name="self-dm", kind="dm")
+    out = call(env, conn, "comms_conversation_upsert", id="D0TEST0077", source="chat", name="self-dm", kind="dm")
     assert "excluded" not in out
-    assert conn.execute("SELECT watch_state FROM conversations WHERE id = 'C0TEST0077'").fetchone()[0] == "watched"
+    assert conn.execute("SELECT watch_state FROM conversations WHERE id = 'D0TEST0077'").fetchone()[0] == "watched"
     from eos_kb.comms import runner
     from eos_kb.comms.argcheck import config as load_config
     assert runner.allowed_targets(conn, load_config(PROFILE, env)) == {"self-dm"}
     # a watched channel keeps its state when upserted under the self name, and an excluded one stays excluded
-    call(env, conn, "comms_conversation_upsert", id="C0TEST0077", source="chat", name="self-dm", kind="dm",
+    call(env, conn, "comms_conversation_upsert", id="D0TEST0077", source="chat", name="self-dm", kind="dm",
          watch_state="muted")
-    assert conn.execute("SELECT watch_state FROM conversations WHERE id = 'C0TEST0077'").fetchone()[0] == "watched"
+    assert conn.execute("SELECT watch_state FROM conversations WHERE id = 'D0TEST0077'").fetchone()[0] == "watched"
     conn.execute("INSERT INTO conversations(id, source, name, kind, watch_state) "
                  "VALUES ('D0TEST0002','chat','x','dm','excluded')")
     call(env, conn, "comms_conversation_upsert", id="D0TEST0002", source="chat", name="x", kind="dm")
     assert conn.execute("SELECT watch_state FROM conversations WHERE id = 'D0TEST0002'").fetchone()[0] == "excluded"
     # threads of a name-matched, watched row are stored
-    out = call(env, conn, "comms_thread_upsert", conversation_id="C0TEST0077", root_ts=ts_of("T5"),
+    out = call(env, conn, "comms_thread_upsert", conversation_id="D0TEST0077", root_ts=ts_of("T5"),
                permalink=LINK, parts=work_part(), state="info")
     assert "ignored" not in out
     conn.execute("INSERT INTO conversations(id, source, name, kind, watch_state) "

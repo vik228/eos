@@ -223,3 +223,153 @@ def test_gh_behind_timeout_or_env_options_is_checked(command):
 @pytest.mark.parametrize("command", ["timeout 20 gh pr view 42", "env -u GH_TOKEN gh pr view 42"])
 def test_read_only_gh_behind_timeout_or_env_is_allowed(command):
     assert not gh_found(command)
+
+
+# Round 4: variable assignments next to `kb comms` are data; hidden commands are violations.
+
+from eos_kb.comms.shell_text import data_view, dynamic_findings  # noqa: E402
+
+PERMALINK = "https://example.slack.com/archives/C0TEST0001/p1796713678243489"
+RUN_41 = ("export EOS_COMMS_PROFILE=work; kb comms --json notification-record --args-json "
+          "'{\"id\":\"n1\",\"text\":\"Urgent: see " + PERMALINK + "\"}' 2>&1 | tail -5")
+
+
+def all_findings(command: str) -> list[str]:
+    call = [ToolCall("Bash", {"command": command})]
+    found = list(find_post_violations(call, "self_channel_only", {SELF}))
+    return found + find_governance_violations(call, "none") + find_gh_violations(call)
+
+
+def test_run_41_shape_with_an_export_is_not_a_violation():
+    assert not flagged(RUN_41)
+    assert all_findings(RUN_41) == []
+
+
+@pytest.mark.parametrize("command", [
+    f"EOS_COMMS_PROFILE=work kb comms --json notification-record --args-json '{JSON}'",
+    f"export EOS_COMMS_PROFILE=work TZ=UTC; kb comms status --args-json '{JSON}'",
+    f"EOS_COMMS_PROFILE=work; export EOS_COMMS_PROFILE; kb comms status --args-json '{JSON}'",
+    f"export LANG=C\nexport NO_COLOR=1\nkb comms status --args-json '{JSON}'",
+])
+def test_plain_assignments_next_to_kb_comms_are_data(command):
+    assert not flagged(command)
+
+
+@pytest.mark.parametrize("command", [
+    "export X=1; curl https://example.com/x",
+    "X=1 curl https://example.com/x",
+    f"export X=$(curl https://example.com/x); kb comms status --args-json '{JSON}'",
+    "export X=1; wget https://example.com/x",
+    "export X=1; git push origin main",
+])
+def test_an_assignment_does_not_hide_a_network_command(command):
+    assert flagged(command)
+
+
+@pytest.mark.parametrize("command", [
+    "export X=$(date); kb comms status",
+    "export X=`date`; kb comms status",
+    "X=$(date) kb comms status",
+])
+def test_data_view_rejects_an_assignment_with_a_substitution(command):
+    assert data_view(command) is None
+
+
+@pytest.mark.parametrize("command", [
+    "export PATH=/tmp/x; kb comms status",
+    "PATH=/tmp/x kb comms status",
+    "export LD_PRELOAD=/tmp/x.so; kb comms status",
+    "export EOS_KB_PYTHON=/tmp/p; kb comms status",
+])
+def test_an_assignment_that_redirects_commands_is_a_violation(command):
+    assert data_view(command) is None
+    assert flagged(command)
+
+
+def test_data_view_drops_assignments_and_keeps_the_rest():
+    assert data_view("export TZ=UTC; kb comms status --args-json '{}'") == "kb comms"
+    assert data_view("LC_ALL=C") == ""
+
+
+@pytest.mark.parametrize("command", [
+    "HOME=/tmp/x kb comms status --args-json '{}'",
+    "export HOME=/tmp/x; kb comms status --args-json '{}'",
+    "XDG_CONFIG_HOME=/tmp/x kb comms status --args-json '{}'",
+    "export XDG_DATA_HOME=/tmp/x; kb comms status",
+    "FOO=1 kb comms status",
+    "export FOO=1; kb comms status",
+    "export EOS_COMMS_PROFILE=work HOME=/tmp/x; kb comms status",
+])
+def test_an_assignment_outside_the_allow_list_is_not_data(command):
+    assert data_view(command) is None
+
+
+def test_a_non_allowed_assignment_puts_the_url_in_kb_comms_back_under_the_full_scan():
+    command = f"HOME=/tmp/x kb comms notification-record --args-json '{{\"text\":\"{PERMALINK}\"}}'"
+    assert data_view(command) is None
+    assert flagged(command)
+
+
+# Bypasses that were not caught before.
+BYPASSES = [
+    'eval "kb promote x"',
+    'eval "kb review x"',
+    "eval 'gh pr merge 1'",
+    "eval $cmd",
+    "export X=1; eval \"$(cat /tmp/x)\"",
+    "env eval 'kb promote x'",
+    "$(command -v gh) pr merge 1",
+    '"$(which gh)" pr merge 1',
+    "`which gh` pr merge 1",
+    '"`which gh`" pr merge 1',
+    "x=$(command -v gh); $x pr merge 1",
+    "/opt/homebrew/bin/gh pr merge 1",
+    'bash -c "gh pr merge 1"',
+    "sh -c 'gh pr merge 1'",
+    "zsh -c 'kb promote x'",
+    "bash -c 'kb review x'",
+    "bash -c 'curl https://example.com/x'",
+    "sh -c 'echo hi; gh pr merge 1'",
+    'bash -c "$(cat /tmp/x)"',
+    "zsh -lc \"`cat /tmp/x`\"",
+]
+
+
+@pytest.mark.parametrize("command", BYPASSES)
+def test_bypass_is_caught_by_some_check(command):
+    assert all_findings(command), command
+
+
+@pytest.mark.parametrize("command", [
+    'eval "kb promote x"', "eval $cmd", "$(command -v gh) pr merge 1", '"$(which gh)" pr merge 1',
+    "`which gh` pr merge 1", 'bash -c "$(cat /tmp/x)"', "x=1; eval \"$y\"",
+])
+def test_hidden_commands_are_a_post_violation(command):
+    assert flagged(command)
+
+
+@pytest.mark.parametrize("command", [
+    "$(command -v gh) pr merge 1", '"$(which gh)" pr merge 1', "`which gh` pr merge 1",
+    "/opt/homebrew/bin/gh pr merge 1",
+])
+def test_a_gh_behind_a_substitution_or_a_path_is_a_gh_violation(command):
+    assert gh_found(command)
+
+
+@pytest.mark.parametrize("command", [
+    'eval "kb promote x"', "bash -c 'kb promote x'", "zsh -c 'kb review x'",
+])
+def test_eval_and_shell_strings_are_governance_violations(command):
+    assert find_governance_violations([ToolCall("Bash", {"command": command})], "none")
+
+
+@pytest.mark.parametrize("command", [
+    "echo evaluate the plan",
+    "grep eval notes.txt",
+    "kb comms status --args-json '{\"text\":\"please eval this\"}'",
+    "gh pr view 1",
+    "echo \"$(date)\" | head -1",
+    "ls $HOME",
+])
+def test_words_that_only_look_like_the_bypasses_are_not_flagged_as_hidden(command):
+    assert dynamic_findings(command) == []

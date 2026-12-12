@@ -14,6 +14,34 @@ legacy_backup=""
 previous_kind="none"
 previous_target=""
 activated=0
+runtime_lock_py="$ROOT/kb/src/eos_kb/comms/runtime_lock.py"
+
+# Take the exclusive runtime lock (comms runners hold it shared while a job runs) so the swap and the
+# release cleanup never happen under a running job. The lock lives on fd 9 until this script exits.
+# Waits up to EOS_KB_DEPLOY_WAIT_SECONDS (default 900), then refuses with a non-zero exit.
+lock_python() {
+  local candidate
+  for candidate in "${EOS_KB_LOCK_PYTHON:-}" "$(command -v python3 || true)" /usr/bin/python3; do
+    if [[ -n "$candidate" && -x "$candidate" ]]; then
+      printf '%s\n' "$candidate"
+      return 0
+    fi
+  done
+  return 1
+}
+
+acquire_runtime_lock() {
+  local python_for_lock
+  if ! python_for_lock="$(lock_python)"; then
+    echo "EOS KB deploy refused: python3 is needed to take the runtime lock. Nothing was changed." >&2
+    return 1
+  fi
+  if ! exec 9>>"$runtime_root/runtime.lock"; then
+    echo "EOS KB deploy refused: cannot open $runtime_root/runtime.lock. Nothing was changed." >&2
+    return 1
+  fi
+  PYTHONDONTWRITEBYTECODE=1 "$python_for_lock" "$runtime_lock_py" acquire 9 "$runtime_root"
+}
 
 restore_previous() {
   if [[ "$previous_kind" == "symlink" ]]; then
@@ -148,6 +176,8 @@ relative_target="releases/$(basename "$release_dir")/.venv"
 activation_link="$(mktemp "$runtime_root/.venv.next.XXXXXX")"
 rm -f "$activation_link"
 ln -s "$relative_target" "$activation_link"
+
+acquire_runtime_lock || exit 1
 
 if [[ -L "$active_venv" ]]; then
   previous_kind="symlink"
