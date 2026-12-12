@@ -72,6 +72,7 @@ def test_a_guess_never_enters_a_draft_or_a_post(env, conn, kb):
 def test_a_title_equal_to_a_guess_is_withheld_from_batch_and_urgent(env, conn, kb):
     _decision_thread(env, conn, kb)
     conn.execute("UPDATE threads SET title = ?, urgent = 1 WHERE id = ?", (GUESS, tid_of("T1")))
+    conn.execute("UPDATE cards SET title = ? WHERE thread_id = ?", (GUESS, tid_of("T1")))
     message, _ = batch_message(conn, load_config(PROFILE, environ=env), now=NOW)
     assert GUESS not in message.lower() and "[withheld]" in message
     urgent = call(env, conn, "comms_urgent_preview")

@@ -15,7 +15,7 @@ def triaged(env, conn, label, lane, *, age_hours, card=True, **triage):
     tid = tid_of(label)
     stamp = (NOW - timedelta(hours=age_hours)).strftime("%Y-%m-%dT%H:%M:%SZ")
     seed_thread(env, conn, tid, last_activity_at=stamp, author="Asha", title=f"Title {label}")
-    call(env, conn, "comms_triage_put", thread_id=tid, lane=lane, **triage)
+    call(env, conn, "comms_triage_put", thread_id=tid, lane=lane, **({"owner": "Owner"} if lane == "waiting" else {}), **triage)
     if card:
         call(env, conn, "comms_card_put", live_state="state not checked", thread_id=tid, run_id=1, body_md="body")
 
@@ -39,10 +39,10 @@ def test_batch_message_counts_lines_and_order(env, conn):
     text, ids = batch_message(conn, cfg(env), now=NOW)
     assert text.splitlines() == [
         "4 pending. Asks: 3. Decisions: 0. Waiting on others: 1.",
-        "- [asks] Title A3 (Asha, 1h)",
-        "- [asks] Title A2 (Asha, 2d)",
-        "- [asks] Title A1 (Asha, 3h)",
-        "- [waiting] Title W1 (Asha, 5h)",
+        "- [asks] Title A3 - do: Review the change request (Asha, 1h)",
+        "- [asks] Title A2 - do: Review the change request (Asha, 2d)",
+        "- [asks] Title A1 - do: Review the change request (Asha, 3h)",
+        "- [waiting] Title W1 - do: nothing now, waiting on Asha (Asha, 5h)",
     ]
     assert len(ids) == 4
     out = call(env, conn, "comms_batch_preview")

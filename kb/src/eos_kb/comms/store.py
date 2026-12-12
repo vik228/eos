@@ -143,9 +143,24 @@ ALTER TABLE threads ADD COLUMN last_read_at TEXT;
 ALTER TABLE cards ADD COLUMN merged_into INTEGER;
 """
 
+# Matters and card fields. matter_id: on a secondary thread, the primary thread of its matter (NULL = not a
+# secondary). waiting_trigger: what will make it the user's turn. thread_links: one row per linked pair
+# (kind same_matter: thread_id is the secondary; maybe_same: thread_id is the lexically smaller id).
+_MIGRATION_7 = """
+ALTER TABLE threads ADD COLUMN matter_id TEXT;
+ALTER TABLE threads ADD COLUMN waiting_trigger TEXT;
+ALTER TABLE cards ADD COLUMN title TEXT;
+ALTER TABLE cards ADD COLUMN action TEXT;
+ALTER TABLE cards ADD COLUMN remark TEXT;
+CREATE TABLE thread_links(id INTEGER PRIMARY KEY, thread_id TEXT NOT NULL, other_id TEXT NOT NULL,
+    kind TEXT NOT NULL, key TEXT, created_at TEXT, run_id TEXT);
+CREATE UNIQUE INDEX idx_thread_links_pair ON thread_links(thread_id, other_id);
+CREATE INDEX idx_thread_links_other ON thread_links(other_id);
+"""
+
 MIGRATIONS: tuple[tuple[int, str], ...] = (
     (1, _MIGRATION_1), (2, _MIGRATION_2), (3, _MIGRATION_3), (4, _MIGRATION_4), (5, _MIGRATION_5),
-    (6, _MIGRATION_6))
+    (6, _MIGRATION_6), (7, _MIGRATION_7))
 
 
 def _migration_6_step(conn: sqlite3.Connection, now: str) -> None:
@@ -154,8 +169,17 @@ def _migration_6_step(conn: sqlite3.Connection, now: str) -> None:
     run_migration_6(conn, now)
 
 
+def _migration_7_step(conn: sqlite3.Connection, now: str) -> None:
+    """Repair the lane/state mismatch: a waiting_on_other thread in the asks lane goes to waiting when it
+    has an owner, else it becomes an open_ask (an ask is never hidden). waiting + open_ask is left alone."""
+    conn.execute("UPDATE threads SET lane = 'waiting' WHERE state = 'waiting_on_other' AND lane = 'asks' "
+                 "AND owner IS NOT NULL")
+    conn.execute("UPDATE threads SET state = 'open_ask', lane = CASE WHEN lane = 'decisions' THEN 'decisions' "
+                 "ELSE 'asks' END WHERE state = 'waiting_on_other' AND owner IS NULL")
+
+
 # A migration may also run a Python step after its SQL script, inside the same transaction.
-PYTHON_STEPS = {6: _migration_6_step}
+PYTHON_STEPS = {6: _migration_6_step, 7: _migration_7_step}
 
 
 def utc_now() -> datetime:

@@ -124,20 +124,43 @@ write tool (`comms_thread_upsert`, `comms_triage_put`, `comms_card_put`,
   16-digit Slack ts gets its dot). `comms_thread_upsert` takes no free-form id:
   a given id that is not canonical is refused with the canonical one named.
 - Reply rule. `comms_thread_upsert` takes `reply_by` (`user`, `asker`, `other`),
-  `reply_text` (read for the decision, never stored) and `handover_to`:
+  `reply_text` (read for the decision, never stored), `handed_over_to`, and for the
+  user's own promise `commitment`, `waiting_trigger` and `owner`:
 
   | Latest reply | Result |
   |---|---|
   | asker says it is fixed or done | closed |
   | user answers | closed or answered |
-  | handover to a named person | `waiting_on_other`, that person as owner |
+  | user handed the thread over (anywhere in it, not handed back) | `waiting_on_other`, lane waiting, that person as owner |
+  | user's own open promise | waiting, with `waiting_trigger` (what makes it the user's turn) |
   | short "checking" | stays open |
 
   A state that would reopen a closed thread needs a newer message.
 - One open card per thread. `comms_card_put` needs `live_state` (one short line,
-  such as "PR 42 merged (checked via gh)" or "state not checked") and takes
-  `replaces` to refresh the open card. It refuses a closed, answered or info
-  thread and a second open card.
+  such as "PR 42 merged (checked via gh)" or "state not checked"), `title` (a
+  short human summary of the real ask; id-shaped titles are refused), `action`
+  (the one thing the user must do, or `nothing now, waiting on <owner>`) and
+  `reads` (threads read in full, including the card's own). `remark` is required
+  when the thread has a `maybe_same` link and must name the other thread. It
+  takes `replaces` to refresh the open card. It refuses a closed, answered or
+  info thread, a second open card, a card on a secondary thread of a matter, and
+  "no reply seen" unless the line says what was checked. The body gets `Action:`,
+  `Remark:` and `Linked:` lines.
+- Matters. `comms_link_put(thread_id, other_id, kind, key, run_id)` links threads
+  about one matter. `same_matter`: `thread_id` is the secondary, `other_id` the
+  primary where the work is discussed; the secondary's open card closes as
+  `merged`; refused when the primary is closed. `maybe_same`: no merge, both cards
+  need a `Remark:` naming the other. `none`: unlink. `key` names the evidence:
+  `forward:<permalink>`, `permalink:`, `pr:owner/repo#n`, `change_set:`,
+  `ticket:` or `link:`. Links live in the `thread_links` table and
+  `threads.matter_id`; `comms_threads` rows carry `matter_id`, `waiting_trigger`
+  and `links`. The link tool only writes the local store; it is not a post.
+- A reply that is also sent to the channel is saved under its `thread_ts`. A reply
+  ts passed as root with a `thread_ts` permalink folds an old orphan thread into
+  the parent.
+- Migration 7 adds `threads.matter_id`, `threads.waiting_trigger`,
+  `cards.title`, `cards.action` and `cards.remark`, and repairs waiting threads
+  whose lane and state disagree.
 - Card status `merged`: a duplicate card closed by the migration below, kept
   apart from `resolved` and `superseded`; `cards.merged_into` names the survivor.
 - Migration 6 merges threads that were saved under variant ids into the
@@ -148,12 +171,25 @@ write tool (`comms_thread_upsert`, `comms_triage_put`, `comms_card_put`,
   has one open card.
 - The never-store filter applies built-in patterns (for example availability and
   leave) on top of configured terms, to card `body_md`, titles and `live_state`.
-- `card_research` gets `pr_check: {"tool": "gh", "available": <bool>}`: true when
+- `card_research` reads the whole thread and any forwarded original with the
+  source's thread tool (job `requires: [chat.read]`). Its run context carries
+  `read_limits: {"max_threads": 4, "max_messages": 200}` (config section `card`:
+  `read_max_threads` 1-20, `read_max_messages` 1-1000; the section is optional)
+  and `pr_check: {"tool": "gh", "available": <bool>}`: true when
   `gh` is on `PATH` and `gh auth status` succeeds. Comms jobs may run only
   `gh pr view|list|diff|checks|status`, `gh issue view|list` and `gh auth status`; any other `gh` command
   (merge, review, comment, close, edit, api, repo or issue writes), alone or
   chained, marks the run `violated`. `gh auth status -t` is refused (it prints the token). Known limit: indirect forms such as
   `$(command -v gh) ...` are not caught.
+
+### Read-only access the card job does not have yet
+
+The card says "state not checked" for these until a read-only tool exists:
+
+- Data Layer change sets: a read-only change-set status or list API or MCP tool.
+- Prod issues: read-only log or alert search, for example an observability
+  MCP's search tools.
+- Connection state: a read-only health or connection status endpoint.
 
 ## Slice 2: cases, guesses, sitting, autonomy
 

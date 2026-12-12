@@ -216,7 +216,9 @@ def _extras(conn: sqlite3.Connection, cfg: CommsConfig, job: JobConfig, profile:
     if job.name == "sync":
         return reread_context(conn, cfg, now)
     if job.name == "card_research":
-        return {"pr_check": pr_check_context(os.environ if environ is None else environ, gh_check)}
+        return {"pr_check": pr_check_context(os.environ if environ is None else environ, gh_check),
+                "read_limits": {"max_threads": cfg.card.read_max_threads,
+                                "max_messages": cfg.card.read_max_messages}}
     if job.name == "triage":
         return {"jev_hints": _jev_hints(conn, cfg, profile, environ)}
     if job.name == "case_extract":

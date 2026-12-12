@@ -94,6 +94,12 @@ def test_card_research_context_says_whether_gh_can_be_used(conn, env, tmp_path):
     assert "pr_check" not in context_of(run(conn, env, tmp_path, "sync"))
 
 
+def test_card_research_context_carries_read_limits(conn, env, tmp_path):
+    ctx = context_of(run(conn, env, tmp_path, "card_research", gh_check=lambda e: True))
+    assert ctx["read_limits"] == {"max_threads": 4, "max_messages": 200}
+    assert "read_limits" not in context_of(run(conn, env, tmp_path, "sync"))
+
+
 def test_gh_probe_needs_gh_on_path_and_a_successful_auth_status(tmp_path):
     assert reread.gh_available({"PATH": str(tmp_path)}) is False  # no gh there
     for code, expected in ((0, True), (1, False)):

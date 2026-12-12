@@ -13,8 +13,9 @@ from .decisions_lane import check_conflicts_with
 from .errors import CommsError
 from .guesses import prepare_guess
 from .filter import apply_filter, parse_parts, term_hit
-from .lanes import LANES, REPLY_BY, STATES, apply_reply
-from .thread_identity import resolve_thread_id
+from .lanes import LANES, REPLY_BY, STATES, apply_handed_over, apply_reply
+from .thread_identity import orphan_fold_target, resolve_thread_id
+from .thread_merge import fold_orphan
 from .tools_card import comms_card_put  # noqa: F401  (re-exported for eos_kb.comms.tools)
 from .store import iso
 
@@ -131,17 +132,37 @@ def comms_thread_upsert(profile: str, *, environ: Mapping[str, str] | None = Non
                         parts: Any = None, state: str | None = None, author: str | None = None,
                         title: str | None = None, last_activity_at: str | None = None,
                         user_reply: str | None = None, reply_by: str | None = None,
-                        reply_text: str | None = None, handover_to: str | None = None) -> dict[str, Any]:
+                        reply_text: str | None = None, handover_to: str | None = None,
+                        handed_over_to: str | None = None, commitment: str | None = None,
+                        waiting_trigger: str | None = None, owner: str | None = None) -> dict[str, Any]:
     cid = text_arg(conversation_id, "conversation_id")
     root_ts, permalink = text_arg(root_ts, "root_ts"), text_arg(permalink, "permalink")
-    tid = resolve_thread_id(conversation_id=cid, root_ts=root_ts, permalink=permalink or None,
-                            given_id=text_arg(id, "id", required=False) if id else None)
+    given_id = text_arg(id, "id", required=False) if id else None
+    merged_from: list[str] = []
+    pending_fold: tuple[str, CommsError] | None = None
+    try:
+        tid = resolve_thread_id(conversation_id=cid, root_ts=root_ts, permalink=permalink or None, given_id=given_id)
+    except CommsError as exc:
+        target = orphan_fold_target(cid, root_ts, permalink) if exc.key == "root_ts" else None
+        if target is None:
+            raise
+        orphan, tid = target
+        pending_fold = (orphan, exc)
     state = choice_arg(state, "state", STATES, optional=True)
     author, title = text_arg(author, "author", required=False), text_arg(title, "title", required=False)
     user_reply = text_arg(user_reply, "user_reply", required=False)
     reply_by = choice_arg(reply_by, "reply_by", REPLY_BY, optional=True)
     reply_text = text_arg(reply_text, "reply_text", required=False)
     handover_to = text_arg(handover_to, "handover_to", required=False)
+    handed_over_to = text_arg(handed_over_to, "handed_over_to", required=False)
+    commitment = text_arg(commitment, "commitment", required=False)
+    waiting_trigger = text_arg(waiting_trigger, "waiting_trigger", required=False)
+    owner = text_arg(owner, "owner", required=False)
+    if commitment and not waiting_trigger:
+        raise CommsError("waiting_trigger is required with commitment: one line on what makes it your turn",
+                         "waiting_trigger")
+    if waiting_trigger and not commitment:
+        raise CommsError("waiting_trigger is only for a commitment; pass commitment too", "waiting_trigger")
     if user_reply:
         reply_by, reply_text = reply_by or "user", reply_text or user_reply
     if reply_by == "asker" and not reply_text:
@@ -152,20 +173,53 @@ def comms_thread_upsert(profile: str, *, environ: Mapping[str, str] | None = Non
     extra_cut = 0
     if title is not None and term_hit(title, cfg.filters) is not None:
         title, extra_cut = None, 1
+    if waiting_trigger is not None and term_hit(waiting_trigger, cfg.filters) is not None:
+        raise CommsError("waiting_trigger contains a filtered term; give a short neutral line", "waiting_trigger")
     with store(profile, environ, conn) as db, db:
         if _is_self_channel(db, cid, cfg.self_channel):
             return {"text": "Ignored: the self channel is never synced.", "ignored": "self_channel"}
         if db.execute("SELECT 1 FROM conversations WHERE id = ?", (cid,)).fetchone() is None:
             raise CommsError(f"unknown conversation: {cid}; call comms_conversation_upsert first",
                              "conversation_id")
+        if pending_fold is not None:  # every argument check above has passed: fold in its own transaction
+            if not fold_orphan(db, pending_fold[0], tid, iso(at)):
+                raise pending_fold[1]
+            db.commit()
+            merged_from.append(pending_fold[0])
         old = db.execute("SELECT * FROM threads WHERE id = ?", (tid,)).fetchone()
         base = state or (old["state"] if old else None)
         if base is None:
             raise CommsError("state is required for a new thread", "state")
-        base, reopened, kept_closed = _reopen_guard(old, base, activity, explicit_state=state, reply_by=reply_by)
+        base, reopened, kept_closed = _reopen_guard(
+            old, base, activity, explicit_state="waiting_on_other" if commitment and not state else state,
+            reply_by=reply_by)
         new_lane = new_owner = None
-        if reply_by and not kept_closed:
+        if reply_by == "asker" and (commitment or handed_over_to) and not kept_closed:
+            base, new_lane, new_owner = apply_handed_over(base, by="asker", text=reply_text or "", handed_over_to="-")
+        elif commitment and not kept_closed:
+            base, new_lane = "waiting_on_other", "waiting"
+            new_owner = owner or handover_to or handed_over_to or (old["owner"] if old else None)
+            if not new_owner:
+                raise CommsError("name who it is waiting on (owner) with a commitment", "owner")
+        elif handed_over_to and not kept_closed:
+            base, new_lane, new_owner = apply_handed_over(
+                base, by=reply_by, text=reply_text or "", handed_over_to=handed_over_to)
+
+        elif reply_by and not kept_closed:
             base, new_lane, new_owner = apply_reply(base, by=reply_by, text=reply_text or "", handover_to=handover_to)
+        triaged = old is not None and old["lane"] is not None
+        if base == "waiting_on_other" and not kept_closed:
+            holder = new_owner or owner or handover_to or (old["owner"] if old else None)
+            if not holder and (state == "waiting_on_other" or commitment):
+                raise CommsError("name who it is waiting on (handover_to or handed_over_to)", "state")
+            if not holder:  # an old row (waiting, no owner) the caller did not ask to keep waiting: back to asks
+                base, new_lane = "open_ask", ("asks" if triaged else None)
+            else:
+                new_owner = new_owner or holder
+                if new_lane is None and triaged and old["lane"] != "waiting":
+                    new_lane = "waiting"  # the invariant: waiting_on_other always sits in lane waiting
+        if base == "open_ask" and triaged and old["lane"] == "waiting" and not kept_closed:
+            new_lane = "asks"  # the asker came back: the owner stays, the lane follows the state
         expires = iso(at + timedelta(days=cfg.text_window_days))
         if old is None:
             db.execute(
@@ -191,14 +245,26 @@ def comms_thread_upsert(profile: str, *, environ: Mapping[str, str] | None = Non
                         (tid, f"{old['resolution'] or 'closed'} at {old['resolved_at']} reopened by a newer message",
                          iso(at)))
                 db.execute("UPDATE threads SET resolved_at=NULL, resolution=NULL WHERE id=?", (tid,))
+        if (old is not None and old["lane"] is None and old["triaged_at"] is not None and base == "open_ask"
+                and old["state"] != "open_ask" and not kept_closed):
+            db.execute("UPDATE threads SET triaged_at=NULL WHERE id=?", (tid,))  # triage must see it again
         if new_lane:  # the thread was triaged already, so triaged_at stays
-            db.execute("UPDATE threads SET lane=?, owner=? WHERE id=?", (new_lane, new_owner, tid))
+            db.execute("UPDATE threads SET lane=?, owner=COALESCE(?, owner) WHERE id=?", (new_lane, new_owner, tid))
+        elif new_owner and base == "waiting_on_other":
+            db.execute("UPDATE threads SET owner=? WHERE id=?", (new_owner, tid))
+        if owner and not kept_closed and base == "waiting_on_other":
+            db.execute("UPDATE threads SET owner=? WHERE id=?", (owner, tid))
+        if not kept_closed and base != "waiting_on_other":
+            db.execute("UPDATE threads SET waiting_trigger=NULL WHERE id=?", (tid,))
+        elif not kept_closed and commitment:
+            db.execute("UPDATE threads SET waiting_trigger=? WHERE id=?", (waiting_trigger, tid))
     note = "whole message dropped" if result.dropped_whole else f"{result.filtered_parts + extra_cut} part(s) cut"
     extra = " Kept closed: no message newer than the close." if kept_closed else ""
     return {"text": f"Thread {tid} saved as {base} ({note}).{extra}", "id": tid, "state": base,
             "kept_closed": kept_closed, "reopened": reopened, "lane": new_lane, "owner": new_owner,
             "text_stored": kept is not None, "filtered_parts": result.filtered_parts + extra_cut, "title_dropped": bool(extra_cut),
-            "dropped_whole": result.dropped_whole}
+            "dropped_whole": result.dropped_whole,
+            **({"merged_from": merged_from} if merged_from else {})}
 
 
 def comms_triage_put(profile: str, *, environ: Mapping[str, str] | None = None,
@@ -206,12 +272,17 @@ def comms_triage_put(profile: str, *, environ: Mapping[str, str] | None = None,
                      thread_id: str = "", lane: Any = _UNSET, stakes_level: str | None = None,
                      stakes_reason: str | None = None, urgent: Any = _UNSET, blocked: Any = _UNSET,
                      owner: str | None = None, author_rank: Any = _UNSET,
-                     conflicts_with: str | None = None) -> dict[str, Any]:
+                     conflicts_with: str | None = None, waiting_trigger: str | None = None) -> dict[str, Any]:
     tid = text_arg(thread_id, "thread_id")
     lane_given = lane is not _UNSET
     lane = choice_arg(None if not lane_given else lane, "lane", LANES, optional=True)
     stakes_level = choice_arg(stakes_level, "stakes_level", STAKES, optional=True)
     reason, owner = text_arg(stakes_reason, "stakes_reason", required=False), text_arg(owner, "owner", required=False)
+    trigger = text_arg(waiting_trigger, "waiting_trigger", required=False)
+    if trigger is not None and (not lane_given or lane != "waiting"):
+        raise CommsError("waiting_trigger needs lane waiting in the same call", "waiting_trigger")
+    if trigger is not None and term_hit(trigger, config(profile, environ).filters) is not None:
+        raise CommsError("waiting_trigger contains a filtered term; give a short neutral line", "waiting_trigger")
     given = {k: v is not _UNSET for k, v in (("urgent", urgent), ("blocked", blocked), ("author_rank", author_rank))}
     urgent = bool_arg(False if urgent is _UNSET else urgent, "urgent")
     blocked = bool_arg(False if blocked is _UNSET else blocked, "blocked")
@@ -238,17 +309,23 @@ def comms_triage_put(profile: str, *, environ: Mapping[str, str] | None = None,
             return {"text": f"Thread {tid} flags updated{', urgent' if now_urgent else ''}; lane and state unchanged.",
                     "thread_id": tid, "lane": row["lane"], "state": state, "urgent": now_urgent}
         holder = owner if owner is not None else row["owner"]
-        if lane == "asks" and state == "waiting_on_other" and holder:
-            raise CommsError(f"thread is waiting on {holder}; use lane waiting", "lane")
+        if lane == "asks" and state == "waiting_on_other":
+            raise CommsError(f"thread is waiting on {holder or 'someone'}; use lane waiting", "lane")
         conflict = check_conflicts_with(db, lane, conflicts_with)
+        if lane == "waiting" and not holder:
+            raise CommsError("lane waiting needs an owner: name who it is waiting on (owner)", "owner")
         if lane is None:
             state = "info"
         elif state == "info":
             state = {"asks": "open_ask", "waiting": "waiting_on_other"}.get(lane, state)
+        if lane == "waiting" and state in ("open_ask", "answered"):
+            state = "waiting_on_other"  # the state follows the lane, so a later resync keeps it waiting
         db.execute(
             "UPDATE threads SET lane=?, state=?, stakes_level=?, stakes_reason=?, urgent=?, blocked=?, owner=?, "
             "author_rank=?, triaged_at=?, conflicts_with=? WHERE id=?",
-            (lane, state, stakes_level, reason, int(urgent), int(blocked), owner, rank, iso(moment(now)), conflict, tid))
+            (lane, state, stakes_level, reason, int(urgent), int(blocked), holder, rank, iso(moment(now)), conflict, tid))
+        if lane == "waiting" and trigger is not None:
+            db.execute("UPDATE threads SET waiting_trigger=? WHERE id=?", (trigger, tid))
     return {"text": f"Thread {tid} triaged: {lane or 'no lane'}{', urgent' if urgent else ''}.",
             "thread_id": tid, "lane": lane, "state": state, "urgent": urgent}
 

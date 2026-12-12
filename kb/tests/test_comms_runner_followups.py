@@ -112,6 +112,14 @@ def test_items_touched_counts_codex_calls_and_skips_failed_ones(conn, env, tmp_p
     assert rows(conn)[0]["items_touched"] == 1
 
 
+def test_items_touched_counts_link_put_and_it_is_not_a_post(conn, env, tmp_path):
+    log = tool_log(("mcp__eos__comms_link_put", {"thread_id": "T1", "other_id": "T2"}, False),
+                   ("mcp__eos__comms_link_put", {"thread_id": "T3", "other_id": "T2"}, False))
+    run(conn, env, tmp_path, "card_research", {"log": log})
+    row = rows(conn)[0]
+    assert row["items_touched"] == 2 and row["status"] != "violated"
+
+
 # Fix 4: source text may leave the agent only through the comms tools.
 
 @pytest.mark.parametrize("call", [

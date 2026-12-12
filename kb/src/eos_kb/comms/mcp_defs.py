@@ -58,26 +58,53 @@ COMMS_TOOL_DEFINITIONS: list[dict[str, Any]] = [
           "root message ts, not a reply ts); do not invent one. A closed thread stays closed unless "
           "last_activity_at is newer than the close. reply_by (user, asker or other) with reply_text (the latest "
           "reply, used only for this rule, never stored) and handover_to (a person's name) update the ask "
-          "state and lane. user_reply is the same as reply_by user.",
+          "state and lane. user_reply is the same as reply_by user. handed_over_to (a person's name) is the person "
+          "the USER handed the thread to at any point in the thread with no later message handing it back, even "
+          "if someone else wrote the latest reply: the thread becomes waiting_on_other, lane waiting, owner that "
+          "person, unless the latest reply is from the asker and is not a close word (open_ask again) or a close "
+          "word closes it. A thread in waiting_on_other always has lane waiting and an owner: state "
+          "waiting_on_other without an owner is refused. For the user's own open promise pass commitment (one "
+          "line, not stored) with waiting_trigger (one line: what makes it the user's turn) and owner (who it "
+          "waits on); the thread becomes waiting_on_other, lane waiting. A reply ts with a thread_ts permalink "
+          "folds an earlier thread saved under that reply ts into the parent (merged_from).",
           {"id": {**_S, "description": "Optional. Built by the tool as <conversation_id>:<root_ts>; a different value is refused."},
            "conversation_id": _S, "root_ts": _S, "permalink": _S, "parts": _PARTS, "state": _STATE,
            "author": _S, "title": _S, "last_activity_at": _S, "user_reply": _S,
-           "reply_by": {"type": "string", "enum": ["user", "asker", "other"]}, "reply_text": _S, "handover_to": _S},
+           "reply_by": {"type": "string", "enum": ["user", "asker", "other"]}, "reply_text": _S, "handover_to": _S,
+           "handed_over_to": _S, "commitment": _S, "waiting_trigger": _S, "owner": _S},
           ("conversation_id", "root_ts", "permalink", "parts"), write=True),
     _tool("comms_triage_put", "Set lane and rank inputs for a thread. When lane is omitted only the given urgent, stakes, "
           "blocked, owner and author_rank fields change: lane, state and triage time stay (use this to flag "
-          "urgent). Pass lane null when the thread needs nothing (info, triaged).",
+          "urgent). Pass lane null when the thread needs nothing (info, triaged). Lane waiting needs an owner; lane "
+          "asks is refused for a waiting_on_other thread. waiting_trigger (with lane waiting) is one line on what "
+          "makes it the user's turn.",
           {"thread_id": _S, "lane": {"type": ["string", "null"], "enum": ["asks", "decisions", "waiting", None]}, "stakes_level": {"type": "string", "enum": ["low", "medium", "high"]},
            "stakes_reason": _S, "urgent": _B, "blocked": _B, "owner": _S, "author_rank": _I,
            "conflicts_with": {**_S, "description": "Only with lane decisions: 'none' or the latest sub-decision id, "
-                              "for example release-freeze#3. A superseded id is refused."}},
+                              "for example release-freeze#3. A superseded id is refused."},
+           "waiting_trigger": _S},
           ("thread_id",), write=True),
     _tool("comms_card_put", "Store the researched card for a thread. One open card per thread: pass replaces with "
-          "its id to refresh it. Refused for a closed thread. live_state is one line on what was checked just "
-          "now, for example 'PR 42 merged (checked via gh)' or 'state not checked'.",
+          "its id to refresh it. Refused for a closed thread, and for a secondary thread whose primary is still "
+          "open (put the card on the primary). title is a short human summary of the real ask, never an id or "
+          "a link. action is the one thing the user must do; for a thread waiting on someone else it must start "
+          "with 'nothing now, waiting on ' and a name. remark is one line, required when the thread has a "
+          "maybe_same link, and must name each linked thread. reads lists the thread ids or permalinks you read "
+          "in full and must include this thread. live_state is one line on what was checked just now, for "
+          "example 'PR 42 merged (checked via gh)' or 'state not checked'.",
           {"thread_id": _S, "run_id": {"type": ["integer", "string"]}, "body_md": _S, "live_state": _S,
+           "title": _S, "action": _S, "remark": _S, "reads": {"type": "array", "items": _S},
            "replaces": _I, "pointers": {"type": ["array", "object"]}},
-          ("thread_id", "run_id", "body_md", "live_state"), write=True),
+          ("thread_id", "run_id", "body_md", "live_state", "title", "action", "reads"), write=True),
+    _tool("comms_link_put", "Link two threads. kind same_matter: thread_id is the secondary (for example a "
+          "forward or a DM), other_id the primary where the work is discussed; key is required, shaped "
+          "<type>:<value> with type forward (value = permalink of the original message), permalink, pr "
+          "(owner/repo#n), change_set, ticket or link. The secondary's open card is closed as merged into the "
+          "primary's. Refused when the primary is closed, is itself a secondary, or the secondary is a primary. "
+          "kind maybe_same: both threads stay independent and each card needs a remark naming the other. "
+          "kind none: remove the link.",
+          {"thread_id": _S, "other_id": _S, "kind": {"type": "string", "enum": ["same_matter", "maybe_same", "none"]},
+           "key": _S, "run_id": {"type": ["integer", "string"]}}, ("thread_id", "other_id", "kind"), write=True),
     _tool("comms_guess_put", "Store a labelled guess for a thread. backing_cases must be existing case ids. "
           "A guess never enters a draft or a posted message.",
           {"thread_id": _S, "predicted_call": _S, "backing_cases": {"type": "array", "items": _S},

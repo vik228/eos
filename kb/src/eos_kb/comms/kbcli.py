@@ -25,6 +25,7 @@ VERBS: Final[dict[str, str]] = {
     "thread-upsert": "comms_thread_upsert",
     "triage-put": "comms_triage_put",
     "card-put": "comms_card_put",
+    "link-put": "comms_link_put",
     "guess-put": "comms_guess_put",
     "conversation-upsert": "comms_conversation_upsert",
     "cursor-put": "comms_cursor_put",

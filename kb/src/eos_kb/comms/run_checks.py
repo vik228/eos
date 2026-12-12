@@ -22,7 +22,7 @@ from .shell_text import kb_comms_calls, simple_commands, unwrap
 
 # The comms write tools that save a thread, and the argument that names it.
 _THREAD_ARG = {"comms_thread_upsert": "id", "comms_triage_put": "thread_id", "comms_card_put": "thread_id",
-               "comms_guess_put": "thread_id"}
+               "comms_guess_put": "thread_id", "comms_link_put": "thread_id"}
 _FILE_TOOLS = ("Write", "Edit", "MultiEdit", "NotebookEdit")
 _SHELL_TOOLS = ("Bash", "command_execution")
 _HEREDOC = re.compile(r"<<-?\s*(['\"]?)(\w+)\1[^\n]*\n.*?\n\s*\2\s*(?:\n|$)", re.DOTALL)

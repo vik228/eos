@@ -55,6 +55,23 @@ def apply_reply(state: str, *, by: str, text: str = "", handover_to: str | None 
     raise ValueError(f"unknown reply_by: {by}")
 
 
+def apply_handed_over(state: str, *, by: str | None, text: str, handed_over_to: str
+                      ) -> tuple[str, str | None, str | None]:
+    """Rule for a thread the user handed to someone earlier (and nobody handed back).
+
+    Returns (state, lane, owner). A close word closes it. A non-closing message from the asker is a
+    new question: the thread is open_ask again (lane asks, owner kept: lane/owner None). Anything else
+    leaves it waiting on the person, whoever wrote the latest reply.
+    """
+    if state == "closed":
+        return state, None, None
+    if reply_effect(text or "") == "close":
+        return "closed", None, None
+    if by == "asker":
+        return "open_ask", None, None
+    return "waiting_on_other", "waiting", handed_over_to
+
+
 def _age_key(row: Mapping[str, Any]) -> str:
     return row.get("created_at") or row.get("last_activity_at") or "9999"
 
