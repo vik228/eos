@@ -80,12 +80,21 @@ def _announced(conn: sqlite3.Connection) -> set[str]:
     return seen
 
 
+def _label(r: sqlite3.Row) -> str:
+    """Card title, else thread title, else a non-id fallback. Never a bare thread id."""
+    return (r["card_title"] or r["title"]
+            or f"untitled thread in {r['conversation_name'] or r['conversation_id'] or 'unknown'}")
+
+
 def urgent_messages(conn: sqlite3.Connection, cfg: CommsConfig, *, now: datetime) -> list[tuple[str, str]]:
     seen = _announced(conn)
     rows = conn.execute(
-        "SELECT id, title, author, permalink FROM threads WHERE urgent = 1 AND state != 'closed' "
-        "AND resolved_at IS NULL ORDER BY COALESCE(created_at, last_activity_at), id")
-    return [(r["id"], scrub_guesses(conn, f"Urgent: {r['title'] or r['id']} ({r['author'] or 'unknown'}) {r['permalink']}"))
+        "SELECT t.id, t.title, t.author, t.permalink, t.conversation_id, "
+        "(SELECT name FROM conversations WHERE id = t.conversation_id) AS conversation_name, "
+        "(SELECT title FROM cards WHERE thread_id = t.id AND status = 'open' ORDER BY id DESC LIMIT 1) AS card_title "
+        "FROM threads t WHERE t.urgent = 1 AND t.state != 'closed' "
+        "AND t.resolved_at IS NULL ORDER BY COALESCE(t.created_at, t.last_activity_at), t.id")
+    return [(r["id"], scrub_guesses(conn, f"Urgent: {_label(r)} ({r['author'] or 'unknown'}) {r['permalink']}"))
             for r in rows if r["id"] not in seen]
 
 

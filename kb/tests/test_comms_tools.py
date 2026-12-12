@@ -107,7 +107,7 @@ def test_triage_lanes(env, conn):
     call(env, conn, "comms_triage_put", thread_id=tid_of("T1"), lane=None)
     row = thread(conn)
     assert row["lane"] is None and row["state"] == "info" and row["urgent"] == 0
-    call(env, conn, "comms_triage_put", thread_id=tid_of("T1"), lane="waiting")
+    call(env, conn, "comms_triage_put", thread_id=tid_of("T1"), lane="waiting", owner="Owner")
     assert thread(conn)["state"] == "waiting_on_other"
     for bad in ({"lane": "urgent"}, {"lane": "asks", "stakes_level": "huge"}, {"lane": "asks", "urgent": "yes"}):
         with pytest.raises(CommsError):

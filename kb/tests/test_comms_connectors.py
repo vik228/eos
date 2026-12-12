@@ -57,7 +57,9 @@ def test_example_declares_requires_servers_first_read_days_and_workspace_url():
     cfg = cfg_with()
     assert cfg.jobs["sync"].requires == ("chat.read",) and cfg.jobs["light_check"].requires == ("chat.read",)
     assert cfg.jobs["batch_notify"].requires == ("chat.post",)
-    assert SLACK in cfg.jobs["sync"].mcp_servers and cfg.jobs["card_research"].mcp_servers is None
+    assert SLACK in cfg.jobs["sync"].mcp_servers
+    assert cfg.jobs["card_research"].requires == ("chat.read",)
+    assert SLACK in cfg.jobs["card_research"].mcp_servers
     assert cfg.sync.first_read_days == 7
     chat = cfg.sources["chat"]
     assert (chat.server, chat.read_tool, chat.post_tool) == (SLACK, "slack_read_channel", "slack_send_message")

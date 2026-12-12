@@ -113,6 +113,12 @@ class SyncConfig:
 
 
 @dataclass(frozen=True)
+class CardConfig:
+    read_max_threads: int = 4  # threads a card run may read in full: its own plus forwarded or linked originals
+    read_max_messages: int = 200  # messages read per thread
+
+
+@dataclass(frozen=True)
 class HarnessSpec:
     agent: str
     small: str | None = None
@@ -166,6 +172,7 @@ class CommsConfig:
     jobs: dict[str, JobConfig]
     path: Path | None = None
     sync: SyncConfig = SyncConfig()
+    card: CardConfig = CardConfig()
 
     def required_tools(self, job: JobConfig) -> list[str]:
         """Tool names a job needs, from its `requires` entries."""
@@ -207,6 +214,12 @@ def _string(value: object, key: str) -> str:
 def _positive_int(value: object, key: str) -> int:
     if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
         raise _fail(key, "must be a positive integer")
+    return value
+
+
+def _bounded_int(value: object, key: str, low: int, high: int) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or not low <= value <= high:
+        raise _fail(key, f"must be an integer from {low} to {high}")
     return value
 
 
@@ -452,7 +465,7 @@ def _check_caps(harness: HarnessConfig, jobs: dict[str, JobConfig]) -> None:
 
 def parse_config(data: object, *, profile: str | None = None) -> CommsConfig:
     top = ("version", "profile", "self_channel", "sources", "filters", "text_window_days", "lanes",
-           "delivery", "sitting", "shared", "harness", "jobs", "sync")
+           "delivery", "sitting", "shared", "harness", "jobs", "sync", "card")
     required = ("version", "profile", "self_channel", "filters", "delivery", "harness", "jobs")
     root = _mapping(data, "", top, required)
     if root["version"] != 1 or isinstance(root["version"], bool):
@@ -471,6 +484,7 @@ def parse_config(data: object, *, profile: str | None = None) -> CommsConfig:
     _check_requires(sources, jobs)
     sync = _mapping(root.get("sync") or {}, "sync", ("first_read_days", "reread_max_threads",
                                                          "reread_max_age_days"))
+    card = _mapping(root.get("card") or {}, "card", ("read_max_threads", "read_max_messages"))
     return CommsConfig(
         version=1, profile=name, self_channel=_string(root["self_channel"], "self_channel"),
         sources=sources, filters=_parse_filters(root["filters"]),
@@ -483,6 +497,9 @@ def parse_config(data: object, *, profile: str | None = None) -> CommsConfig:
             _positive_int(sync.get("first_read_days", 7), "sync.first_read_days"),
             _positive_int(sync.get("reread_max_threads", 40), "sync.reread_max_threads"),
             _positive_int(sync.get("reread_max_age_days", 14), "sync.reread_max_age_days")),
+        card=CardConfig(
+            _bounded_int(card.get("read_max_threads", 4), "card.read_max_threads", 1, 20),
+            _bounded_int(card.get("read_max_messages", 200), "card.read_max_messages", 1, 1000)),
     )
 
 

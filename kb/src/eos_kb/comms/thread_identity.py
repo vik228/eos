@@ -84,6 +84,18 @@ def resolve_thread_id(*, conversation_id: str, root_ts: str, permalink: str | No
     return canonical
 
 
+def orphan_fold_target(conversation_id: str, root_ts: str, permalink: str | None) -> tuple[str, str] | None:
+    """(orphan id, parent id) when root_ts is a reply ts and the permalink's thread_ts names the parent."""
+    linked = permalink_root(permalink)
+    if linked is None or not _has_thread_ts(permalink):
+        return None
+    try:
+        orphan, parent = canonical_thread_id(conversation_id, root_ts), canonical_thread_id(*linked)
+    except CommsError:
+        return None
+    return (orphan, parent) if orphan != parent and linked[0] == conversation_id else None
+
+
 def guess_canonical(text: str) -> str | None:
     """Best-effort canonical id from a free-text id. Used only to word error messages."""
     if not isinstance(text, str):

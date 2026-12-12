@@ -42,6 +42,10 @@ sync:
   # reread_max_threads: 40         # open threads whose replies each sync re-reads (optional)
   # reread_max_age_days: 14        # threads quiet for longer than this are not re-read (optional)
 
+card:                              # optional; the card job reads whole threads, within these limits
+  # read_max_threads: 4            # threads read in full per card: its own plus forwarded or linked originals
+  # read_max_messages: 200         # messages read per thread
+
 lanes:
   urgent_judge: agent
 
@@ -78,7 +82,8 @@ jobs:
                     requires: [chat.read], mcp_servers: ["claude.ai Slack", "claude.ai comms"] }
   triage:         { schedule: "before_batch", runner: agent, size: small, skill: comms-triage,
                     mcp_servers: ["claude.ai comms"] }
-  card_research:  { schedule: "before_batch", runner: agent, size: mid,   skill: comms-card }
+  card_research:  { schedule: "before_batch", runner: agent, size: mid,   skill: comms-card,
+                    requires: [chat.read], mcp_servers: ["claude.ai Slack", "claude.ai comms"] }
   batch_notify:   { schedule: "batch_times",  runner: agent, size: small, skill: comms-notify,
                     requires: [chat.post], mcp_servers: ["claude.ai Slack", "claude.ai comms"] }
   case_extract:   { schedule: "daily 02:00",  runner: agent, size: large, skill: comms-case-extract }
