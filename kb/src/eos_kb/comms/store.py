@@ -158,9 +158,17 @@ CREATE UNIQUE INDEX idx_thread_links_pair ON thread_links(thread_id, other_id);
 CREATE INDEX idx_thread_links_other ON thread_links(other_id);
 """
 
+# Card provenance. reads_json: the threads the card job said it read, as given (JSON list), so the runner can
+# check them against the run's real tool calls. format_version: the card format that wrote the row (NULL = a
+# card written before versions; such a card is rewritten by the card job, see tools_read.comms_threads).
+_MIGRATION_8 = """
+ALTER TABLE cards ADD COLUMN reads_json TEXT;
+ALTER TABLE cards ADD COLUMN format_version INTEGER;
+"""
+
 MIGRATIONS: tuple[tuple[int, str], ...] = (
     (1, _MIGRATION_1), (2, _MIGRATION_2), (3, _MIGRATION_3), (4, _MIGRATION_4), (5, _MIGRATION_5),
-    (6, _MIGRATION_6), (7, _MIGRATION_7))
+    (6, _MIGRATION_6), (7, _MIGRATION_7), (8, _MIGRATION_8))
 
 
 def _migration_6_step(conn: sqlite3.Connection, now: str) -> None:

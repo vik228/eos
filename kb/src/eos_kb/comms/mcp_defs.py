@@ -36,7 +36,7 @@ COMMS_TOOL_DEFINITIONS: list[dict[str, Any]] = [
     _tool("comms_card", "Return one full card with the run id that researched it, and the thread's stored guesses (id, predicted_call, backing_cases, confidence, score, scored_by; unscored ones are flagged).", {"id": _I}, ("id",)),
     _tool("comms_sitting", "Show the open sitting: its items in order and what to do for each."),
     _tool("comms_status", "Show the last run per job and the harness caps used today."),
-    _tool("comms_threads", "List stored threads with their filtered text. Use untriaged to find threads that need triage and needs_card to find triaged open threads without an open card. Each thread carries its stored guesses with ids and score state (a guess, not a decision).",
+    _tool("comms_threads", "List stored threads with their filtered text. Use untriaged to find threads that need triage and needs_card to find triaged open threads without an open card, then open threads whose card is stale (an old card format, or newer activity than the card): those rows carry refresh_card_id, to pass as replaces. Threads of unwatched conversations are left out and listed in unwatched_open. Each thread carries its stored guesses with ids and score state (a guess, not a decision).",
           {"state": _STATE, "lane": _LANE, "untriaged": _B, "needs_card": _B, "limit": {**_I, "default": 50}}),
     _tool("comms_conversations", "List known conversations with their sync cursors."),
     _tool("comms_labels", "List the newest labels first.", {"last": {**_I, "default": 10}}),
@@ -44,8 +44,11 @@ COMMS_TOOL_DEFINITIONS: list[dict[str, Any]] = [
     _tool("comms_urgent_preview", "List urgent threads not yet announced, as one short message each with the "
           "thread id. Writes nothing."),
     _tool("comms_conversation_upsert", "Save a conversation. Call it before saving threads of that conversation. "
-          "The self channel is stored as excluded and never read.",
-          {"id": _S, "source": _S, "name": _S, "kind": _S, "watch_state": _S},
+          "The self channel is stored as excluded and never read. A channel id that is not on the source's watch "
+          "list is refused. kind is one of channel, private_channel, dm, group_dm (Slack im = dm, mpim = group_dm); "
+          "anything else is refused.",
+          {"id": _S, "source": _S, "name": _S,
+           "kind": {"type": "string", "enum": ["channel", "private_channel", "dm", "group_dm"]}, "watch_state": _S},
           ("id", "source", "name", "kind"), write=True),
     _tool("comms_cursor_put", "Save the sync cursor of one conversation.",
           {"conversation_id": _S, "cursor": _S}, ("conversation_id", "cursor"), write=True),
@@ -65,13 +68,23 @@ COMMS_TOOL_DEFINITIONS: list[dict[str, Any]] = [
           "word closes it. A thread in waiting_on_other always has lane waiting and an owner: state "
           "waiting_on_other without an owner is refused. For the user's own open promise pass commitment (one "
           "line, not stored) with waiting_trigger (one line: what makes it the user's turn) and owner (who it "
-          "waits on); the thread becomes waiting_on_other, lane waiting. A reply ts with a thread_ts permalink "
+          "waits on); the thread becomes waiting_on_other, lane waiting. A thread of a conversation that is not on "
+          "the watch list is refused. A reply ts with a thread_ts permalink "
           "folds an earlier thread saved under that reply ts into the parent (merged_from).",
           {"id": {**_S, "description": "Optional. Built by the tool as <conversation_id>:<root_ts>; a different value is refused."},
            "conversation_id": _S, "root_ts": _S, "permalink": _S, "parts": _PARTS, "state": _STATE,
            "author": _S, "title": _S, "last_activity_at": _S, "user_reply": _S,
            "reply_by": {"type": "string", "enum": ["user", "asker", "other"]}, "reply_text": _S, "handover_to": _S,
-           "handed_over_to": _S, "commitment": _S, "waiting_trigger": _S, "owner": _S},
+           "handed_over_to": _S, "commitment": _S, "waiting_trigger": _S, "owner": _S,
+           "fulfils_user_request": {**_S, "description": "The ts or permalink of the USER's own earlier message "
+                                    "that you read and that this message fulfils or closes (for example "
+                                    "'switched it on, please check'). The thread is saved closed and never gets a "
+                                    "card. Agent-only and strict: allowed only for a thread the user is waiting on (waiting_on_other, no "
+                                    "waiting trigger, no open card) or a new thread, when the message is in the "
+                                    "same conversation and not newer than the saved one. Refused when the message "
+                                    "has a question mark or any of: you, your, please, kindly, pls, need, approve, "
+                                    "review, sign, fill, send, update, share, confirm, merge, reply, let me know "
+                                    "(a closing 'please check' is fine)."}},
           ("conversation_id", "root_ts", "permalink", "parts"), write=True),
     _tool("comms_triage_put", "Set lane and rank inputs for a thread. When lane is omitted only the given urgent, stakes, "
           "blocked, owner and author_rank fields change: lane, state and triage time stay (use this to flag "
@@ -89,8 +102,8 @@ COMMS_TOOL_DEFINITIONS: list[dict[str, Any]] = [
           "open (put the card on the primary). title is a short human summary of the real ask, never an id or "
           "a link. action is the one thing the user must do; for a thread waiting on someone else it must start "
           "with 'nothing now, waiting on ' and a name. remark is one line, required when the thread has a "
-          "maybe_same link, and must name each linked thread. reads lists the thread ids or permalinks you read "
-          "in full and must include this thread. live_state is one line on what was checked just now, for "
+          "maybe_same link, and must name each linked thread. reads lists the thread ids ('<conversation>:<ts>') or Slack permalinks you read "
+          "in full (never message text; anything else is refused) and must include this thread; it is stored and checked against your real read calls. live_state is one line on what was checked just now, for "
           "example 'PR 42 merged (checked via gh)' or 'state not checked'.",
           {"thread_id": _S, "run_id": {"type": ["integer", "string"]}, "body_md": _S, "live_state": _S,
            "title": _S, "action": _S, "remark": _S, "reads": {"type": "array", "items": _S},

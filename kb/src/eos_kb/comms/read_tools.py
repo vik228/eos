@@ -9,9 +9,16 @@ _PREFIX = "mcp__"
 _NOT_NAME_CHAR = re.compile(r"[^A-Za-z0-9_-]")
 
 
+# Tools that carry a read-only annotation but are not a read for a comms job. `agent_wait` moves another
+# session's read cursor; the others start, continue or stop sessions. Named here so a later change to a
+# definition's annotation cannot make them reads.
+NOT_COMMS_READS = frozenset({"agent_wait", "agent_start", "agent_followup", "agent_stop"})
+
+
 def closed_read_tool_names() -> frozenset[str]:
     """Names of the KB connector tools whose definition says `readOnlyHint` true and `openWorldHint` false.
 
+    `NOT_COMMS_READS` are removed even when annotated read-only.
     A tool that can reach outside the local KB (open world) or has no such annotation is never listed.
 
     Imported on each call: `mcp_tools` imports the comms package, and the runner imports this module.
@@ -23,7 +30,7 @@ def closed_read_tool_names() -> frozenset[str]:
         hints = d.get("annotations")
         if isinstance(hints, dict) and hints.get("readOnlyHint") is True and hints.get("openWorldHint") is False:
             names.add(d["name"])
-    return frozenset(names)
+    return frozenset(names - NOT_COMMS_READS)
 
 
 def normalize_server(name: str) -> str:

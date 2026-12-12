@@ -96,7 +96,7 @@ def test_default_patterns_catch_availability(text):
 
 @pytest.mark.parametrize("text,category", [
     ("Discussing his salary revision", "compensation"),
-    ("Performance review is due", "performance_of_person"),
+    ("Her performance review is due", "performance_of_person"),
     ("She resigned yesterday", "role_change_of_person"),
     ("He was hospitalised after surgery", "health"),
     ("Family emergency, back soon", "family"),

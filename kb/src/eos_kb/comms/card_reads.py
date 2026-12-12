@@ -1,0 +1,157 @@
+"""Check that the threads a card says it read were really read by the card_research run.
+
+`comms_card_put` stores `reads` as given. After the run, the runner compares them with the run's own tool
+calls. A card with an unread thread stays open (an ask is never hidden) but says so on its face.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+import sqlite3
+from typing import Any, Sequence
+
+from .thread_identity import normalize_ts, permalink_root
+
+_NOT_VERIFIED = "Not verified: thread(s) {ids} were not read in run {run}"
+
+
+def _base_name(name: object) -> str:
+    return str(name or "").rsplit("__", 1)[-1]
+
+
+_CONV = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.\-]{0,63}")
+_TS = re.compile(r"\d+(?:\.\d+)?")
+
+
+def _entry_root(entry: str) -> tuple[str, str] | None:
+    """(conversation id, root ts) of a thread id or a Slack permalink; None when it is neither."""
+    entry = entry.strip()
+    root = permalink_root(entry)
+    if root is not None:
+        return root
+    conv, sep, ts = entry.rpartition(":")
+    if sep and _CONV.fullmatch(conv) and _TS.fullmatch(ts):
+        return conv, normalize_ts(ts)
+    return None
+
+
+def canonical_id(entry: str) -> str | None:
+    """The canonical thread id '<conversation>:<root ts>' of a thread id or permalink; None for anything else."""
+    root = _entry_root(entry) if isinstance(entry, str) else None
+    return None if root is None else f"{root[0]}:{root[1]}"
+
+
+def _alias_roots(conn: sqlite3.Connection, root: tuple[str, str]) -> set[tuple[str, str]]:
+    """The root itself plus its canonical id and every alias of that canonical id (merged threads)."""
+    tid = f"{root[0]}:{root[1]}"
+    canonical = conn.execute("SELECT canonical_id FROM thread_aliases WHERE alias_id = ?", (tid,)).fetchone()
+    base = canonical["canonical_id"] if canonical else tid
+    ids = {tid, base} | {r["alias_id"] for r in conn.execute(
+        "SELECT alias_id FROM thread_aliases WHERE canonical_id = ?", (base,))}
+    return {r for r in (_entry_root(i) for i in ids) if r is not None}
+
+
+def _successful_reads(tool_calls: Sequence[Any], read_tools: Sequence[str]) -> set[tuple[str, str]]:
+    wanted = {_base_name(t) for t in read_tools}
+    done: set[tuple[str, str]] = set()
+    for call in tool_calls:
+        args = getattr(call, "args", None)
+        if _base_name(getattr(call, "name", "")) not in wanted or getattr(call, "failed", False):
+            continue
+        if not isinstance(args, dict):
+            continue
+        channel = args.get("channel_id") or args.get("channel")
+        ts = args.get("message_ts") or args.get("thread_ts") or args.get("ts")
+        if isinstance(channel, str) and isinstance(ts, (str, int, float)):
+            done.add((channel.strip(), normalize_ts(str(ts).strip())))
+    return done
+
+
+def _entries(raw: str | None) -> list[str]:
+    try:
+        data = json.loads(raw or "[]")
+    except ValueError:
+        return []
+    return [e.strip() for e in data if isinstance(e, str) and e.strip()] if isinstance(data, list) else []
+
+
+def _missing(conn: sqlite3.Connection, raw: str | None, done: set[tuple[str, str]]) -> list[str]:
+    """Canonical ids of the entries no read covers. A stored entry that is no id or permalink (old data) is
+    reported as 'unrecognised entry', never copied."""
+    out: list[str] = []
+    for entry in _entries(raw):
+        root = _entry_root(entry)
+        if root is None:
+            name = "unrecognised entry"
+        elif _alias_roots(conn, root) & done:
+            continue
+        else:
+            name = f"{root[0]}:{root[1]}"
+        if name not in out:
+            out.append(name)
+    return out
+
+
+def unread_card_reads(conn: sqlite3.Connection, run_id: int, tool_calls: Sequence[Any], *,
+                      read_tools: Sequence[str] = ("slack_read_thread",),
+                      window: tuple[str, str] | None = None) -> list[tuple[int, list[str]]]:
+    """(card id, canonical ids of its reads that no successful read call covers), cards with any.
+
+    Cards are those of `run_id`, unless `window` (the run's started_at and ended_at, ISO) is given: then every
+    card created inside the window counts, whatever its run_id or current status (a superseded or resolved card
+    is still checked; `flag_unread_cards` only touches open ones).
+    """
+    done = _successful_reads(tool_calls, read_tools)
+    if window is not None:
+        rows = conn.execute("SELECT id, reads_json FROM cards WHERE created_at >= ? AND created_at <= ? ORDER BY id",
+                            (window[0], window[1])).fetchall()
+    else:
+        rows = conn.execute("SELECT id, reads_json FROM cards WHERE run_id = ? ORDER BY id", (run_id,)).fetchall()
+    out: list[tuple[int, list[str]]] = []
+    for card in rows:
+        missing = _missing(conn, card["reads_json"], done)
+        if missing:
+            out.append((card["id"], missing))
+    return out
+
+
+def unread_resolves(conn: sqlite3.Connection, tool_calls: Sequence[Any],
+                    read_tools: Sequence[str] = ("slack_read_thread",)) -> list[str]:
+    """Thread ids resolved by a successful comms_resolve call of the log without a successful read of that
+    thread in the same log. Each id once, in call order."""
+    done = _successful_reads(tool_calls, read_tools)
+    out: list[str] = []
+    for call in tool_calls:
+        args = getattr(call, "args", None)
+        if _base_name(getattr(call, "name", "")) != "comms_resolve" or getattr(call, "failed", False):
+            continue
+        raw = args.get("card_id") if isinstance(args, dict) else None
+        try:
+            card_id = int(raw)
+        except (TypeError, ValueError):
+            continue
+        row = conn.execute("SELECT thread_id FROM cards WHERE id = ?", (card_id,)).fetchone()
+        if row is None or row["thread_id"] in out:
+            continue
+        root = _entry_root(row["thread_id"])
+        if root is None or not (_alias_roots(conn, root) & done):
+            out.append(row["thread_id"])
+    return out
+
+
+def flag_unread_cards(conn: sqlite3.Connection, findings: Sequence[tuple[int, list[str]]], run_id: int) -> None:
+    """Keep each open card, but say on it that its reads were not verified (remark first, then a body line)."""
+    for card_id, missing in findings:
+        line = _NOT_VERIFIED.format(ids=", ".join(missing), run=run_id)
+        row = conn.execute("SELECT remark, body_md FROM cards WHERE id = ? AND status = 'open'",
+                           (card_id,)).fetchone()
+        if row is None:
+            continue
+        remark, body = row["remark"], row["body_md"]
+        if remark and line in remark:
+            continue
+        conn.execute("UPDATE cards SET remark = ?, body_md = ? WHERE id = ?",
+                     (f"{line}; {remark}" if remark else line,
+                      f"{body.rstrip()}\n{line}" if body else line, card_id))
+    conn.commit()

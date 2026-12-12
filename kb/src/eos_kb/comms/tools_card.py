@@ -9,12 +9,14 @@ from datetime import datetime
 from typing import Any, Mapping
 
 from .argcheck import config, int_arg, moment, store, text_arg, thread_row
+from .config import on_watch_list
 from .errors import CommsError
 from .filter import term_hit
 from .links import blocking_primary, linked_ids, links_for
 from .store import iso
-from .thread_identity import permalink_root
+from .card_reads import canonical_id
 
+CARD_FORMAT_VERSION = 2  # 1 = no title or action (NULL before versions); 2 = title, action, remark, reads
 _CARD_STATES = ("open_ask", "waiting_on_other")
 _LIVE_PREFIX = "live state:"
 _ID_PATTERNS = (re.compile(r"[A-Z][A-Z0-9]{6,}:\d{9,}\.\d+"), re.compile(r"\d{9,}\.\d+"))
@@ -23,6 +25,25 @@ _URL_ONLY = re.compile(r"^<?https?://\S+>?$")
 _WAITING = re.compile(r"^nothing now, waiting on \S", re.IGNORECASE)
 _NO_REPLY = re.compile(r"no reply seen", re.IGNORECASE)
 _CHECKED = re.compile(r"\b(checked|read)\b", re.IGNORECASE)
+
+
+def check_watched(db: sqlite3.Connection, cfg: Any, thread_id: str, conversation_id: str) -> None:
+    """Refuse a thread of a conversation that is not watched: its watch_state is not 'watched' or the channel is
+    not on the source's watch list. A forward from such a channel is named by permalink in the card body only."""
+    conv = db.execute("SELECT * FROM conversations WHERE id = ?", (conversation_id,)).fetchone()
+    if conv is None:
+        return
+    if conv["watch_state"] != "watched" or not on_watch_list(
+            cfg.sources.get(conv["source"]), conversation_id, conv["name"], conv["kind"]):
+        raise CommsError(f"thread {thread_id} is in conversation {conversation_id}, which is not on the watch "
+                         "list; no thread, card or link is stored for it. Name the original by its permalink "
+                         "in the card body of the thread that forwarded it", "thread_id")
+
+
+def unwatched_conversation_ids(db: sqlite3.Connection, cfg: Any) -> list[str]:
+    """Ids of stored conversations a card can never be written for (the same test as `check_watched`)."""
+    return [c["id"] for c in db.execute("SELECT * FROM conversations") if c["watch_state"] != "watched"
+            or not on_watch_list(cfg.sources.get(c["source"]), c["id"], c["name"], c["kind"])]
 
 
 def _one_line(value: object, key: str) -> str:
@@ -49,16 +70,12 @@ def _check_no_reply(field: str, value: str) -> None:
                              "the PR)'", field)
 
 
-def _read_covers(reads: Any, row: Any) -> bool:
-    own = {row["id"], (row["permalink"] or "").strip()} - {""}
-    for r in (x.strip() for x in reads):
-        root = permalink_root(r)
-        if r in own or (root is not None and f"{root[0]}:{root[1]}" == row["id"]):
-            return True
-    return False
+def _read_covers(reads: list[str], row: Any) -> bool:
+    """`reads` holds canonical ids; the row is covered by its own id or the root of its own permalink."""
+    return bool({row["id"], canonical_id(row["permalink"] or "")} & set(reads))
 
 
-def _check_secondary_reads(db: sqlite3.Connection, tid: str, reads: Any) -> None:
+def _check_secondary_reads(db: sqlite3.Connection, tid: str, reads: list[str]) -> None:
     """A card on a primary must come from reading every secondary with activity its current card has not seen."""
     card = db.execute("SELECT created_at FROM cards WHERE thread_id = ? AND status = 'open'", (tid,)).fetchone()
     missing = []
@@ -71,10 +88,23 @@ def _check_secondary_reads(db: sqlite3.Connection, tid: str, reads: Any) -> None
         raise CommsError(f"read the linked thread(s) first: reads must also include {', '.join(missing)}", "reads")
 
 
-def _check_reads(reads: object, row: dict[str, Any]) -> None:
-    if (not isinstance(reads, (list, tuple)) or not reads
-            or not all(isinstance(r, str) and r.strip() for r in reads)):
+def _canonical_reads(reads: object) -> list[str]:
+    """The reads as canonical thread ids, each once. Every entry must be a thread id or a Slack permalink."""
+    if not isinstance(reads, (list, tuple)) or not reads:
         raise CommsError("reads must be a non-empty list of thread ids or permalinks you read in full", "reads")
+    out: list[str] = []
+    for entry in reads:
+        tid = canonical_id(entry) if isinstance(entry, str) else None
+        if tid is None:
+            shown = entry[:40] if isinstance(entry, str) else type(entry).__name__
+            raise CommsError(f"reads entry {shown!r} is not a thread id ('<conversation>:<ts>') or a Slack "
+                             "permalink; list only the threads you read, never message text", "reads")
+        if tid not in out:
+            out.append(tid)
+    return out
+
+
+def _check_reads(reads: list[str], row: dict[str, Any]) -> None:
     if _read_covers(reads, row):
         return
     raise CommsError(f"read the whole thread first: reads must include {row['id']} (or its permalink)", "reads")
@@ -149,8 +179,10 @@ def comms_card_put(profile: str, *, environ: Mapping[str, str] | None = None,
     replaces_id = None if replaces is None else int_arg(replaces, "replaces", minimum=1)
     with store(profile, environ, conn) as db, db:
         row = thread_row(db, tid)
+        check_watched(db, config(profile, environ), tid, row["conversation_id"])
         if row["state"] not in _CARD_STATES or row["resolved_at"] is not None:
             raise CommsError("thread is closed; no card", "thread_id")
+        reads = _canonical_reads(reads)
         _check_reads(reads, row)
         primary = blocking_primary(db, row)
         if primary is not None:
@@ -170,9 +202,10 @@ def comms_card_put(profile: str, *, environ: Mapping[str, str] | None = None,
         try:
             cur = db.execute(
                 "INSERT INTO cards(thread_id, run_id, created_at, body_md, pointers_json, status, title, action, "
-                "remark) VALUES (?,?,?,?,?, 'open', ?,?,?)",
+                "remark, reads_json, format_version) VALUES (?,?,?,?,?, 'open', ?,?,?,?,?)",
                 (tid, run_id, iso(moment(now)), body, json.dumps(pointers if pointers is not None else []),
-                 title_text, action_text, remark_text))
+                 title_text, action_text, remark_text, json.dumps(reads),
+                 CARD_FORMAT_VERSION))
             db.execute("UPDATE threads SET title = ? WHERE id = ?", (title_text, tid))
         except sqlite3.IntegrityError as exc:  # the one-open-card index
             raise CommsError(f"thread {tid} already has an open card; pass replaces with its id", "replaces") from exc

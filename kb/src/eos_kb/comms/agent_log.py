@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from .read_tools import is_kb_read_call
-from .shell_text import data_view
+from .shell_text import data_view, dynamic_findings
 
 _RATE_LIMIT_RE = re.compile(r"rate[ _-]?limit|\b429\b|usage[ _-]?limit", re.IGNORECASE)
 _TARGET_KEYS = ("channel_id", "channel", "conversation_id", "to", "recipient", "user_id")
@@ -32,7 +32,7 @@ _NETWORK_RE = re.compile(
     _CMD_START + r"(?:\S*/)?(?:curl|wget|nc|ssh|scp|sendmail|mail)\b|https?://|\bgit\b[^;&|\n]*\bpush\b"
     r"|chat\.postMessage|/dev/(?:tcp|udp)/")
 _DEV_NET = re.compile(r"/dev/(?:tcp|udp)/")  # bash network redirects, checked on the whole command
-_GH_RE = re.compile(_CMD_START + r"(?:\S*/)?[\"']?gh[\"']?(?=\s)(?:\s+(\S+))?(?:\s+(\S+))?")
+_GH_RE = re.compile(_CMD_START + r"(?:\S*/)?[\"']?gh[\"']?(?=[\s)`\"'])(?:\s+(\S+))?(?:\s+(\S+))?")
 _GH_TOKEN = re.compile(_CMD_START + r"(?:\S*/)?[\"']?gh[\"']?\s+auth\s+status\b[^;&|\n]*\s(?:--show-token|-[A-Za-z]*t[A-Za-z]*)(?=\s|$)")
 _GH_READ = {("pr", "view"), ("pr", "list"), ("pr", "diff"), ("pr", "checks"),
             ("issue", "view"), ("issue", "list"), ("pr", "status"), ("auth", "status")}
@@ -224,7 +224,7 @@ def _shell_violation(command: str) -> bool:
     # `kb comms` arguments are data for the local store; everything else is checked as written.
     view = data_view(command)
     text = view if view is not None else command.strip()
-    if _NETWORK_RE.search(text) or _DEV_NET.search(command):
+    if _NETWORK_RE.search(text) or _DEV_NET.search(command) or dynamic_findings(command):
         return True
     if _GH_TOKEN.search(text):
         return True

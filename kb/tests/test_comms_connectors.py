@@ -152,7 +152,10 @@ def test_batch_notify_needs_the_post_tool(conn, env, tmp_path, monkeypatch):
     assert result.status == "source_unavailable"
 
 
-def test_codex_run_without_the_tool_is_source_unavailable_and_with_it_is_ok(conn, env, tmp_path):
+def test_codex_run_without_the_tool_is_source_unavailable_and_with_it_is_ok(conn, env, tmp_path, monkeypatch):
+    from eos_kb import remote_agents
+
+    monkeypatch.setattr(remote_agents, "_codex_home", lambda profile: tmp_path / "no-codex-home")  # no config
     cfg = cfg_with(lambda d: d["jobs"]["sync"].update(harness="fallback"))
     result, fake = run(conn, env, tmp_path, "sync", {"log": codex_log(("eos", "comms_conversations", {}))}, cfg=cfg)
     assert result.status == "source_unavailable" and fake.requests[0].agent == "codex"

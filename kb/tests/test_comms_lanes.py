@@ -58,3 +58,26 @@ def test_decisions_rank_by_stakes_then_age():
 def test_unknown_lane():
     with pytest.raises(ValueError):
         rank("nope", [])
+
+
+@pytest.mark.parametrize("text", [
+    "Enabled - check the logs and fix the job",
+    "Done. Restart the worker and retry the job",
+    "Deployed. When you are free, ping me",
+    "Added it. Run the export again",
+])
+def test_new_ask_in_catches_imperatives_outside_the_verify_tail(text):
+    from eos_kb.comms.lanes import new_ask_in
+    assert new_ask_in(text) is True
+
+
+@pytest.mark.parametrize("text", [
+    "Switched it on, please check",
+    "Switched it on. Can you check?".replace("?", ""),
+    "Enabled it, pls check",
+    "Fixed it, please verify",
+    "Deployed, check now",
+])
+def test_new_ask_in_still_ignores_a_sentence_final_verify_phrase(text):
+    from eos_kb.comms.lanes import new_ask_in
+    assert new_ask_in(text) is False
