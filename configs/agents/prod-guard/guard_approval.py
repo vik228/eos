@@ -10,10 +10,18 @@ Flow:
    rebuilds the challenge and verifies the assertion against the registered
    public key. It allows the call once.
 
-Everything in the state directory is written by the agent's own user, so none
-of it is trusted: a forged or edited file can never produce a valid signature.
-The state only decides which nonce and expiry to check, and both are inside the
-signed challenge.
+State layout (a system directory the installer creates):
+
+  pending/            the agent's user writes, the server account reads
+  used/               the agent's user writes (single-use ledger, sign counter)
+  assertions/         only the server account writes, the agent's user reads
+  audit.log           the hook's log (the agent's user)
+  audit-server.log    the server's log (only the server account writes)
+
+Nothing in the state directory is trusted for integrity: a forged or edited file
+can never produce a valid signature. The state only decides which nonce and
+expiry to check, and both are inside the signed challenge. The split keeps an
+agent from planting or deleting assertions and from editing the server's log.
 """
 from __future__ import annotations
 
@@ -22,10 +30,12 @@ import json
 import os
 import re
 import secrets
+import sys
 import time
 from pathlib import Path
 from typing import Mapping, Optional
 
+from guard_config import is_installed
 from guard_webauthn import Passkey, WebAuthnError, verify_assertion
 
 PENDING_MAX_AGE = 3600
@@ -33,15 +43,22 @@ CHALLENGE_DOMAIN = b"eos-prod-guard/approval/v1"
 NONCE_RE = re.compile(r"^[0-9a-f]{32}$")
 AID_RE = re.compile(r"^[0-9a-f]{64}$")
 MAX_STATE_FILE = 65536
+# Every parent must be root-owned; /usr/local/var is often user-writable (Homebrew).
+SYSTEM_STATE_DIR = Path("/var/db/eos-prod-guard" if sys.platform == "darwin" else "/var/lib/eos-prod-guard")
+HOOK_LOG = "audit.log"
+SERVER_LOG = "audit-server.log"
+# Group-readable: the server account is the group of pending/ and used/.
+SHARED_FILE_MODE = 0o640
+ASSERTION_FILE_MODE = 0o644
 
 
-def state_dir(env: Mapping[str, str]) -> Path:
+def state_dir(env: Mapping[str, str], installed: Optional[bool] = None) -> Path:
+    """The shared approval state. An installed copy ignores the env override."""
+    installed = is_installed() if installed is None else installed
     explicit = env.get("EOS_PROD_GUARD_STATE_DIR")
-    if explicit:
+    if explicit and not installed:
         return Path(os.path.expanduser(explicit))
-    home = env.get("HOME") or os.path.expanduser("~")
-    base = env.get("XDG_STATE_HOME") or os.path.join(home, ".local", "state")
-    return Path(base) / "eos" / "prod-guard"
+    return SYSTEM_STATE_DIR
 
 
 def action_id(tool_name: str, tool_input: object) -> str:
@@ -60,17 +77,30 @@ def challenge_for(aid: str, nonce: str, expires_at: int) -> bytes:
 
 
 # ---- files -------------------------------------------------------------------
-def _ensure(state: Path) -> None:
-    for sub in ("pending", "assertions", "used"):
-        (state / sub).mkdir(parents=True, exist_ok=True, mode=0o700)
-    os.chmod(state, 0o700)
+def _ensure(state: Path, *subs: str) -> None:
+    """Create missing directories (tests and dev). The installer makes the real layout."""
+    if not state.is_dir():
+        state.mkdir(parents=True, mode=0o700)
+    for sub in subs:
+        if not (state / sub).is_dir():
+            (state / sub).mkdir(mode=0o700)
 
 
-def write_private(path: Path, data: dict) -> None:
+def _exists(path: Path) -> bool:
+    """Like Path.exists, but a directory we may not search counts as absent."""
+    try:
+        os.lstat(path)
+        return True
+    except OSError:
+        return False
+
+
+def write_private(path: Path, data: dict, mode: int = 0o600) -> None:
     tmp = path.with_name(f".{path.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp")
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), mode)
     with os.fdopen(fd, "w", encoding="utf-8") as handle:
         json.dump(data, handle, sort_keys=True)
+    os.chmod(tmp, mode)  # independent of the caller's umask
     os.replace(tmp, path)
 
 
@@ -94,17 +124,22 @@ def read_json(path: Path) -> Optional[dict]:
     return data if isinstance(data, dict) else None
 
 
-def log_event(state: Path, event: str, **fields) -> None:
+def log_event(state: Path, event: str, log: str = HOOK_LOG, **fields) -> None:
     _ensure(state)
     record = {"ts": round(time.time(), 3), "event": event, **fields}
-    fd = os.open(state / "audit.log", os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+    fd = os.open(state / log, os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0), 0o600)
     with os.fdopen(fd, "a", encoding="utf-8") as handle:
         handle.write(json.dumps(record, sort_keys=True) + "\n")
 
 
-def _prune(state: Path, now: float) -> None:
-    for sub in ("pending", "assertions", "used"):
-        for old in (state / sub).iterdir():
+def _prune(state: Path, now: float, subs: tuple) -> None:
+    """Remove old files in the caller's own directories."""
+    for sub in subs:
+        try:
+            items = list((state / sub).iterdir())
+        except OSError:
+            continue
+        for old in items:
             try:
                 if now - old.lstat().st_mtime > PENDING_MAX_AGE:
                     old.unlink()
@@ -133,19 +168,19 @@ def request_approval(state: Path, tool_name: str, tool_input: object, reason: st
                      now: Optional[float] = None) -> tuple:
     """Return (request, created). Reuses an unexpired request for the same call."""
     now = time.time() if now is None else now
-    _ensure(state)
-    _prune(state, now)
+    _ensure(state, "pending", "used")
+    _prune(state, now, ("pending", "used"))
     aid = action_id(tool_name, tool_input)
     path = state / "pending" / f"{aid}.json"
     entry = read_json(path)
-    if valid_request(entry, aid) and entry["expires_at"] > now and not (state / "used" / entry["nonce"]).exists():
+    if valid_request(entry, aid) and entry["expires_at"] > now and not _exists(state / "used" / entry["nonce"]):
         return entry, False
     entry = {
         "version": 1, "action_id": aid, "tool_name": tool_name, "tool_input": tool_input,
         "reason": reason, "nonce": secrets.token_hex(16), "created_at": round(now, 3),
         "expires_at": int(now) + int(ttl),
     }
-    write_private(path, entry)
+    write_private(path, entry, SHARED_FILE_MODE)
     log_event(state, "needs_approval", action_id=aid, nonce=entry["nonce"], tool_name=tool_name,
               reason=reason, expires_at=entry["expires_at"])
     return entry, True
@@ -163,16 +198,21 @@ def find_request(state: Path, nonce: str, now: Optional[float] = None) -> Option
     for path in files:
         entry = read_json(path)
         if valid_request(entry) and entry["nonce"] == nonce and path.stem == entry["action_id"]:
-            if entry["expires_at"] <= now or (state / "used" / nonce).exists():
+            if entry["expires_at"] <= now or _exists(state / "used" / nonce):
                 return None
             return entry
     return None
 
 
-def store_assertion(state: Path, nonce: str, assertion: dict) -> None:
-    _ensure(state)
-    write_private(state / "assertions" / f"{nonce}.json", assertion)
-    log_event(state, "assertion_stored", nonce=nonce)
+def store_assertion(state: Path, entry: dict, assertion: dict, now: Optional[float] = None) -> None:
+    """Server side: store a verified assertion and log exactly what it approves."""
+    now = time.time() if now is None else now
+    _ensure(state, "assertions")
+    _prune(state, now, ("assertions",))
+    nonce = entry["nonce"]
+    write_private(state / "assertions" / f"{nonce}.json", assertion, ASSERTION_FILE_MODE)
+    log_event(state, "assertion_stored", log=SERVER_LOG, nonce=nonce, action_id=entry["action_id"],
+              tool_name=entry["tool_name"])
 
 
 # ---- sign counter and single use ---------------------------------------------
@@ -190,10 +230,11 @@ def record_use(ledger: Path, nonce: str, passkey: Passkey, new_count: int) -> bo
     """Mark a nonce used (atomically, once) and advance the sign counter."""
     ledger.mkdir(parents=True, exist_ok=True, mode=0o700)
     try:
-        os.close(os.open(ledger / nonce, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))
+        os.close(os.open(ledger / nonce, os.O_WRONLY | os.O_CREAT | os.O_EXCL, SHARED_FILE_MODE))
     except FileExistsError:
         return False
-    write_private(_counter_path(ledger, passkey), {"sign_count": max(new_count, stored_sign_count(ledger, passkey))})
+    write_private(_counter_path(ledger, passkey), {"sign_count": max(new_count, stored_sign_count(ledger, passkey))},
+                  SHARED_FILE_MODE)
     return True
 
 
@@ -227,7 +268,7 @@ def consume(state: Path, tool_name: str, tool_input: object, passkey: Optional[P
         return "rejected: the pending request is malformed"
     nonce = entry["nonce"]
     assertion_path = state / "assertions" / f"{nonce}.json"
-    if (ledger / nonce).exists():
+    if _exists(ledger / nonce):
         log_event(state, "approval_rejected", action_id=aid, nonce=nonce, why="replay")
         return "rejected: this approval was already used"
     if passkey is None:

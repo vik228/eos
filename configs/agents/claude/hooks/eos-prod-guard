@@ -89,7 +89,9 @@ def self_check() -> None:
     from guard_engine import load_passkey
     cfg = load_config(config_path(os.environ))
     passkey = load_passkey(passkey_path(os.environ))
+    from guard_approval import state_dir
     print(f"install: {ENGINE} (trusted)")
+    print(f"state:   {state_dir(os.environ)}")
     print(f"config:  {'STRICT: ' + cfg.error if cfg.strict else 'ok'}")
     if cfg.approval:
         print(f"approval origin: {cfg.approval.origin} (notifier {cfg.approval.notifier.kind})")

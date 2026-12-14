@@ -2,9 +2,10 @@
 
 ## Status
 
-Accepted and implemented (phone passkey approval, root-owned install). The
-credential broker in "Hard boundary" is a documented, opt-in example and is not
-installed by EOS.
+Accepted and implemented (phone passkey approval, root-owned install, approval
+server and tunnel as LaunchDaemons under a service account). The credential
+broker in "Hard boundary" is a documented, opt-in example and is not installed
+by EOS.
 
 ## Context
 
@@ -107,6 +108,27 @@ and all parent directories (ownership or write access, which includes ACLs) and
 the manifest. Any problem fails closed. The repository stays editable; changes
 take effect only on reinstall.
 
+### Approval server isolation
+
+The approval server and, when configured, cloudflared run as root-owned
+LaunchDaemons (`/Library/LaunchDaemons/local.eos.prod-guard.*.plist`) under a
+hidden service account, `_eosguard`, created by the installer. Before this, the
+server ran as the human's user in tmux, so an agent could stop it, bind its own
+server on the approval port, and show a harmless call while the phone signed
+the challenge of a harmful pending request. A LaunchAgent would not help: it
+runs in the user's launchd domain as the user, who can unload, edit or kill it.
+
+The shared state moves to a root-owned system directory
+(`/var/db/eos-prod-guard`; `/usr/local/var` is often user-writable through
+Homebrew) with one writer per entry: `pending/` and `used/` are the user's
+(group `_eosguard`, setgid), `assertions/` and `audit-server.log` are the
+service account's. An installed copy ignores the state-directory environment
+override. The server recomputes `action_id` from the stored call, signs over
+that, and shows the whole call, every argument included. The installer refuses
+to start while another process holds the approval port, and fails unless the
+server daemon runs as `_eosguard` and alone holds the port afterwards;
+`--check-daemons` repeats that check.
+
 ### Static scanning (G3)
 
 Static scanning stays as an accident guard and is documented as not
@@ -166,16 +188,26 @@ for requests and assertions.
   policy key make Claude Code ignore file-based managed settings (default
   `first-wins`); the installer warns, and the user-settings fallback is then
   agent-removable. The broker does not depend on the hook.
-- **The approval server runs as the user**: a same-user agent could replace it
-  with a look-alike that displays a harmless call while asking for the
-  signature of a harmful pending request. Mitigation today: the request id on
-  the page must match the agent's deny message. Hardening: run the server under
-  a separate account.
-- **Replay window**: the guard's used-nonce ledger is in user state, so an agent
-  that copies an unused assertion and later deletes the used marker can repeat
-  the same approved call once more before expiry (3 minutes by default, at
-  most 15). The
-  broker's ledger is root-only.
+- **Restart window**: the server now runs as `_eosguard` and cannot be stopped
+  by the user. If it exits on its own, launchd restarts it after about 10
+  seconds, and a reinstall stops it briefly; a user process that binds the port
+  in that gap gets the tunnel's traffic. The self-check detects it after the
+  fact, and the request id on the page must still match the deny message. A
+  Unix socket in a directory only `_eosguard` can write would close the gap.
+- **Tunnel credentials**: the cloudflared credentials file and `cert.pem` in the
+  user's home let an agent run its own connector or re-route the approval host,
+  which serves a look-alike page on the real origin. The daemon uses a
+  root-owned copy; the user's copies must be moved off the account, and the
+  tunnel recreated if an agent may have read them. Tunnels the installer does
+  not manage (Tailscale Serve, a user-run cloudflared) keep the old same-user
+  risk.
+- **Replay window**: the guard's used-nonce ledger (`used/`) is still written by
+  the user, so an agent that deletes a used marker can repeat the same approved
+  call once more before expiry (3 minutes by default, at most 15). Assertions
+  can no longer be planted or removed by the user. The broker's ledger is
+  root-only.
+- **Pending requests** are the user's: an agent can delete or hide them (denial
+  of service only).
 - **Sign counter** is in user state and synced passkeys report 0, so cloned
   authenticator detection is weak.
 - **Synced passkeys** may be usable on the Mac; completing a ceremony still

@@ -82,16 +82,20 @@ broker for the real boundary.
 ## How approval works
 
 1. A guarded call is denied. The hook records a pending request in
-   `~/.local/state/eos/prod-guard/pending/`: the full call, the reason,
+   `/var/db/eos-prod-guard/pending/` (`/var/lib/...` on Linux): the full call, the reason,
    `action_id` (SHA-256 of the tool name and full input), a random nonce, and an
    expiry (3 minutes by default, `approval.ttl_seconds`).
 2. The hook sends a notification with a link (ntfy or a Slack webhook). The
    notification is only a pointer, never the approval. By default it contains
    only a short request id and the link.
-3. You open the link on your phone. The local approval server shows the exact
-   call, rebuilt from the stored call, and asks for your passkey over the
-   challenge `sha256(domain, action_id, nonce, expiry)`.
-4. The server checks the assertion and stores it next to the request.
+3. You open the link on your phone. The approval server, running as its own
+   account, shows the exact stored call (the command or code, then every other
+   argument), recomputes `action_id` from that call, and asks for your passkey
+   over the challenge `sha256(domain, action_id, nonce, expiry)`. A pending
+   request whose call does not hash to its `action_id` is not shown at all.
+4. The server checks the assertion and stores it in `assertions/`, which only
+   its account can write, and logs the approved `action_id` and tool to
+   `audit-server.log`, which your user cannot edit.
 5. When the agent retries the identical call, the hook rebuilds `action_id` from
    the call it is about to run, rebuilds the challenge, and verifies the
    signature, challenge, origin, rpId hash, user presence and verification,
@@ -107,9 +111,10 @@ short: the default is 180 seconds, which is enough to open the link and use the
 passkey. Do not approve a request you did not just see the agent ask for.
 
 The verifier holds only a public key. Nothing in the state directory is
-trusted: a forged `approval.json`, a forged assertion made with another key, an
-edited expiry, or a pending request whose displayed call was swapped all fail
-verification. Everything is logged to `audit.log` (mode 600).
+trusted for integrity: a forged `approval.json`, a forged assertion made with
+another key, an edited expiry, or a pending request whose displayed call was
+swapped all fail verification. The hook logs to `audit.log` (your user, mode
+600); the server logs to `audit-server.log` (service account, mode 644).
 
 ## Files
 
@@ -119,7 +124,17 @@ verification. Everything is logged to `audit.log` (mode 600).
 | `.prod-guard.local.json` | Your config (ignored by Git) | Copied into the install. |
 | `.prod-guard.passkey.json` | Registered public key (ignored by Git) | Copied into the install. |
 | `/usr/local/libexec/eos-prod-guard/` | The installed copy: engine, hook, server, `config.json`, `passkey.json`, `manifest.json` | root only (`root:wheel`, 0755/0644). |
-| `~/.local/state/eos/prod-guard/` | Pending requests, assertions, used nonces, audit log | Your user. Untrusted by design. |
+| `/var/db/eos-prod-guard/` | Shared approval state, `root:wheel` 0755 | root only; the entries below are split by writer. |
+| `.../pending/`, `.../used/` | Pending requests; used nonces and sign counter | Your user, group `_eosguard`, 2750, files 0640. Untrusted by design. |
+| `.../assertions/`, `.../audit-server.log` | Verified assertions; the server's log | `_eosguard` only, readable by your user. |
+| `.../audit.log` | The hook's log | Your user. |
+| `/Library/LaunchDaemons/local.eos.prod-guard.{server,tunnel}.plist` | The daemons | root only. |
+| `/usr/local/libexec/eos-prod-guard-tunnel/` | cloudflared copy, rendered `config.yml`, credentials copy | `root:_eosguard` 0750, files 0640 (binary 0755). |
+| `/Library/Logs/eos-prod-guard/` | `server.log`, `tunnel.log` | Directory root only; files written by `_eosguard`. |
+
+The state directory sits under `/var/db` because every parent must be
+root-owned: on many Macs Homebrew makes `/usr/local/var` user-writable, and a
+writable parent lets an agent rename the whole directory.
 
 The installed hook refuses to run, and blocks the call with exit 2, if any of
 its files, the config, the passkey, the Python interpreter, or any parent
@@ -152,6 +167,7 @@ $EDITOR .prod-guard.local.json
 | `approval.listen_host`, `approval.listen_port` | Where the server listens. Loopback only (`127.0.0.1`, `::1`, `localhost`); default port 8765. |
 | `approval.ttl_seconds` | Request lifetime and same-call replay window, 60 to 900, default 180. |
 | `approval.notifier` | `{"kind": "none"}`, `{"kind": "ntfy", "url": "https://..."}` or `{"kind": "slack_webhook", "url": "https://hooks.slack.com/..."}`; `include_reason` (default false) adds the reason to the message. |
+| `approval.tunnel` | Optional. `{"kind": "cloudflared", "credentials_file": "/Users/<you>/.cloudflared/<tunnel-id>.json", "cloudflared": "/opt/homebrew/bin/cloudflared"}`. The installer then runs the tunnel as a LaunchDaemon too (see Install). |
 
 **Fail closed.** If the config is missing, unreadable, not valid JSON, has an
 unknown key, or has a wrong type (including the `approval` section), the guard
@@ -195,6 +211,13 @@ In the Cloudflare Zero Trust dashboard add a self-hosted Access application for
 `approve.example.com` with a policy that allows only your identity, and a short
 session. Then set `approval.rp_id` to `approve.example.com` and
 `approval.origin` to `https://approve.example.com`.
+
+The manual `cloudflared ... run` above is for the first passkey registration
+only. For normal use set `approval.tunnel` and let the installer run the tunnel
+as a LaunchDaemon: it copies the cloudflared binary and the credentials file
+into a root-owned directory only the service account can read, and renders its
+own `config.yml` with a single ingress rule (the approval host to the loopback
+port, everything else 404). Your `~/.cloudflared/*.yml` is not used.
 
 **Tailscale Serve (private alternative).** Nothing is public; the phone needs
 Tailscale running.
@@ -260,15 +283,64 @@ Do every step yourself, in your own terminal. Never let an agent run them.
    name is backed up to `.../ClaudeCode/eos-prod-guard-backups/` and restored on
    uninstall. Pass `--no-managed-settings` to skip this and use step 8 instead.
 
-5. **Start the approval server** from the install, in a terminal or tmux window
-   you keep open (or a user LaunchAgent that runs the same command):
+   On macOS the same run sets up the approval server as a LaunchDaemon
+   (below). If anything already listens on the approval port, for example a
+   server you started earlier in tmux, the installer stops before changing
+   anything and prints the commands to stop it, such as:
 
    ```bash
-   /usr/local/libexec/eos-prod-guard/eos-prod-guard-server serve
+   tmux kill-session -t eos-guard-server
+   tmux kill-session -t eos-guard-register
+   tmux kill-session -t eos-approve-tunnel
+   lsof -nP -iTCP:8765 -sTCP:LISTEN    # must print nothing
    ```
 
-6. **Check:** `/usr/local/libexec/eos-prod-guard/eos-prod-guard --self-check`
-   prints `trusted`, the origin, and the passkey fingerprint.
+   With `approval.tunnel` set it also refuses while a `cloudflared` runs as
+   your user (a second connector for the same tunnel).
+
+5. **Approval server as a LaunchDaemon (macOS, automatic).** The installer:
+
+   - creates a hidden service account and group, `_eosguard` (uid and gid in
+     300 to 499, shell `/usr/bin/false`, home `/var/empty`), once;
+   - creates the shared state layout in `/var/db/eos-prod-guard` (see Files)
+     before the new hook goes live;
+   - writes `/Library/LaunchDaemons/local.eos.prod-guard.server.plist`
+     (`/usr/bin/python3 -I -B <prefix>/eos-prod-guard-server serve`,
+     `UserName _eosguard`, `RunAtLoad`, `KeepAlive`, logs in
+     `/Library/Logs/eos-prod-guard/`) and, with `approval.tunnel`,
+     `local.eos.prod-guard.tunnel.plist` for cloudflared;
+   - loads them with `launchctl bootstrap system`, then checks that each daemon
+     runs, runs as `_eosguard`, and that only the server daemon listens on the
+     approval port. Any problem, including the port held by a process of your
+     user, fails the install with exit 2.
+
+   **Why a LaunchDaemon, not a LaunchAgent.** A LaunchAgent runs in your user's
+   launchd domain as your user: an agent can `launchctl bootout` it, edit its
+   plist in `~/Library/LaunchAgents`, or `kill` it, and then bind its own server
+   on the port and show you a harmless call while the passkey signs a harmful
+   pending request. A LaunchDaemon's plist is root-owned in the system domain,
+   only root can unload it, and a process running as another account cannot be
+   signalled by your user (EPERM). Only `assertions/` decides what the hook
+   accepts, and only the service account can write it.
+
+   On Linux there is no daemon support yet: the state directory is created for
+   your user alone and you run the server yourself, with the old same-user risk.
+
+6. **Check:**
+
+   ```bash
+   /usr/local/libexec/eos-prod-guard/eos-prod-guard --self-check
+   sudo scripts/eos-prod-guard-install --check-daemons
+   ```
+
+   The first prints `trusted`, the state directory, the origin, and the
+   passkey fingerprint. The second prints each daemon's state, pid and uid and
+   fails unless the server runs as `_eosguard` and alone holds the port.
+
+   **Re-registering a passkey** needs the port: run
+   `sudo launchctl bootout system/local.eos.prod-guard.server`, then
+   `scripts/eos-prod-guard-server register` (the tunnel daemon keeps
+   forwarding), then reinstall.
 
 7. **Fallback only (skip when step 4 registered managed settings).** Back up Claude settings, replacing `<profile>` with your Claude config
    directory (for example `.claude-work`):
@@ -320,7 +392,10 @@ sudo scripts/eos-prod-guard-install --uninstall
 ```
 
 It removes the managed settings drop-in first (restoring a backed-up file, if
-any), then the install. If you used the user-settings fallback, restore those
+any), boots out both LaunchDaemons and removes their plists, removes the tunnel
+directory (the credentials copy), then the install. It keeps the `_eosguard`
+account, `/var/db/eos-prod-guard` and the logs; add `--remove-service-account`
+to remove them too. If you used the user-settings fallback, restore those
 settings first:
 
 ```bash
@@ -329,8 +404,10 @@ cp -a ~/personal/eos/backups/prod-guard-<stamp>/settings.json ~/<profile>/settin
 
 With a hook entry still present and the install removed, every tool call is
 blocked. If you used rendering, also clear
-`EOS_PROD_GUARD_CLAUDE_PROFILES` in `.eos.local`. The state directory can be
-deleted at any time.
+`EOS_PROD_GUARD_CLAUDE_PROFILES` in `.eos.local`.
+
+To go back to a server you run yourself, uninstall and reinstall an earlier
+commit; the daemon layout and a user-run server cannot share the port.
 
 ## Other harnesses
 
@@ -368,17 +445,30 @@ harnesses.
 - **Other user hooks still run.** The guard does not set
   `allowManagedHooksOnly`, because that would also block the EOS hooks. Other
   hooks cannot cancel the guard's deny.
-- **The approval server runs as your user.** An agent could stop it and serve a
-  look-alike page on the same port that shows a harmless call while asking you
-  to sign the challenge of a harmful pending request. Check that the request id
-  on the page matches the one in the agent's deny message. Hardening: run the
-  server under a separate account.
-- **Replay within the expiry window.** The used-nonce ledger lives in your
-  user's state directory. An agent that copies an assertion before it is used
-  and later deletes the used marker can run the same approved call a second
-  time before it expires (`ttl_seconds`, 3 minutes by default). The broker example keeps its
-  ledger root-only.
-- **Sign counter** lives in user state too, and synced passkeys report 0, so
+- **Restart window.** The server runs as `_eosguard`, so your user cannot stop
+  it. If it exits on its own, launchd restarts it after about 10 seconds
+  (`ThrottleInterval`), and during a reinstall it is down briefly. A process of
+  your user that binds the port in that gap would get the tunnel's traffic.
+  `--check-daemons` detects it; still check that the request id on the page
+  matches the agent's deny message. A Unix socket in a directory only
+  `_eosguard` can write would close this gap (cloudflared can forward to one).
+- **Tunnel credentials in your home.** `~/.cloudflared/<tunnel-id>.json` lets
+  anyone run a connector for the approval tunnel, and `cert.pem` lets them
+  re-route the host name. Either way an agent could serve a look-alike page on
+  the real origin. After the install, move both off this account (the daemon
+  has its own copy). If an agent may already have read them, create a new
+  tunnel and reinstall.
+- **Tunnels the installer does not manage** (Tailscale Serve, a cloudflared you
+  run yourself) stay under your user's control, with the same look-alike risk.
+- **The cloudflared binary** is trusted as it was at install time. The installer
+  prints its SHA-256; compare it with the release you expect.
+- **Replay within the expiry window.** The used-nonce ledger (`used/`) is still
+  written by your user. An agent that deletes a used marker can run the same
+  approved call a second time before it expires (`ttl_seconds`, 3 minutes by
+  default). The broker example keeps its ledger root-only.
+- **Pending requests are yours.** An agent can delete or hide `pending/` entries
+  (denial of service only; a changed entry fails the `action_id` check).
+- **Sign counter** lives in `used/` too, and synced passkeys report 0, so
   cloned-authenticator detection is weak.
 - **Synced passkeys** may also exist on the Mac. An agent with browser control
   can start a ceremony there, but finishing it still needs your Touch ID or
