@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+- Prod write guard v2 (`docs/PROD_WRITE_GUARD.md`): a harness-agnostic engine
+  (`configs/agents/prod-guard/`) with a Claude Code `PreToolUse` adapter and
+  `eos-prod-guard-approve`. AWS CLI global flags are parsed anywhere and
+  operations are classified by an explicit read-only allowlist (unknown means
+  write); aws-mcp `run_script` passes when a static scan finds only read-only
+  `call_boto3` calls; scripts and wrappers (`./x.sh`, `bash`, `sh -c`, `env`,
+  `xargs`, `python`, `make`, ...) are read and analyzed, so a profile passed
+  through a variable is caught, and an unresolvable profile counts as admin.
+  Approvals are bound to one call hash, single use, 10 minutes, and logged.
+  Settings live in an ignored `.prod-guard.local.json`; missing or invalid
+  config fails closed. Install is opt-in (`EOS_PROD_GUARD_CLAUDE_PROFILES`).
+- ADR 0008: phone approval for prod writes (design only).
+
 - Comms: a required tool returned by ToolSearch counts as connected, so a run
   that found it but did not call it is no longer `source_unavailable`.
 - Comms KB slice 2 (`docs/COMMS.md`): case files in the profile KB proposed by

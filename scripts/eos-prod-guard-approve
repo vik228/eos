@@ -1,0 +1,53 @@
+#!/usr/bin/env python3
+"""Approve one pending prod write, by the id the guard printed.
+
+Run it yourself, never through an agent. In Claude Code type
+`! eos-prod-guard-approve <id>` in the prompt; elsewhere run it in your own
+terminal. The approval covers only that exact call, once, for 10 minutes.
+
+  eos-prod-guard-approve <action-id>   approve one call
+  eos-prod-guard-approve --list        show pending calls
+"""
+import json
+import os
+import sys
+import time
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "configs" / "agents" / "prod-guard"))
+
+from guard_approval import TTL_SECONDS, approve, state_dir  # noqa: E402
+
+
+def describe(entry: dict) -> str:
+    tool_input = entry.get("tool_input") or {}
+    shown = tool_input.get("command") or tool_input.get("code") or json.dumps(tool_input, indent=2)
+    return f"tool:   {entry.get('tool_name')}\nreason: {entry.get('reason')}\ncall:\n{shown}"
+
+
+def main(argv: list) -> int:
+    state = state_dir(os.environ)
+    if argv[:1] == ["--list"]:
+        pending = sorted((state / "pending").glob("*.json"), key=lambda p: p.stat().st_mtime)
+        if not pending:
+            print("no pending prod writes")
+        for path in pending:
+            entry = json.loads(path.read_text(encoding="utf-8"))
+            print(f"== {entry.get('action_id')}\n{describe(entry)}\n")
+        return 0
+    if len(argv) != 1 or argv[0].startswith("-"):
+        print(__doc__.strip(), file=sys.stderr)
+        return 2
+    try:
+        entry = approve(state, argv[0])
+    except ValueError as exc:
+        print(f"not approved: {exc}", file=sys.stderr)
+        return 1
+    until = time.strftime("%H:%M:%S", time.localtime(time.time() + TTL_SECONDS))
+    print(f"Approved once, valid until {until}:\n{describe(entry)}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

@@ -5,12 +5,16 @@ ROOT="${EOS_ROOT:-$HOME/personal/eos}"
 fragment="$ROOT/configs/agents/claude/settings.fragment.json"
 hook="$ROOT/configs/agents/claude/hooks/eos-agent-hook"
 capture="$ROOT/scripts/eos-kb-capture"
-[[ -f "$fragment" && -x "$hook" && -x "$capture" ]] || { echo "Claude settings sources are missing" >&2; exit 1; }
+prod_guard="$ROOT/configs/agents/claude/hooks/eos-prod-guard"
+[[ -f "$fragment" && -x "$hook" && -x "$capture" && -x "$prod_guard" ]] || { echo "Claude settings sources are missing" >&2; exit 1; }
+# Opt-in: space-separated Claude profile dirs without the dot, for example "claude-work".
+prod_guard_profiles="${EOS_PROD_GUARD_CLAUDE_PROFILES:-}"
 
 merge_one() {
   local target="$1"
   mkdir -p "$(dirname "$target")"
-  EOS_HOOK="$hook" EOS_PERSONAL_KB_CAPTURE="$capture" python3 - "$target" "$fragment" <<'PY'
+  EOS_HOOK="$hook" EOS_PERSONAL_KB_CAPTURE="$capture" EOS_PROD_GUARD="$prod_guard" \
+    EOS_PROD_GUARD_PROFILES="$prod_guard_profiles" python3 - "$target" "$fragment" <<'PY'
 import json, os, pathlib, sys
 target, fragment = map(pathlib.Path, sys.argv[1:])
 try:
@@ -19,6 +23,16 @@ except (OSError, json.JSONDecodeError) as exc:
     raise SystemExit(f"invalid Claude settings {target}: {exc}")
 frag = json.loads(fragment.read_text())
 data.setdefault("attribution", {}).update(frag["attribution"])
+guard_cmd = os.environ["EOS_PROD_GUARD"]
+guard_entry = {
+    "matcher": "Bash|Read|Write|Edit|MultiEdit|NotebookEdit|Grep|Glob|mcp__.*",
+    "hooks": [{"type": "command", "command": guard_cmd, "timeout": 15, "statusMessage": "Prod write guard"}],
+}
+pre = [e for e in data.setdefault("hooks", {}).get("PreToolUse", [])
+       if not any(h.get("command") == guard_cmd for h in e.get("hooks", []))]
+if target.parent.name.lstrip(".") in os.environ["EOS_PROD_GUARD_PROFILES"].split():
+    pre.insert(0, guard_entry)
+data["hooks"]["PreToolUse"] = pre
 hooks = data.setdefault("hooks", {})
 for event in ("PreCompact", "SessionEnd"):
     cleaned = []

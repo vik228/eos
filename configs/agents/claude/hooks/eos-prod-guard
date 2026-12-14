@@ -1,0 +1,56 @@
+#!/usr/bin/env python3
+"""Claude Code PreToolUse adapter for the EOS prod write guard.
+
+The engine (configs/agents/prod-guard) decides; this file only maps the result:
+allow            -> exit 0 with no output (normal permission rules still apply)
+approved once    -> exit 0 with a systemMessage noting the approval was used
+deny             -> permissionDecision deny; approvable calls include the exact
+                    approve command for the user
+Any error inside the guard denies the call (fail closed).
+"""
+import json
+import os
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[4]
+sys.path.insert(0, str(ROOT / "configs" / "agents" / "prod-guard"))
+APPROVE = ROOT / "scripts" / "eos-prod-guard-approve"
+
+
+def emit_deny(reason: str) -> None:
+    print(json.dumps({"hookSpecificOutput": {
+        "hookEventName": "PreToolUse",
+        "permissionDecision": "deny",
+        "permissionDecisionReason": reason,
+    }}))
+
+
+def main() -> None:
+    try:
+        from guard_config import config_path, load_config
+        from guard_engine import gate, make_context
+
+        data = json.load(sys.stdin)
+        cfg = load_config(config_path(os.environ))
+        decision = gate(data.get("tool_name", ""), data.get("tool_input") or {}, cfg,
+                        make_context(data.get("cwd")))
+    except Exception as exc:  # fail closed on any guard error
+        emit_deny(f"PROD WRITE GUARD: guard error ({type(exc).__name__}: {exc}); failing closed")
+        return
+    if decision.kind == "allow":
+        if decision.reason.startswith("approved:"):
+            print(json.dumps({"systemMessage": f"Prod write guard: one-shot approval used for {decision.reason[10:]}"}))
+        return
+    if not decision.action_id:
+        emit_deny(f"PROD WRITE GUARD: {decision.reason}. This is never approvable from an agent.")
+        return
+    emit_deny(
+        f"PROD WRITE GUARD: {decision.reason}. Default is DENY. Tell the user exactly what this "
+        f"changes, the risks, and whether it is reversible. Only the user may approve this exact "
+        f"call (single use, 10 minutes) by typing `! {APPROVE} {decision.action_id}` in the "
+        f"prompt. Never run the approve command or touch the approval state yourself.")
+
+
+if __name__ == "__main__":
+    main()

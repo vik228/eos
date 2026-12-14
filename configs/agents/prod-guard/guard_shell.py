@@ -1,0 +1,592 @@
+"""Shell command analysis for the prod write guard.
+
+`ShellAnalyzer.analyze` returns None when a command line is safe and a reason
+string when it needs approval. It understands command separators, command
+substitution, env assignments, prefix wrappers (env, sudo, xargs, timeout) and
+reads local script files, so a profile or write hidden behind a variable or a
+script is still found.
+"""
+from __future__ import annotations
+
+import os
+import re
+import shlex
+import shutil
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Callable, Mapping, Optional
+
+from guard_aws import parse_aws
+from guard_config import GuardConfig
+
+PUNCT = "();<>|&\n"
+ASSIGN_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)=(.*)$", re.S)
+VAR_RE = re.compile(r"^\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?$")
+SHELL_KEYWORDS = {"do", "then", "else", "elif", "if", "while", "until", "!", "{", "}", "time"}
+SHELLS = {"bash", "sh", "zsh", "dash", "ksh", "fish"}
+INTERPRETER_RE = re.compile(
+    r"^(python[0-9.]*|pypy[0-9.]*|node|nodejs|ruby|perl|php|deno|bun|tsx|ts-node|osascript|Rscript)$")
+SIMPLE_PREFIXES = {"command", "builtin", "exec", "nohup", "time", "nice", "ionice", "stdbuf",
+                   "caffeinate", "unbuffer", "chronic", "setsid"}
+PREFIX_VALUE_FLAGS = {"nice": {"-n"}, "exec": {"-a"}, "ionice": {"-c", "-n"}, "stdbuf": {"-i", "-o", "-e"}}
+RUNNERS = {"make", "gmake", "just", "npm", "npx", "yarn", "pnpm", "uv", "uvx", "poetry", "pipx",
+           "task", "invoke", "rake", "bundle", "pdm", "hatch", "tox", "nox", "parallel"}
+RUNNER_FILES = {
+    "make": ("GNUmakefile", "makefile", "Makefile"), "gmake": ("GNUmakefile", "makefile", "Makefile"),
+    "just": ("justfile", "Justfile", ".justfile"), "npm": ("package.json",), "yarn": ("package.json",),
+    "pnpm": ("package.json",), "task": ("Taskfile.yml", "Taskfile.yaml"), "rake": ("Rakefile",),
+    "invoke": ("tasks.py",), "nox": ("noxfile.py",), "tox": ("tox.ini",),
+}
+RUN_SUBCOMMAND_RUNNERS = {"uv", "poetry", "pdm", "hatch", "pipx", "bundle"}
+GUARDED_WORDS = re.compile(r"\b(aws|kubectl|terraform|tofu|terragrunt|helm|argocd|psql|clickhouse)\b")
+
+KUBECTL_WRITE = {"apply", "create", "delete", "replace", "patch", "edit", "scale", "set", "label",
+                 "annotate", "taint", "drain", "cordon", "uncordon", "exec", "cp", "port-forward",
+                 "run", "expose", "autoscale", "debug", "attach", "rollout"}
+KUBECTL_ROLLOUT_READ = {"status", "history"}
+KUBECTL_VALUE_FLAGS = {"-n", "--namespace", "--context", "--kubeconfig", "--cluster", "--user", "-s",
+                       "--server", "--token", "--as", "--as-group", "--request-timeout", "-l",
+                       "--selector", "-o", "--output", "-f", "--filename", "-c", "--container"}
+TF_WRITE = {"apply", "destroy", "import", "taint", "untaint", "force-unlock"}
+TF_STATE_WRITE = {"rm", "mv", "push", "replace-provider"}
+HELM_WRITE = {"install", "upgrade", "uninstall", "delete", "rollback"}
+HELM_VALUE_FLAGS = {"--kube-context", "-n", "--namespace", "--kubeconfig", "--kube-token", "--kube-apiserver"}
+ARGO_APP_WRITE = {"sync", "delete", "set", "rollback", "terminate-op", "patch", "create", "edit", "actions"}
+ARGO_OTHER_WRITE = {"add", "rm", "delete", "create", "set", "update"}
+ARGO_VALUE_FLAGS = {"--server", "--auth-token", "--config", "--grpc-web-root-path", "--port-forward-namespace"}
+SQL_WRITE = re.compile(
+    r"\b(insert|alter|create|drop|truncate|rename|optimize|grant|revoke|kill|delete|update|"
+    r"exchange|attach|detach|system\s+(?!tables|columns|parts))\b", re.I)
+SQL_FILE_FLAGS = {"-f", "--file", "--queries-file"}
+
+CLOUD_TOOL_RE = re.compile(
+    r"\b(aws|boto3|botocore|call_boto3|kubectl|terraform|tofu|helm|argocd|gcloud|gsutil|az)\b")
+WRITE_WORD_RE = re.compile(
+    r"(\b(delete|put|create|update|terminate|remove|modify|attach|detach|reboot|stop|start|run|"
+    r"invoke|restore|replace|apply|destroy|uninstall|upgrade|install|rollback|patch|scale|drain|"
+    r"cordon|execute|send|publish|copy|upload|deregister|register|revoke|authorize|import|reset|"
+    r"disable|enable)[-_][a-z0-9])"
+    r"|(\b(Delete|Put|Create|Update|Terminate|Remove|Modify|Attach|Detach|Reboot|Stop|Start|Run|"
+    r"Invoke|Restore|Replace|Execute|Send|Publish|Copy|Upload|Deregister|Register|Revoke|"
+    r"Authorize|Import|Reset|Disable|Enable)[A-Z])"
+    r"|(\bs3\s+(rm|mv|rb|mb|cp|sync)\b)"
+    r"|(\bkubectl\s+(apply|create|delete|replace|patch|edit|scale|set|exec|drain|rollout)\b)"
+    r"|(\b(terraform|tofu)\s+(apply|destroy|import)\b)"
+    r"|(\bhelm\s+(install|upgrade|uninstall|delete|rollback)\b)"
+    r"|(\.(delete|put|upload|create|update)\w*\()")
+UNRESOLVED_PROFILE_RE = re.compile(r"--profile[=\s]+[\"']?\$|profile_name\s*=\s*(?![\"'\s])")
+MAX_SCRIPT_BYTES = 1_000_000
+
+
+@dataclass
+class ShellContext:
+    cwd: Path
+    env: Mapping[str, str]
+    home: Path
+    kube_context: Callable[[], Optional[str]] = lambda: None
+    max_depth: int = 4
+    _kube_cache: dict = field(default_factory=dict)
+
+    def current_kube_context(self) -> Optional[str]:
+        if "value" not in self._kube_cache:
+            self._kube_cache["value"] = self.kube_context()
+        return self._kube_cache["value"]
+
+
+def mention_scan(text: str, cfg: GuardConfig) -> Optional[str]:
+    """Strict scan used for opaque wrappers and script files."""
+    for profile in sorted(cfg.admin_aws_profiles):
+        if re.search(r"(?<![\w-])" + re.escape(profile) + r"(?![\w-])", text):
+            return f"mentions the admin AWS profile {profile}"
+    if re.search(r"\bAWS_(DEFAULT_)?PROFILE\b", text):
+        return "sets or reads AWS_PROFILE"
+    if UNRESOLVED_PROFILE_RE.search(text):
+        return "selects an AWS profile from a variable"
+    if cfg.has_prod_marker(text):
+        return "mentions a configured production marker"
+    cloud = CLOUD_TOOL_RE.search(text)
+    if cloud and cfg.strict:
+        return f"mentions {cloud.group(1)} while the guard config is unavailable"
+    if cloud:
+        write = WRITE_WORD_RE.search(text)
+        if write:
+            return f"mentions {cloud.group(1)} with a write-style operation ({write.group(0).strip()})"
+    return None
+
+
+def tokenize(text: str) -> list:
+    lexer = shlex.shlex(text, posix=True, punctuation_chars=PUNCT)
+    lexer.whitespace = " \t\r"
+    lexer.whitespace_split = True
+    lexer.commenters = ""
+    return list(lexer)
+
+
+def substitutions(text: str) -> list:
+    """Inner text of $(...), <(...), >(...) and backtick substitutions."""
+    found = []
+    i = 0
+    while i < len(text) - 1:
+        if text[i] in "$<>" and text[i + 1] == "(":
+            depth, j = 1, i + 2
+            while j < len(text) and depth:
+                depth += {"(": 1, ")": -1}.get(text[j], 0)
+                j += 1
+            found.append(text[i + 2:j - 1] if not depth else text[i + 2:])
+            i = i + 2
+            continue
+        i += 1
+    ticks = text.split("`")
+    found.extend(ticks[k] for k in range(1, len(ticks), 2))
+    return [s for s in found if s.strip()]
+
+
+def _is_punct(token: str) -> bool:
+    return bool(token) and all(c in PUNCT for c in token)
+
+
+def _is_redirect(token: str) -> bool:
+    return set(token) <= set("<>&") and ("<" in token or ">" in token)
+
+
+def segments(tokens: list) -> list:
+    """Split tokens into simple commands. Returns (argv, stdin_file) pairs."""
+    out, argv, stdin_file = [], [], None
+    i = 0
+    while i < len(tokens):
+        token = tokens[i]
+        if _is_punct(token) and _is_redirect(token):
+            target = tokens[i + 1] if i + 1 < len(tokens) else None
+            if token == "<" and target:
+                stdin_file = target
+            if argv and argv[-1].isdigit():
+                argv.pop()
+            i += 2
+            continue
+        if _is_punct(token):
+            if argv:
+                out.append((argv, stdin_file))
+            argv, stdin_file = [], None
+            i += 1
+            continue
+        argv.append(token)
+        i += 1
+    if argv:
+        out.append((argv, stdin_file))
+    return out
+
+
+def _flag_value(args: list, names: set) -> tuple:
+    """Return (present, value) for the last occurrence of any flag in names."""
+    present, value = False, None
+    for i, arg in enumerate(args):
+        if arg in names:
+            present, value = True, args[i + 1] if i + 1 < len(args) else None
+        elif "=" in arg and arg.split("=", 1)[0] in names:
+            present, value = True, arg.split("=", 1)[1]
+    return present, value
+
+
+def _positionals(args: list, value_flags: set) -> list:
+    out, skip = [], False
+    for arg in args:
+        if skip:
+            skip = False
+            continue
+        if arg in value_flags:
+            skip = True
+            continue
+        if arg.startswith("-"):
+            continue
+        out.append(arg)
+    return out
+
+
+class ShellAnalyzer:
+    def __init__(self, cfg: GuardConfig, ctx: ShellContext, depth: int = 0,
+                 variables: Optional[dict] = None, root_text: str = ""):
+        self.cfg, self.ctx, self.depth = cfg, ctx, depth
+        self.vars = dict(variables or {})
+        self.root_text = root_text
+
+    def child(self, variables: dict) -> "ShellAnalyzer":
+        return ShellAnalyzer(self.cfg, self.ctx, self.depth + 1, variables, self.root_text)
+
+    # ---- entry -------------------------------------------------------------
+    def analyze(self, text: str) -> Optional[str]:
+        if self.depth > self.ctx.max_depth:
+            return "command nesting is too deep to analyze"
+        text = text.replace("\\\n", " ")
+        if not self.root_text:
+            self.root_text = text
+        for inner in substitutions(text):
+            reason = self.child(self.vars).analyze(inner)
+            if reason:
+                return reason
+        try:
+            tokens = tokenize(text)
+        except ValueError:
+            if GUARDED_WORDS.search(text) or mention_scan(text, self.cfg):
+                return "could not parse a command that mentions a guarded tool or profile"
+            return None
+        for argv, stdin_file in segments(tokens):
+            reason = self.segment(argv, stdin_file)
+            if reason:
+                return reason
+        return None
+
+    # ---- helpers -----------------------------------------------------------
+    def resolve(self, value: Optional[str], env: dict) -> Optional[str]:
+        """Resolve a literal or $VAR value. None means unresolvable."""
+        if value is None:
+            return None
+        for _ in range(3):
+            match = VAR_RE.match(value)
+            if not match:
+                break
+            name = match.group(1)
+            value = env.get(name, self.ctx.env.get(name))
+            if value is None:
+                return None
+        if "$" in value or "`" in value:
+            return None
+        return value
+
+    def effective_profile(self, raw: object, env: dict) -> Optional[str]:
+        if isinstance(raw, str):
+            return self.resolve(raw, env)
+        for name in ("AWS_PROFILE", "AWS_DEFAULT_PROFILE"):
+            if name in env:
+                return self.resolve(env[name], env)
+            if self.ctx.env.get(name):
+                return self.ctx.env[name]
+        return "default"
+
+    def profile_reason(self, argv: list, assigns: dict, env: dict) -> Optional[str]:
+        """Admin or unresolvable profile selected for a non-aws command."""
+        candidates = [assigns[k] for k in ("AWS_PROFILE", "AWS_DEFAULT_PROFILE") if k in assigns]
+        present, value = _flag_value(argv, {"--profile"})
+        if present:
+            candidates.append(value)
+        for raw in candidates:
+            profile = self.resolve(raw, env)
+            if profile is None or self.cfg.strict or profile in self.cfg.admin_aws_profiles:
+                return f"selects {'an unresolvable' if profile is None else 'the admin'} AWS profile"
+        return None
+
+    def wrapper_reason(self, assigns: dict, argv: list) -> Optional[str]:
+        text = " ".join([f"{k}={v}" for k, v in assigns.items()] + argv + [self.root_text])
+        reason = mention_scan(text, self.cfg)
+        return f"wrapper command {reason}" if reason else None
+
+    def read_file(self, raw: Optional[str], env: dict) -> tuple:
+        if not raw:
+            return None, None
+        resolved = self.resolve(raw, env) if "$" in raw else raw
+        if resolved is None:
+            return None, None
+        path = Path(os.path.expanduser(resolved))
+        if not path.is_absolute():
+            path = self.ctx.cwd / path
+        try:
+            if not path.is_file() or path.stat().st_size > MAX_SCRIPT_BYTES:
+                return path, None
+            data = path.read_bytes()
+        except OSError:
+            return path, None
+        if b"\0" in data[:8192]:
+            return path, None
+        return path, data.decode("utf-8", errors="replace")
+
+    # ---- segments ----------------------------------------------------------
+    def segment(self, argv: list, stdin_file: Optional[str]) -> Optional[str]:
+        argv = [a for a in argv if a != "$"]
+        while argv and argv[0] in SHELL_KEYWORDS:
+            argv = argv[1:]
+        assigns = {}
+        while argv and ASSIGN_RE.match(argv[0]):
+            key, value = ASSIGN_RE.match(argv[0]).groups()
+            assigns[key] = value
+            argv = argv[1:]
+        if argv and os.path.basename(argv[0]) in ("export", "declare", "typeset", "local", "readonly"):
+            for arg in argv[1:]:
+                match = ASSIGN_RE.match(arg)
+                if match:
+                    assigns[match.group(1)] = match.group(2)
+            argv = []
+        if argv and os.path.basename(argv[0]) == "unset":
+            for name in argv[1:]:
+                self.vars.pop(name, None)
+            return None
+        if not argv:
+            self.vars.update(assigns)
+            return self.profile_reason([], assigns, self.vars)
+        env = {**self.vars, **assigns}
+        return self.command(argv, env, assigns, stdin_file, wrapped=False)
+
+    def command(self, argv: list, env: dict, assigns: dict, stdin_file: Optional[str],
+                wrapped: bool) -> Optional[str]:
+        if not argv:
+            return None
+        prog = os.path.basename(argv[0])
+        args = argv[1:]
+        if prog in self.cfg.readonly_commands:
+            return None
+        if INTERPRETER_RE.match(prog) and args and os.path.basename(args[0]) in self.cfg.readonly_commands:
+            return None
+
+        if prog == "env":
+            return self.env_wrapper(args, env, assigns, stdin_file)
+        if prog in ("sudo", "doas"):
+            rest = self.skip_flags(args, {"-u", "-g", "-C", "-D", "-h", "-p", "-r", "-t", "-U"})
+            inner = {}
+            while rest and ASSIGN_RE.match(rest[0]):
+                key, value = ASSIGN_RE.match(rest[0]).groups()
+                inner[key] = value
+                rest = rest[1:]
+            return self.command(rest, {**env, **inner}, {**assigns, **inner}, stdin_file, wrapped=True)
+        if prog in SIMPLE_PREFIXES:
+            rest = self.skip_flags(args, PREFIX_VALUE_FLAGS.get(prog, set()))
+            return self.command(rest, env, assigns, stdin_file, wrapped)
+        if prog == "timeout":
+            rest = self.skip_flags(args, {"-s", "--signal", "-k", "--kill-after"})
+            return self.command(rest[1:], env, assigns, stdin_file, wrapped)
+        if prog == "xargs":
+            rest = self.skip_flags(args, {"-I", "-n", "-P", "-L", "-d", "-s", "-E", "-a"})
+            return self.command(rest, env, assigns, None, wrapped=True) if rest else None
+        if prog == "watch":
+            rest = self.skip_flags(args, {"-n", "--interval"})
+            return self.child(env).analyze(" ".join(rest)) or self.wrapper_reason(assigns, argv)
+        if prog == "eval":
+            return self.child(env).analyze(" ".join(args)) or self.wrapper_reason(assigns, argv)
+
+        if prog == "aws":
+            return self.aws(args, env)
+        if INTERPRETER_RE.match(prog) and args[:2] == ["-m", "awscli"]:
+            return self.aws(args[2:], env)
+        if prog == "kubectl":
+            return self.kubectl(args, env, assigns)
+        if prog in ("terraform", "tofu", "terragrunt"):
+            return self.terraform(prog, args)
+        if prog == "helm":
+            pos = _positionals(args, HELM_VALUE_FLAGS)
+            return f"helm {pos[0]} changes a release" if pos and pos[0] in HELM_WRITE else None
+        if prog == "argocd":
+            return self.argocd(args)
+        if prog in ("psql", "clickhouse", "clickhouse-client"):
+            return self.sql(prog, args, env, assigns)
+        if prog in SHELLS:
+            return self.shell(args, env, assigns, stdin_file, argv)
+        if prog in ("source", "."):
+            return self.script(args[0] if args else None, env, assigns, argv, "shell")
+        if INTERPRETER_RE.match(prog):
+            return self.interpreter(args, env, assigns, stdin_file, argv)
+        if prog in RUNNERS:
+            return self.runner(prog, args, env, assigns, argv)
+        if "/" in argv[0]:
+            return self.script(argv[0], env, assigns, argv, None)
+        found = shutil.which(argv[0], path=self.ctx.env.get("PATH"))
+        if found and self.is_user_script(Path(found)):
+            return self.script(found, env, assigns, argv, None)
+        if wrapped:
+            reason = self.wrapper_reason(assigns, argv)
+            if reason:
+                return reason
+        return self.profile_reason(argv, assigns, env)
+
+    @staticmethod
+    def skip_flags(args: list, value_flags: set) -> list:
+        i = 0
+        while i < len(args) and args[i].startswith("-") and args[i] != "-":
+            if args[i] == "--":
+                return args[i + 1:]
+            i += 2 if args[i] in value_flags else 1
+        return args[i:]
+
+    def is_user_script(self, path: Path) -> bool:
+        try:
+            resolved = path.resolve()
+            if self.ctx.home not in resolved.parents:
+                return False
+            with open(resolved, "rb") as handle:
+                return handle.read(2) == b"#!"
+        except OSError:
+            return False
+
+    def env_wrapper(self, args: list, env: dict, assigns: dict, stdin_file) -> Optional[str]:
+        env, assigns = dict(env), dict(assigns)
+        i = 0
+        while i < len(args):
+            arg = args[i]
+            if arg in ("-u", "--unset", "-C", "--chdir"):
+                i += 2
+                continue
+            if arg in ("-S", "--split-string") and i + 1 < len(args):
+                return self.child(env).analyze(" ".join(args[i + 1:])) or self.wrapper_reason(assigns, args)
+            if arg.startswith("-"):
+                i += 1
+                continue
+            match = ASSIGN_RE.match(arg)
+            if match:
+                env[match.group(1)] = assigns[match.group(1)] = match.group(2)
+                i += 1
+                continue
+            break
+        rest = args[i:]
+        if not rest:
+            return self.profile_reason([], assigns, env)
+        return self.command(rest, env, assigns, stdin_file, wrapped=True)
+
+    # ---- tools -------------------------------------------------------------
+    def aws(self, args: list, env: dict) -> Optional[str]:
+        call = parse_aws(args)
+        if call.kind == "local":
+            return None
+        profile = self.effective_profile(call.profile, env)
+        label = "an unresolvable profile variable" if profile is None else f"profile {profile}"
+        if call.kind == "read":
+            if self.cfg.profile_is_admin(profile):
+                return f"aws {call.desc} uses admin or unlisted {label}"
+            return None
+        if call.kind == "unknown":
+            return f"aws command could not be classified ({call.desc}); treated as a write"
+        return f"aws {call.desc} is a write operation ({label})"
+
+    def kubectl(self, args: list, env: dict, assigns: dict) -> Optional[str]:
+        pos = _positionals(args, KUBECTL_VALUE_FLAGS)
+        if not pos or pos[0] == "config" or pos[0] not in KUBECTL_WRITE:
+            return None
+        if pos[0] == "rollout" and len(pos) > 1 and pos[1] in KUBECTL_ROLLOUT_READ:
+            return None
+        if self.kube_is_prod(args, env, assigns):
+            return f"kubectl {pos[0]} on a production or unknown cluster"
+        return None
+
+    def kube_is_prod(self, args: list, env: dict, assigns: dict) -> bool:
+        if self.cfg.strict or self.cfg.has_prod_marker(" ".join(args)):
+            return True
+        has_context, context = _flag_value(args, {"--context"})
+        if has_context:
+            return self.cfg.kube_context_is_prod(self.resolve(context, env))
+        has_kubeconfig, _ = _flag_value(args, {"--kubeconfig"})
+        if has_kubeconfig or "KUBECONFIG" in assigns or "KUBECONFIG" in self.vars:
+            return True
+        return self.cfg.kube_context_is_prod(self.ctx.current_kube_context())
+
+    def terraform(self, prog: str, args: list) -> Optional[str]:
+        pos = [a for a in args if not a.startswith("-")]
+        if not pos:
+            return None
+        verb, sub = pos[0], pos[1] if len(pos) > 1 else None
+        if verb in TF_WRITE or (verb == "state" and sub in TF_STATE_WRITE) or (
+                verb == "workspace" and sub == "delete"):
+            return f"{prog} {verb} changes infrastructure state"
+        return None
+
+    def argocd(self, args: list) -> Optional[str]:
+        pos = _positionals(args, ARGO_VALUE_FLAGS)
+        if len(pos) >= 2 and ((pos[0] == "app" and pos[1] in ARGO_APP_WRITE) or (
+                pos[0] in ("cluster", "proj", "repo", "account") and pos[1] in ARGO_OTHER_WRITE)):
+            return f"argocd {pos[0]} {pos[1]} changes a deployment"
+        return None
+
+    def sql(self, prog: str, args: list, env: dict, assigns: dict) -> Optional[str]:
+        text = " ".join(args + [f"{k}={v}" for k, v in assigns.items()])
+        for i, arg in enumerate(args):
+            if arg in SQL_FILE_FLAGS and i + 1 < len(args):
+                _, content = self.read_file(args[i + 1], env)
+                text += "\n" + (content or "UPDATE unreadable-file")
+        prod = self.cfg.strict or self.cfg.has_prod_marker(text) or any(
+            self.cfg.has_prod_marker(str(v)) for v in env.values())
+        if prod and SQL_WRITE.search(text):
+            return f"{prog} write or DDL against production"
+        return None
+
+    # ---- opaque programs ---------------------------------------------------
+    def shell(self, args, env, assigns, stdin_file, argv) -> Optional[str]:
+        i = 0
+        while i < len(args):
+            arg = args[i]
+            if arg == "-c" or (arg.startswith("-") and not arg.startswith("--") and "c" in arg[1:]):
+                inline = args[i + 1] if i + 1 < len(args) else ""
+                return (self.child(env).analyze(inline)
+                        or self.wrapper_reason(assigns, argv))
+            if arg in ("-o", "+o", "--rcfile", "--init-file"):
+                i += 2
+                continue
+            if arg.startswith(("-", "+")):
+                i += 1
+                continue
+            return self.script(arg, env, assigns, argv, "shell")
+        if stdin_file:
+            return self.script(stdin_file, env, assigns, argv, "shell")
+        return self.wrapper_reason(assigns, argv)
+
+    def interpreter(self, args, env, assigns, stdin_file, argv) -> Optional[str]:
+        i = 0
+        while i < len(args):
+            arg = args[i]
+            if arg in ("-c", "-e", "-E", "--eval", "-p", "--print"):
+                code = args[i + 1] if i + 1 < len(args) else ""
+                reason = mention_scan(code, self.cfg)
+                return f"inline script {reason}" if reason else self.wrapper_reason(assigns, argv)
+            if arg == "-m":
+                return self.wrapper_reason(assigns, argv)
+            if arg in ("-W", "-X", "-r", "--require", "-I"):
+                i += 2
+                continue
+            if arg.startswith("-"):
+                i += 1
+                continue
+            return self.script(arg, env, assigns, argv, "other")
+        if stdin_file:
+            return self.script(stdin_file, env, assigns, argv, "other")
+        return self.wrapper_reason(assigns, argv)
+
+    def runner(self, prog, args, env, assigns, argv) -> Optional[str]:
+        reason = self.wrapper_reason(assigns, argv)
+        if reason:
+            return reason
+        if prog in RUN_SUBCOMMAND_RUNNERS and args[:1] in (["run"], ["exec"]):
+            rest = self.skip_flags(args[1:], {"--with", "--python", "-p"})
+            if rest and rest[0].endswith(".py"):
+                return self.script(rest[0], env, assigns, argv, "other")
+            return self.command(rest, env, assigns, None, wrapped=True)
+        files = list(RUNNER_FILES.get(prog, ()))
+        if prog in ("make", "gmake"):
+            has_dir, directory = _flag_value(args, {"-C", "--directory"})
+            has_file, makefile = _flag_value(args, {"-f", "--file", "--makefile"})
+            base = directory if has_dir and directory else "."
+            files = [makefile] if has_file and makefile else [os.path.join(base, f) for f in files]
+        for name in files:
+            path, content = self.read_file(name, env)
+            if content is not None:
+                reason = mention_scan(content, self.cfg)
+                if reason:
+                    return f"{prog} file {path.name} {reason}"
+        return None
+
+    def script(self, raw, env, assigns, argv, kind) -> Optional[str]:
+        reason = self.wrapper_reason(assigns, argv)
+        if reason:
+            return reason
+        path, content = self.read_file(raw, env)
+        if content is None:
+            return None
+        if path is not None and path.name in self.cfg.readonly_commands:
+            return None
+        if kind == "shell" or (kind is None and self.looks_like_shell(path, content)):
+            reason = self.child(env).analyze(content)
+            if reason:
+                return f"script {path.name}: {reason}"
+        reason = mention_scan(content, self.cfg)
+        return f"script {path.name} {reason}" if reason else None
+
+    @staticmethod
+    def looks_like_shell(path: Path, content: str) -> bool:
+        if path.suffix in (".sh", ".bash", ".zsh"):
+            return True
+        first = content.split("\n", 1)[0]
+        if first.startswith("#!"):
+            return bool(re.search(r"\b(ba|z|da|k)?sh\b", first))
+        return path.suffix == ""
