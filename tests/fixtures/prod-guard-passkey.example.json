@@ -1,0 +1,11 @@
+{
+  "alg": -7,
+  "created_at": 0,
+  "credential_id": "mxd7q8VlueKFaqOgx69UjA",
+  "fingerprint": "cde3:12cf:6508:c0c5:f56f:2e78:484b:409c",
+  "origin": "https://approve.example.test",
+  "rp_id": "approve.example.test",
+  "version": 1,
+  "x": "SIcAJimXj2RUwM-t-sBV8yrhsF2NsPE56h42e35io84",
+  "y": "GdHVMFjH4277PAEj6s2Fh_fT4dGn709OhZHrWpDGYb4"
+}

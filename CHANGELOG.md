@@ -2,6 +2,29 @@
 
 ## Unreleased
 
+- Prod write guard v2 (`docs/PROD_WRITE_GUARD.md`): a harness-agnostic engine
+  (`configs/agents/prod-guard/`) with a Claude Code `PreToolUse` adapter. AWS
+  CLI global flags are parsed anywhere and operations are classified by an
+  explicit read-only allowlist (unknown means write); credential minting
+  (`configure export-credentials`, `sts get-session-token`, `assume-role*`, ...)
+  needs approval on admin or unlisted profiles; aws-mcp `run_script` passes when
+  a static scan finds only read-only `call_boto3` calls; scripts and wrappers
+  are read and analyzed, and obfuscated code near a cloud or prod marker needs
+  approval. Approvals are phone passkey (WebAuthn) signatures over a challenge
+  bound to the exact call, verified by public key only (stdlib P-256), single
+  use, and logged; `eos-prod-guard-server` serves the approval and one-time
+  registration pages on loopback, with an optional ntfy or Slack link
+  notification. The guard runs only from a root-owned, manifest-checked copy
+  made by `sudo scripts/eos-prod-guard-install` and fails closed otherwise.
+  Settings live in an ignored `.prod-guard.local.json`; missing or invalid
+  config fails closed. The installer registers the hook in Claude Code managed
+  settings (a root-owned `managed-settings.d` drop-in, backed up and removed by
+  `--uninstall`), so an agent cannot remove it through `settings.json`;
+  rendering into user settings (`EOS_PROD_GUARD_CLAUDE_PROFILES`) is a fallback.
+  Approvals expire after 180 seconds by default.
+- ADR 0008: phone passkey approval for prod writes, root-owned install, and an
+  example passkey-gated AWS `credential_process` broker as the hard boundary.
+
 - Comms: a required tool returned by ToolSearch counts as connected, so a run
   that found it but did not call it is no longer `source_unavailable`.
 - Comms KB slice 2 (`docs/COMMS.md`): case files in the profile KB proposed by

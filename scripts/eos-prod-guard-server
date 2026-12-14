@@ -1,0 +1,20 @@
+#!/usr/bin/python3 -I
+"""Phone approval server for the EOS prod write guard. Run it yourself, never through an agent.
+
+  eos-prod-guard-server register   one-time phone passkey registration (from the checkout)
+  eos-prod-guard-server serve      run the approval server (from the root-owned install)
+
+See docs/PROD_WRITE_GUARD.md.
+"""
+import sys
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+# Installed copies are flat; in the repo the engine lives under configs/.
+ENGINE = HERE if (HERE / "guard_engine.py").is_file() else HERE.parent / "configs" / "agents" / "prod-guard"
+sys.path.insert(0, str(ENGINE))
+
+from guard_server import main  # noqa: E402
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

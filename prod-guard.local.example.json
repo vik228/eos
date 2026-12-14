@@ -1,0 +1,25 @@
+{
+  "$comment": "Copy to .prod-guard.local.json (ignored by Git) and replace every placeholder. See docs/PROD_WRITE_GUARD.md.",
+  "version": 1,
+  "admin_aws_profiles": ["example-prod-admin"],
+  "readonly_aws_profiles": ["example-prod-readonly", "default"],
+  "unlisted_profiles_are_admin": true,
+  "prod_markers": ["123456789012", "example-prod-cluster", "db.prod.example.internal"],
+  "prod_kube_contexts": ["prod"],
+  "readonly_commands": ["example_readonly_query.py"],
+  "aws_mcp_servers": ["aws-mcp"],
+  "mcp_write_tools": [
+    {"prefix": "mcp__example-infra__", "write_pattern": "_(create|delete|update|deploy|apply|approve|rotate|rollback)"}
+  ],
+  "mcp_sql_tools": [
+    {"prefix": "mcp__example-warehouse__", "fields": ["query"]}
+  ],
+  "approval": {
+    "rp_id": "approve.example.com",
+    "origin": "https://approve.example.com",
+    "listen_host": "127.0.0.1",
+    "listen_port": 8765,
+    "ttl_seconds": 180,
+    "notifier": {"kind": "ntfy", "url": "https://ntfy.sh/replace-with-a-long-random-topic", "include_reason": false}
+  }
+}
