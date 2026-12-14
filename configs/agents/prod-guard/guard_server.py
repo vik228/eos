@@ -27,8 +27,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Optional
 
-from guard_approval import (challenge_for, find_request, log_event, short_id, state_dir, store_assertion,
-                            stored_sign_count, write_private)
+from guard_approval import (SERVER_LOG, action_id, challenge_for, find_request, log_event, short_id, state_dir,
+                            store_assertion, stored_sign_count, write_private)
 from guard_config import ENGINE_DIR, GuardConfig, config_path, is_installed, load_config, passkey_path
 from guard_webauthn import (Passkey, WebAuthnError, b64url_decode, b64url_encode, parse_passkey,
                             verify_assertion, verify_registration)
@@ -95,12 +95,22 @@ button{{font-size:1.1em;padding:.7em 1.4em}}.warn{{color:#a40000}}</style></head
 
 
 def describe_call(entry: dict) -> str:
+    """The whole stored call: the command or code first, then every other argument."""
     tool_input = entry.get("tool_input")
-    if isinstance(tool_input, dict) and isinstance(tool_input.get("command"), str):
-        return tool_input["command"]
-    if isinstance(tool_input, dict) and isinstance(tool_input.get("code"), str):
-        return tool_input["code"]
+    if isinstance(tool_input, dict):
+        for key in ("command", "code"):
+            if isinstance(tool_input.get(key), str):
+                rest = {k: v for k, v in tool_input.items() if k != key}
+                if not rest:
+                    return tool_input[key]
+                return (f"{tool_input[key]}\n\nOther arguments:\n"
+                        + json.dumps(rest, indent=2, ensure_ascii=False, sort_keys=True))
     return json.dumps(tool_input, indent=2, ensure_ascii=False, sort_keys=True)
+
+
+def signed_challenge(entry: dict) -> bytes:
+    """The challenge for the call as stored and shown, never for a stored action_id alone."""
+    return challenge_for(action_id(entry["tool_name"], entry.get("tool_input")), entry["nonce"], entry["expires_at"])
 
 
 class ApprovalServer(ThreadingHTTPServer):
@@ -157,7 +167,7 @@ class Handler(BaseHTTPRequestHandler):
         entry = find_request(srv.state, nonce)
         if entry is None or srv.passkey is None:
             return self.send_page(404, "No pending request", "<p>This request does not exist, expired, or was used.</p>")
-        challenge = challenge_for(entry["action_id"], nonce, entry["expires_at"])
+        challenge = signed_challenge(entry)
         left = max(0, int((entry["expires_at"] - time.time()) // 60))
         body = f"""<p class="warn">Approve only if you expect this exact call. It runs once.</p>
 <p><b>Tool:</b> {html.escape(entry['tool_name'])}<br><b>Why it needs approval:</b> {html.escape(str(entry.get('reason', '')))}<br>
@@ -218,13 +228,13 @@ passkey store, with Face ID, Touch ID or a PIN.</p>
         if entry is None or srv.passkey is None:
             return self.send_json(404, {"ok": False, "error": "no such request, or it expired"})
         assertion = {k: data.get(k) for k in ASSERTION_FIELDS}
-        challenge = challenge_for(entry["action_id"], nonce, entry["expires_at"])
+        challenge = signed_challenge(entry)
         try:
             verify_assertion(srv.passkey, assertion, challenge, stored_sign_count(srv.state / "used", srv.passkey))
         except WebAuthnError as exc:
-            log_event(srv.state, "phone_rejected", nonce=nonce, why=str(exc))
+            log_event(srv.state, "phone_rejected", log=SERVER_LOG, nonce=nonce, why=str(exc))
             return self.send_json(400, {"ok": False, "error": str(exc)})
-        store_assertion(srv.state, nonce, assertion)
+        store_assertion(srv.state, entry, assertion)
         self.send_json(200, {"ok": True, "message": "Approved once. Ask the agent to retry the identical call."})
 
     def register(self, reg: dict, data: dict) -> None:
@@ -268,9 +278,11 @@ def serve(args) -> int:
     except (OSError, ValueError, WebAuthnError) as exc:
         raise SystemExit(f"no usable registered passkey: {exc}")
     state = state_dir(os.environ)
+    if not (state / "pending").is_dir():
+        raise SystemExit(f"no approval state at {state}; install with the prod guard installer")
     server = ApprovalServer((cfg.approval.listen_host, cfg.approval.listen_port), cfg, passkey, state)
     print(f"approval server on http://{cfg.approval.listen_host}:{cfg.approval.listen_port} "
-          f"for {cfg.approval.origin}, passkey {passkey.fingerprint}, state {state}", flush=True)
+          f"for {cfg.approval.origin}, passkey {passkey.fingerprint}, state {state}, uid {os.geteuid()}", flush=True)
     try:
         server.serve_forever()
     except KeyboardInterrupt:

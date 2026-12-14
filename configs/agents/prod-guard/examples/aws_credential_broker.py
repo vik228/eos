@@ -150,7 +150,7 @@ def main(argv: list) -> int:
     except (OSError, ValueError, KeyError):
         pass
     user = pwd.getpwuid(uid)
-    state = state_dir({"HOME": user.pw_dir})
+    state = state_dir({})  # the shared system state dir of the install
     call = credential_call(profile, spec)
     io = lambda: as_user(uid, gid)  # noqa: E731
     if not try_approved(state, LEDGER, call, passkey, time.time(), io):

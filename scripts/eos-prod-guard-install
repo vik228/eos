@@ -4,7 +4,8 @@
 Run it yourself with sudo, after reviewing the guard source. Never run it through an agent.
 
   sudo eos-prod-guard-install [--prefix DIR] [--yes] [--allow-dirty] [--no-managed-settings]
-  sudo eos-prod-guard-install --uninstall [--prefix DIR]
+  sudo eos-prod-guard-install --check-daemons
+  sudo eos-prod-guard-install --uninstall [--prefix DIR] [--remove-service-account]
   eos-prod-guard-install --stage DIR          build the layout only (no root; used by tests)
   eos-prod-guard-install --print-hook-command [--prefix DIR]
   eos-prod-guard-install --print-hook-entry [--prefix DIR]
@@ -23,6 +24,13 @@ project and local hook, and `disableAllHooks` outside managed settings cannot tu
 them off, so an agent cannot remove the guard by editing settings.json. A file that
 already exists at that name is backed up to `<managed dir>/eos-prod-guard-backups/`
 and restored by --uninstall.
+
+On macOS it also runs the approval server, and the Cloudflare tunnel when
+`approval.tunnel` is set, as root-owned LaunchDaemons under a hidden service
+account (_eosguard), so an agent running as your user can neither edit nor stop
+them. The shared approval state moves to a root-owned system directory with a
+per-writer layout; see configs/agents/prod-guard/guard_service.py and
+docs/PROD_WRITE_GUARD.md.
 """
 import argparse
 import difflib
@@ -40,6 +48,11 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_PREFIX = Path("/usr/local/libexec/eos-prod-guard")
 ENGINE_SRC = ROOT / "configs" / "agents" / "prod-guard"
+sys.dont_write_bytecode = True  # never leave root-owned caches in the checkout
+sys.path.insert(0, str(ENGINE_SRC))
+import guard_service as svc  # noqa: E402
+from guard_approval import SYSTEM_STATE_DIR  # noqa: E402
+from guard_config import load_config  # noqa: E402
 HOOK_SRC = ROOT / "configs" / "agents" / "claude" / "hooks" / "eos-prod-guard"
 SERVER_SRC = ROOT / "scripts" / "eos-prod-guard-server"
 GUARD_PATHS = ["configs/agents/prod-guard", "configs/agents/claude/hooks/eos-prod-guard",
@@ -206,6 +219,214 @@ def stage(dest: Path, config: Path, passkey: Path, commit: str, owner_uid=None) 
     return manifest
 
 
+# ---- service account, shared state and LaunchDaemons ----------------------------
+DAEMONS = sys.platform == "darwin"
+MAX_BINARY = 512 * 1024 * 1024
+
+
+def check_root_parents(path: Path) -> None:
+    """Every existing ancestor must be root-owned and not group or world writable."""
+    for item in path.parents:
+        st = os.lstat(item)
+        if st.st_uid != 0 or (st.st_mode & 0o022 and not st.st_mode & 0o1000):
+            raise SystemExit(f"{item} must be root-owned and not group or world writable (for {path})")
+
+
+def apply_plan(entries) -> None:
+    """Create or fix each directory and file without following symlinks."""
+    for entry in entries:
+        if entry.kind == "dir":
+            if not os.path.lexists(entry.path):
+                os.mkdir(entry.path, 0o700)
+            if entry.path.is_symlink() or not entry.path.is_dir():
+                raise SystemExit(f"{entry.path} is not a real directory")
+        else:
+            fd = os.open(entry.path, os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW, 0o600)
+            os.close(fd)
+        os.chown(entry.path, entry.uid, entry.gid, follow_symlinks=False)
+        os.chmod(entry.path, entry.mode)
+
+
+def service_ids(uid: int, gid: int):
+    """(svc_uid, svc_gid): the hidden account on macOS, your own user elsewhere (no daemons)."""
+    return svc.ensure_account() if DAEMONS else (uid, gid)
+
+
+def existing_service_uid():
+    try:
+        return pwd.getpwnam(svc.SERVICE_ACCOUNT).pw_uid
+    except KeyError:
+        return None
+
+
+def tunnel_sources(cfg, uid: int):
+    """Read and check the tunnel credentials and binary before anything changes."""
+    tunnel = cfg.approval.tunnel
+    creds = read_source(Path(os.path.expanduser(tunnel.credentials_file)), owner_uid=uid)
+    tid = svc.tunnel_id(creds)
+    binary = Path(tunnel.cloudflared).resolve()
+    fd = os.open(binary, os.O_RDONLY | os.O_NOFOLLOW)
+    with os.fdopen(fd, "rb") as handle:
+        st = os.fstat(handle.fileno())
+        if not (st.st_mode & 0o170000 == 0o100000) or not st.st_mode & 0o100 or st.st_mode & 0o6000 \
+                or st.st_size > MAX_BINARY or st.st_uid not in (uid, 0):
+            raise SystemExit(f"{binary} is not a plain executable owned by you or root")
+        data = handle.read()
+    print(f"tunnel: {tid} for {cfg.approval.host}, cloudflared {binary} sha256 {hashlib.sha256(data).hexdigest()}")
+    return creds, tid, data
+
+
+def install_tunnel(cfg, creds: bytes, tid: str, binary: bytes, svc_gid: int) -> None:
+    """A root-owned dir only the service group can read: binary, config, credentials copy."""
+    target = svc.TUNNEL_DIR
+    check_root_parents(target)
+    staged = target.with_name(target.name + ".new")
+    if os.path.lexists(staged):
+        shutil.rmtree(staged)
+    os.mkdir(staged, 0o700)
+    approval = cfg.approval
+    files = {"cloudflared": (binary, 0o755), "credentials.json": (creds, 0o640),
+             "config.yml": (svc.tunnel_config(tid, approval.host, approval.listen_host,
+                                              approval.listen_port, target).encode(), 0o640)}
+    for name, (data, mode) in files.items():
+        fd = os.open(staged / name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(data)
+        os.chown(staged / name, 0, svc_gid, follow_symlinks=False)
+        os.chmod(staged / name, mode)
+    os.chown(staged, 0, svc_gid, follow_symlinks=False)
+    os.chmod(staged, 0o750)
+    if os.path.lexists(target):
+        shutil.rmtree(target)
+    os.rename(staged, target)
+
+
+def write_plist(label: str, data: bytes) -> Path:
+    path = svc.plist_path(label)
+    tmp = path.with_name(f".{path.name}.tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o644)
+    with os.fdopen(fd, "wb") as handle:
+        handle.write(data)
+    os.chown(tmp, 0, 0, follow_symlinks=False)
+    os.chmod(tmp, 0o644)
+    os.replace(tmp, path)
+    return path
+
+
+def launchctl(*args: str) -> subprocess.CompletedProcess:
+    return subprocess.run(["/bin/launchctl", *args], capture_output=True, text=True, check=False)
+
+
+def stop_daemon(label: str, remove: bool) -> None:
+    launchctl("bootout", f"system/{label}")
+    if remove and svc.plist_path(label).exists():
+        svc.plist_path(label).unlink()
+        print(f"removed {svc.plist_path(label)}")
+
+
+def load_daemons(prefix: Path, with_tunnel: bool) -> None:
+    jobs = [(svc.SERVER_LABEL, svc.server_plist(prefix))]
+    if with_tunnel:
+        jobs.append((svc.TUNNEL_LABEL, svc.tunnel_plist()))
+    else:
+        stop_daemon(svc.TUNNEL_LABEL, remove=True)
+    for label, data in jobs:
+        stop_daemon(label, remove=False)
+        path = write_plist(label, data)
+        launchctl("enable", f"system/{label}")
+        for attempt in range(5):  # a bootout can still be finishing
+            out = launchctl("bootstrap", "system", str(path))
+            if out.returncode == 0:
+                break
+            time.sleep(1)
+        else:
+            raise SystemExit(f"launchctl bootstrap {path} failed: {out.stderr.strip()}")
+        print(f"loaded {label} from {path}")
+
+
+def daemon_report(port: int, agent_uid: int, svc_uid: int, with_tunnel: bool, wait: float = 15.0) -> list:
+    """Poll until the server runs as the service account and alone holds the port."""
+    deadline = time.time() + wait
+    while True:
+        jobs = []
+        for label in [svc.SERVER_LABEL] + ([svc.TUNNEL_LABEL] if with_tunnel else []):
+            loaded, state, pid = svc.launchd_job(label)
+            jobs.append(svc.Job(loaded, state, pid, svc.process_uid(pid) if pid else None))
+        problems = svc.daemon_problems(jobs[0], svc.listeners(port), svc_uid, agent_uid,
+                                       jobs[1] if with_tunnel else None)
+        if not problems or time.time() > deadline:
+            for job, label in zip(jobs, (svc.SERVER_LABEL, svc.TUNNEL_LABEL)):
+                print(f"{label}: loaded={job.loaded} state={job.state} pid={job.pid} uid={job.uid}")
+            return problems
+        time.sleep(1)
+
+
+def preflight_services(cfg, uid: int) -> tuple:
+    """Before anything changes: approval port free (or ours), tunnel inputs readable."""
+    if not DAEMONS or cfg.approval is None:
+        return None, None, None
+    port = cfg.approval.listen_port
+    conflicts = svc.port_conflicts(svc.listeners(port), existing_service_uid())
+    if conflicts:
+        raise SystemExit(svc.stop_legacy_hint(conflicts, port))
+    if cfg.approval.tunnel is None:
+        print("tunnel: none configured (approval.tunnel); keep your own tunnel pointed at the port")
+        return None, None, None
+    running = subprocess.run(["/usr/bin/pgrep", "-u", str(uid), "-x", "cloudflared"],
+                             capture_output=True, text=True, check=False).stdout.split()
+    if running:
+        raise SystemExit(f"cloudflared is running as your user (pid {', '.join(running)}): a second connector "
+                         "for the same tunnel. Stop it (tmux kill-session -t eos-approve-tunnel) and rerun.")
+    return tunnel_sources(cfg, uid)
+
+
+def install_state(uid: int, gid: int) -> tuple:
+    """Service account and the shared state layout. Returns (svc_uid, svc_gid)."""
+    svc_uid, svc_gid = service_ids(uid, gid)
+    check_root_parents(SYSTEM_STATE_DIR)
+    apply_plan(svc.state_plan(SYSTEM_STATE_DIR, uid, gid, svc_uid, svc_gid))
+    print(f"shared state: {SYSTEM_STATE_DIR} (pending/ and used/ yours, assertions/ {svc.SERVICE_ACCOUNT}'s)")
+    return svc_uid, svc_gid
+
+
+def install_services(cfg, prefix: Path, uid: int, svc_uid: int, svc_gid: int, tunnel_inputs) -> list:
+    """Logs, tunnel and daemons, then the ownership self-check. Returns its problems."""
+    if not DAEMONS:
+        print("no LaunchDaemons on this platform: run the server yourself as your user (single account)")
+        return []
+    if cfg.approval is None:
+        print("no approval section: no approval server daemon")
+        return []
+    check_root_parents(svc.LOG_DIR)
+    apply_plan(svc.log_plan(svc.LOG_DIR, svc_uid, svc_gid))
+    creds, tid, binary = tunnel_inputs
+    if creds is not None:
+        install_tunnel(cfg, creds, tid, binary, svc_gid)
+    load_daemons(prefix, with_tunnel=creds is not None)
+    problems = daemon_report(cfg.approval.listen_port, uid, svc_uid, with_tunnel=creds is not None)
+    if creds is not None:
+        print(f"The daemon has its own copy of the tunnel credentials. Move {cfg.approval.tunnel.credentials_file} "
+              "and ~/.cloudflared/cert.pem off this account: with them an agent can run its own connector "
+              "for the approval host.")
+    return problems
+
+
+def check_daemons(args) -> int:
+    if os.geteuid() != 0:
+        raise SystemExit("run with sudo (other users' sockets are visible only to root)")
+    prefix = Path(os.path.abspath(args.prefix))
+    cfg = load_config(prefix / "config.json")
+    svc_uid = existing_service_uid()
+    if cfg.approval is None or svc_uid is None:
+        raise SystemExit("no approval section installed, or no service account")
+    agent_uid = int(os.environ.get("SUDO_UID", "-1"))
+    problems = daemon_report(cfg.approval.listen_port, agent_uid, svc_uid,
+                             with_tunnel=svc.plist_path(svc.TUNNEL_LABEL).exists(), wait=0)
+    print("\n".join(["FAIL: " + p for p in problems]) or "daemons ok: server runs as "
+          f"{svc.SERVICE_ACCOUNT} and alone holds port {cfg.approval.listen_port}")
+    return 2 if problems else 0
+
+
 def git(uid: int, gid: int, *args: str) -> str:
     out = subprocess.run(["git", "-C", str(ROOT), *args], capture_output=True, text=True, check=False,
                          user=uid, group=gid, env={"PATH": "/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin"})
@@ -269,6 +490,12 @@ def install(args) -> int:
         shutil.rmtree(staged)
         raise SystemExit(f"self-check as {user.pw_name} failed; nothing installed:\n{check.stdout}{check.stderr}")
     show_changes(prefix, staged, manifest)
+    cfg = load_config(staged / "config.json")
+    try:
+        tunnel_inputs = preflight_services(cfg, uid)
+    except (SystemExit, OSError, ValueError) as exc:
+        shutil.rmtree(staged)
+        raise SystemExit(f"nothing installed: {exc}")
     managed_dir = None if args.no_managed_settings else Path(args.managed_dir or default_managed_dir())
     if managed_dir:
         print(f"managed settings: {dropin_path(managed_dir)} (root-owned hook registration)")
@@ -281,6 +508,8 @@ def install(args) -> int:
         shutil.rmtree(staged)
         print("not installed")
         return 1
+    # The shared state exists before the new hook can need it.
+    svc_uid, svc_gid = install_state(uid, gid)
     old = prefix.with_name(f"{prefix.name}.old.{int(time.time())}")
     if prefix.exists():
         os.rename(prefix, old)
@@ -294,6 +523,10 @@ def install(args) -> int:
               "so the hook does not run twice.")
     else:
         print(f"Claude hook command:\n  {hook_command(prefix)}")
+    problems = install_services(cfg, prefix, uid, svc_uid, svc_gid, tunnel_inputs)
+    if problems:
+        print("DAEMON SELF-CHECK FAILED:\n  " + "\n  ".join(problems), file=sys.stderr)
+        return 2
     return 0
 
 
@@ -306,8 +539,24 @@ def uninstall(args) -> int:
     if not args.no_managed_settings:
         # Unregister first: a managed entry without the install blocks every call.
         print(remove_managed(Path(args.managed_dir or default_managed_dir())))
+    if DAEMONS:
+        for label in (svc.TUNNEL_LABEL, svc.SERVER_LABEL):
+            stop_daemon(label, remove=True)
+        if os.path.lexists(svc.TUNNEL_DIR):
+            shutil.rmtree(svc.TUNNEL_DIR)
+            print(f"removed {svc.TUNNEL_DIR} (tunnel credentials copy)")
     shutil.rmtree(prefix)
     print(f"removed {prefix}. Remove any user-settings guard entry too, or every call is blocked.")
+    if args.remove_service_account:
+        for path in (SYSTEM_STATE_DIR, svc.LOG_DIR):
+            if os.path.lexists(path):
+                shutil.rmtree(path)
+                print(f"removed {path}")
+        if DAEMONS:
+            print("\n".join(svc.remove_account()) or f"no {svc.SERVICE_ACCOUNT} account")
+    else:
+        print(f"kept {SYSTEM_STATE_DIR}, {svc.LOG_DIR} and the {svc.SERVICE_ACCOUNT} account "
+              "(--remove-service-account removes them)")
     return 0
 
 
@@ -324,6 +573,10 @@ def main(argv: list) -> int:
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--stage", metavar="DIR", help="build the layout into DIR without installing")
     mode.add_argument("--uninstall", action="store_true")
+    mode.add_argument("--check-daemons", action="store_true",
+                      help="verify the server daemon runs as the service account and alone holds the port")
+    parser.add_argument("--remove-service-account", action="store_true",
+                        help="with --uninstall: also remove the service account, shared state and logs")
     mode.add_argument("--print-hook-command", action="store_true")
     mode.add_argument("--print-hook-entry", action="store_true")
     mode.add_argument("--print-managed-path", action="store_true")
@@ -340,6 +593,8 @@ def main(argv: list) -> int:
     if args.stage:
         stage(Path(args.stage), Path(args.config), Path(args.passkey), "")
         return 0
+    if args.check_daemons:
+        return check_daemons(args)
     return uninstall(args) if args.uninstall else install(args)
 
 
