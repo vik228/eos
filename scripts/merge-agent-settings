@@ -11,7 +11,14 @@ prod_guard_install="$ROOT/scripts/eos-prod-guard-install"
 # The hook runs from the root-owned install (docs/PROD_WRITE_GUARD.md); until it is
 # installed, a rendered entry blocks every tool call (fail closed).
 prod_guard_profiles="${EOS_PROD_GUARD_CLAUDE_PROFILES:-}"
-prod_guard="$("$prod_guard_install" --print-hook-command ${EOS_PROD_GUARD_PREFIX:+--prefix "$EOS_PROD_GUARD_PREFIX"})"
+prod_guard="$("$prod_guard_install" --print-hook-entry ${EOS_PROD_GUARD_PREFIX:+--prefix "$EOS_PROD_GUARD_PREFIX"})"
+# Fallback only: when the root-owned managed settings drop-in exists, the hook is
+# already registered for every profile, so no user-settings entry is rendered.
+prod_guard_managed="${EOS_PROD_GUARD_MANAGED_FILE:-$("$prod_guard_install" --print-managed-path 2>/dev/null || true)}"
+if [[ -n "$prod_guard_managed" && -f "$prod_guard_managed" ]]; then
+  [[ -z "$prod_guard_profiles" ]] || echo "prod guard is registered in managed settings ($prod_guard_managed); not rendering it into user settings" >&2
+  prod_guard_profiles=""
+fi
 
 merge_one() {
   local target="$1"
@@ -26,11 +33,7 @@ except (OSError, json.JSONDecodeError) as exc:
     raise SystemExit(f"invalid Claude settings {target}: {exc}")
 frag = json.loads(fragment.read_text())
 data.setdefault("attribution", {}).update(frag["attribution"])
-guard_cmd = os.environ["EOS_PROD_GUARD"]
-guard_entry = {
-    "matcher": "Bash|Read|Write|Edit|MultiEdit|NotebookEdit|Grep|Glob|mcp__.*",
-    "hooks": [{"type": "command", "command": guard_cmd, "timeout": 15, "statusMessage": "Prod write guard"}],
-}
+guard_entry = json.loads(os.environ["EOS_PROD_GUARD"])
 # Drop every rendered prod guard entry (current and earlier forms) before re-adding.
 pre = [e for e in data.setdefault("hooks", {}).get("PreToolUse", [])
        if not any("eos-prod-guard" in h.get("command", "") for h in e.get("hooks", []))]

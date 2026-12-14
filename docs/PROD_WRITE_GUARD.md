@@ -84,7 +84,7 @@ broker for the real boundary.
 1. A guarded call is denied. The hook records a pending request in
    `~/.local/state/eos/prod-guard/pending/`: the full call, the reason,
    `action_id` (SHA-256 of the tool name and full input), a random nonce, and an
-   expiry (10 minutes by default).
+   expiry (3 minutes by default, `approval.ttl_seconds`).
 2. The hook sends a notification with a link (ntfy or a Slack webhook). The
    notification is only a pointer, never the approval. By default it contains
    only a short request id and the link.
@@ -97,6 +97,14 @@ broker for the real boundary.
    signature, challenge, origin, rpId hash, user presence and verification,
    sign count, credential id, and expiry against the registered public key. It
    allows the call once and records the nonce as used.
+
+**Same-call replay window.** An approval is bound to the exact call (tool name
+and full input), not to the session, working directory, environment, or the
+agent that asked. Until it expires, the first identical call from any agent
+session of your user consumes it. Pending requests for the same call are
+reused until expiry, so one approval covers exactly one run. Keep the window
+short: the default is 180 seconds, which is enough to open the link and use the
+passkey. Do not approve a request you did not just see the agent ask for.
 
 The verifier holds only a public key. Nothing in the state directory is
 trusted: a forged `approval.json`, a forged assertion made with another key, an
@@ -142,7 +150,7 @@ $EDITOR .prod-guard.local.json
 | `approval.rp_id` | Passkey relying party id: the host name you open on the phone, for example `approve.example.com`. Not an IP address. |
 | `approval.origin` | Exact page origin, `https://` on `rp_id` or a subdomain (`http://localhost:<port>` only for desktop testing). |
 | `approval.listen_host`, `approval.listen_port` | Where the server listens. Loopback only (`127.0.0.1`, `::1`, `localhost`); default port 8765. |
-| `approval.ttl_seconds` | Request lifetime, 60 to 900, default 600. |
+| `approval.ttl_seconds` | Request lifetime and same-call replay window, 60 to 900, default 180. |
 | `approval.notifier` | `{"kind": "none"}`, `{"kind": "ntfy", "url": "https://..."}` or `{"kind": "slack_webhook", "url": "https://hooks.slack.com/..."}`; `include_reason` (default false) adds the reason to the message. |
 
 **Fail closed.** If the config is missing, unreadable, not valid JSON, has an
@@ -242,6 +250,16 @@ Do every step yourself, in your own terminal. Never let an agent run them.
    fingerprint matches step 3. Use `--prefix` for another location; every parent
    directory must be root-owned.
 
+   It then registers the hook in Claude Code managed settings as a root-owned
+   drop-in, `/Library/Application Support/ClaudeCode/managed-settings.d/50-eos-prod-guard.json`
+   on macOS (`/etc/claude-code/` on Linux), the system directory Claude Code
+   reads for managed settings. Managed hooks merge with every user, project and
+   local hook, apply to every Claude profile on the machine, and
+   `disableAllHooks` outside managed settings cannot turn them off, so an agent
+   cannot remove the guard by editing `settings.json`. An existing file at that
+   name is backed up to `.../ClaudeCode/eos-prod-guard-backups/` and restored on
+   uninstall. Pass `--no-managed-settings` to skip this and use step 8 instead.
+
 5. **Start the approval server** from the install, in a terminal or tmux window
    you keep open (or a user LaunchAgent that runs the same command):
 
@@ -252,7 +270,7 @@ Do every step yourself, in your own terminal. Never let an agent run them.
 6. **Check:** `/usr/local/libexec/eos-prod-guard/eos-prod-guard --self-check`
    prints `trusted`, the origin, and the passkey fingerprint.
 
-7. **Back up Claude settings**, replacing `<profile>` with your Claude config
+7. **Fallback only (skip when step 4 registered managed settings).** Back up Claude settings, replacing `<profile>` with your Claude config
    directory (for example `.claude-work`):
 
    ```bash
@@ -269,7 +287,8 @@ Do every step yourself, in your own terminal. Never let an agent run them.
    # : "${EOS_PROD_GUARD_PREFIX:=/usr/local/libexec/eos-prod-guard}"
    ```
 
-   and running `scripts/merge-agent-settings`. Rendering puts the guard first
+   and running `scripts/merge-agent-settings`. Rendering is skipped while the
+   managed settings drop-in exists, so the hook never runs twice. Rendering puts the guard first
    in `PreToolUse` for the listed profiles, removes earlier guard entries, and
    removes it from profiles no longer listed. Or add it by hand at the start of
    `hooks.PreToolUse`:
@@ -281,6 +300,8 @@ Do every step yourself, in your own terminal. Never let an agent run them.
                 "timeout": 15, "statusMessage": "Prod write guard"}]
    }
    ```
+
+   `scripts/eos-prod-guard-install --print-hook-entry` prints this whole entry.
 
    The command is a small `/bin/sh` wrapper: if the install is missing, or the
    hook exits non-zero for any reason, it exits 2, which blocks the call.
@@ -295,12 +316,19 @@ passkey. Editing the repo alone changes nothing.
 ## Rollback
 
 ```bash
-cp -a ~/personal/eos/backups/prod-guard-<stamp>/settings.json ~/<profile>/settings.json
 sudo scripts/eos-prod-guard-install --uninstall
 ```
 
-Restore settings first: with the hook entry still present and the install
-removed, every tool call is blocked. If you used rendering, also clear
+It removes the managed settings drop-in first (restoring a backed-up file, if
+any), then the install. If you used the user-settings fallback, restore those
+settings first:
+
+```bash
+cp -a ~/personal/eos/backups/prod-guard-<stamp>/settings.json ~/<profile>/settings.json
+```
+
+With a hook entry still present and the install removed, every tool call is
+blocked. If you used rendering, also clear
 `EOS_PROD_GUARD_CLAUDE_PROFILES` in `.eos.local`. The state directory can be
 deleted at any time.
 
@@ -330,10 +358,16 @@ harnesses.
 ## Limits and remaining risks
 
 - **Static classification is evadable** (see above). The broker is the boundary.
-- **Claude settings are user-writable.** An agent could remove the hook entry
-  from `settings.json`; Claude Code may pick that up in a later session.
-  Hardening: put the hook in Claude Code managed settings (root-owned) with
-  managed hooks only; this is not automated here.
+- **Managed settings can be overridden by server-managed settings.** With
+  Claude Code's default `first-wins` rule, file-based managed settings are
+  ignored when server-managed settings deliver any policy key. The installer
+  warns when a profile's cached `remote-settings.json` is not empty; then use
+  the user-settings fallback or ask your admin to add the hook there.
+- **The user-settings fallback is user-writable.** With `--no-managed-settings`
+  an agent could remove the hook entry from `settings.json`.
+- **Other user hooks still run.** The guard does not set
+  `allowManagedHooksOnly`, because that would also block the EOS hooks. Other
+  hooks cannot cancel the guard's deny.
 - **The approval server runs as your user.** An agent could stop it and serve a
   look-alike page on the same port that shows a harmless call while asking you
   to sign the challenge of a harmful pending request. Check that the request id
@@ -342,7 +376,7 @@ harnesses.
 - **Replay within the expiry window.** The used-nonce ledger lives in your
   user's state directory. An agent that copies an assertion before it is used
   and later deletes the used marker can run the same approved call a second
-  time before it expires (10 minutes at most). The broker example keeps its
+  time before it expires (`ttl_seconds`, 3 minutes by default). The broker example keeps its
   ledger root-only.
 - **Sign counter** lives in user state too, and synced passkeys report 0, so
   cloned-authenticator detection is weak.

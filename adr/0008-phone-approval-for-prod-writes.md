@@ -59,7 +59,8 @@ The user wants to approve from their phone.
 
 1. The hook records a pending request: the call, the reason, `action_id`
    (SHA-256 of the canonical call), a 128-bit random nonce, and an expiry
-   (default 10 minutes, at most 15).
+   (default 3 minutes, at most 15). The approval is bound to the exact call,
+   not the session: the first identical call before expiry consumes it.
 2. It notifies through a pluggable notifier (ntfy or a Slack webhook,
    configured locally). The message is a pointer: a short request id and the
    link, no call text by default.
@@ -159,9 +160,12 @@ for requests and assertions.
 
 ## Remaining risks
 
-- **Claude settings are user-writable**: an agent could remove the hook for a
-  later session. Mitigation: Claude Code managed settings with managed hooks
-  only (not automated); the broker does not depend on the hook.
+- **Hook registration**: the installer registers the hook in Claude Code
+  managed settings (a root-owned `managed-settings.d` drop-in), which user
+  settings cannot remove or disable. Server-managed settings that deliver any
+  policy key make Claude Code ignore file-based managed settings (default
+  `first-wins`); the installer warns, and the user-settings fallback is then
+  agent-removable. The broker does not depend on the hook.
 - **The approval server runs as the user**: a same-user agent could replace it
   with a look-alike that displays a harmless call while asking for the
   signature of a harmful pending request. Mitigation today: the request id on
@@ -169,7 +173,8 @@ for requests and assertions.
   a separate account.
 - **Replay window**: the guard's used-nonce ledger is in user state, so an agent
   that copies an unused assertion and later deletes the used marker can repeat
-  the same approved call once more before expiry (at most 15 minutes). The
+  the same approved call once more before expiry (3 minutes by default, at
+  most 15). The
   broker's ledger is root-only.
 - **Sign counter** is in user state and synced passkeys report 0, so cloned
   authenticator detection is weak.

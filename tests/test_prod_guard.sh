@@ -59,7 +59,8 @@ obf="python3 -c \"m=__import__('bo'+'to3');m.client('s3').delete_object(Bucket='
 cmd="$("$INSTALLER" --print-hook-command --prefix "$tmp/not-installed")"
 render() {
   env -i HOME="$tmp/rhome" PATH="/usr/bin:/bin" EOS_ROOT="$ROOT" EOS_PROD_GUARD_CLAUDE_PROFILES="$1" \
-    EOS_PROD_GUARD_PREFIX="$tmp/not-installed" "$ROOT/scripts/merge-agent-settings" >/dev/null
+    EOS_PROD_GUARD_PREFIX="$tmp/not-installed" EOS_PROD_GUARD_MANAGED_FILE="${2:-$tmp/no-managed.json}" \
+    "$ROOT/scripts/merge-agent-settings" >/dev/null 2>&1
 }
 count() { python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(sum(h.get("command")==sys.argv[2] for e in d["hooks"].get("PreToolUse",[]) for h in e["hooks"]))' "$1" "$cmd"; }
 mkdir -p "$tmp/rhome/.claude-work"
@@ -75,9 +76,15 @@ render "claude-work"
 grep -q '/legacy/guard.py' "$tmp/rhome/.claude-work/settings.json" || fail "unrelated hook entry was removed"
 rc=0
 printf '{}' | bash -c "$cmd" >/dev/null 2>"$tmp/err" || rc=$?
-[[ "$rc" == 2 ]] && grep -q 'not installed; failing closed' "$tmp/err" || fail "missing install did not fail closed (exit $rc)"
+if [[ "$rc" != 2 ]] || ! grep -q 'not installed; failing closed' "$tmp/err"; then fail "missing install did not fail closed (exit $rc)"; fi
 render ""
 [[ "$(count "$tmp/rhome/.claude-work/settings.json")" == 0 ]] || fail "opt-out did not remove the guard"
+# Managed settings win: with the root-owned drop-in present, user settings get no guard entry.
+render "claude-work"
+printf '{}\n' >"$tmp/managed.json"
+render "claude-work" "$tmp/managed.json"
+[[ "$(count "$tmp/rhome/.claude-work/settings.json")" == 0 ]] || fail "guard rendered into user settings while managed"
+[[ "$("$INSTALLER" --print-managed-path --managed-dir /x)" == /x/managed-settings.d/50-eos-prod-guard.json ]] || fail "managed path"
 
 # Public repo hygiene: no em dash, and no 12-digit account-like ids except placeholders.
 guard_files=("$ROOT"/configs/agents/prod-guard/*.py "$ROOT"/configs/agents/prod-guard/examples/*.py "$HOOK"

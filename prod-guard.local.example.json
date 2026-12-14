@@ -19,7 +19,7 @@
     "origin": "https://approve.example.com",
     "listen_host": "127.0.0.1",
     "listen_port": 8765,
-    "ttl_seconds": 600,
+    "ttl_seconds": 180,
     "notifier": {"kind": "ntfy", "url": "https://ntfy.sh/replace-with-a-long-random-topic", "include_reason": false}
   }
 }

@@ -3,16 +3,26 @@
 
 Run it yourself with sudo, after reviewing the guard source. Never run it through an agent.
 
-  sudo eos-prod-guard-install [--prefix DIR] [--yes] [--allow-dirty]
+  sudo eos-prod-guard-install [--prefix DIR] [--yes] [--allow-dirty] [--no-managed-settings]
   sudo eos-prod-guard-install --uninstall [--prefix DIR]
   eos-prod-guard-install --stage DIR          build the layout only (no root; used by tests)
   eos-prod-guard-install --print-hook-command [--prefix DIR]
+  eos-prod-guard-install --print-hook-entry [--prefix DIR]
+  eos-prod-guard-install --print-managed-path
 
 The copy holds the engine, the Claude hook, the approval server, your local config
 (.prod-guard.local.json) and the registered passkey public key
 (.prod-guard.passkey.json), all root:wheel with modes 0755/0644, plus a manifest of
 SHA-256 hashes. The hook refuses to run if any of it, or a parent directory, can be
 changed by your user. Editing the repo changes nothing until you reinstall.
+
+It also registers the hook in Claude Code managed settings as a root-owned drop-in,
+`<managed dir>/managed-settings.d/50-eos-prod-guard.json` (macOS managed dir:
+/Library/Application Support/ClaudeCode). Managed hooks merge with every user,
+project and local hook, and `disableAllHooks` outside managed settings cannot turn
+them off, so an agent cannot remove the guard by editing settings.json. A file that
+already exists at that name is backed up to `<managed dir>/eos-prod-guard-backups/`
+and restored by --uninstall.
 """
 import argparse
 import difflib
@@ -35,6 +45,13 @@ SERVER_SRC = ROOT / "scripts" / "eos-prod-guard-server"
 GUARD_PATHS = ["configs/agents/prod-guard", "configs/agents/claude/hooks/eos-prod-guard",
                "scripts/eos-prod-guard-server", "scripts/eos-prod-guard-install"]
 MAX_FILE = 1_000_000
+# Claude Code reads file-based managed settings from this system directory
+# (https://code.claude.com/docs/en/managed-settings). Drop-ins merge after
+# managed-settings.json in name order; hidden and non-.json files are ignored.
+MANAGED_DIRS = {"darwin": "/Library/Application Support/ClaudeCode", "linux": "/etc/claude-code"}
+DROPIN_NAME = "50-eos-prod-guard.json"
+BACKUP_DIR_NAME = "eos-prod-guard-backups"
+HOOK_MATCHER = "Bash|Read|Write|Edit|MultiEdit|NotebookEdit|Grep|Glob|mcp__.*"
 
 
 def hook_command(prefix: Path) -> str:
@@ -42,6 +59,112 @@ def hook_command(prefix: Path) -> str:
     hook = prefix / "eos-prod-guard"
     return (f"/bin/sh -c 'h={hook}; [ -x \"$h\" ] || {{ echo \"PROD WRITE GUARD: $h is not installed; "
             f"failing closed\" >&2; exit 2; }}; \"$h\" || exit 2'")
+
+
+def hook_entry(prefix: Path) -> dict:
+    """The PreToolUse matcher group, shared by managed settings and the user-settings fallback."""
+    return {"matcher": HOOK_MATCHER,
+            "hooks": [{"type": "command", "command": hook_command(prefix), "timeout": 15,
+                       "statusMessage": "Prod write guard"}]}
+
+
+def default_managed_dir() -> Path:
+    path = MANAGED_DIRS.get("linux" if sys.platform.startswith("linux") else sys.platform)
+    if path is None:
+        raise SystemExit(f"no known Claude Code managed settings directory for {sys.platform}; "
+                         "use --managed-dir or --no-managed-settings")
+    return Path(path)
+
+
+def dropin_path(managed_dir: Path) -> Path:
+    return managed_dir / "managed-settings.d" / DROPIN_NAME
+
+
+def _is_ours(data: bytes) -> bool:
+    return b"eos-prod-guard" in data
+
+
+def _mkdir_owned(path: Path, owner) -> None:
+    """Create a directory (and missing parents) 0755, owned by `owner` (uid, gid) when given."""
+    missing = []
+    probe = path
+    while not probe.exists():
+        missing.append(probe)
+        probe = probe.parent
+    for item in reversed(missing):
+        item.mkdir(mode=0o755)
+        os.chmod(item, 0o755)
+        if owner:
+            os.chown(item, *owner, follow_symlinks=False)
+    if not path.is_dir() or path.is_symlink():
+        raise SystemExit(f"{path} is not a real directory")
+    if owner:
+        for item in (path, path.parent):
+            st = os.lstat(item)
+            if st.st_uid != owner[0] or st.st_mode & 0o022:
+                raise SystemExit(f"{item} must be owned by uid {owner[0]} and not group or world writable")
+
+
+def write_managed(managed_dir: Path, prefix: Path, owner=(0, 0), now=None) -> Path:
+    """Write the managed-settings drop-in atomically; back up a foreign file first."""
+    target = dropin_path(managed_dir)
+    _mkdir_owned(target.parent, owner)
+    data = (json.dumps({"hooks": {"PreToolUse": [hook_entry(prefix)]}}, indent=2) + "\n").encode()
+    if target.is_symlink() or (target.exists() and not target.is_file()):
+        raise SystemExit(f"{target} is not a regular file; remove it first")
+    if target.exists():
+        current = target.read_bytes()
+        if current == data:
+            return target
+        if not _is_ours(current):
+            backups = managed_dir / BACKUP_DIR_NAME
+            _mkdir_owned(backups, owner)
+            stamp = int(time.time() if now is None else now)
+            backup = backups / f"{DROPIN_NAME}.{stamp}"
+            shutil.copy2(target, backup)
+            print(f"backed up existing {target} to {backup}")
+    tmp = target.with_name(f".{DROPIN_NAME}.tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o644)
+    with os.fdopen(fd, "wb") as handle:
+        handle.write(data)
+    os.chmod(tmp, 0o644)
+    if owner:
+        os.chown(tmp, *owner, follow_symlinks=False)
+    os.replace(tmp, target)
+    return target
+
+
+def remove_managed(managed_dir: Path) -> str:
+    """Remove our drop-in and restore the newest backup, if any. Returns what happened."""
+    target = dropin_path(managed_dir)
+    if not target.exists() and not target.is_symlink():
+        return f"no managed settings drop-in at {target}"
+    if target.is_symlink() or not target.is_file() or not _is_ours(target.read_bytes()):
+        return f"left {target} alone: it is not the prod guard drop-in"
+    target.unlink()
+    backups = sorted((managed_dir / BACKUP_DIR_NAME).glob(f"{DROPIN_NAME}.*"),
+                     key=lambda p: int(p.suffix[1:]) if p.suffix[1:].isdigit() else 0)
+    if backups:
+        os.replace(backups[-1], target)
+        return f"removed the guard drop-in and restored {target} from {backups[-1]}"
+    return f"removed {target}"
+
+
+def server_managed_sources(home: Path) -> list:
+    """Claude profiles whose cached server-managed settings carry policy keys.
+
+    With the default "first-wins" rule, Claude Code ignores file-based managed
+    settings when a higher-ranked source delivers any policy key.
+    """
+    found = []
+    for cached in sorted(home.glob(".claude*/remote-settings.json")):
+        try:
+            data = json.loads(cached.read_text())
+        except (OSError, ValueError):
+            continue
+        if isinstance(data, dict) and data:
+            found.append(str(cached))
+    return found
 
 
 def read_source(path: Path, owner_uid=None) -> bytes:
@@ -143,6 +266,14 @@ def install(args) -> int:
         shutil.rmtree(staged)
         raise SystemExit(f"self-check as {user.pw_name} failed; nothing installed:\n{check.stdout}{check.stderr}")
     show_changes(prefix, staged, manifest)
+    managed_dir = None if args.no_managed_settings else Path(args.managed_dir or default_managed_dir())
+    if managed_dir:
+        print(f"managed settings: {dropin_path(managed_dir)} (root-owned hook registration)")
+        for cached in server_managed_sources(Path(user.pw_dir)):
+            print(f"WARNING: {cached} has server-managed policy keys; Claude Code then ignores "
+                  "file-based managed settings. Use the user-settings fallback or add the hook there.")
+    else:
+        print("managed settings: skipped (--no-managed-settings); register the hook in user settings")
     if not args.yes and input(f"Install to {prefix}? [y/N] ").strip().lower() != "y":
         shutil.rmtree(staged)
         print("not installed")
@@ -154,7 +285,12 @@ def install(args) -> int:
     if old.exists():
         shutil.rmtree(old)
     print(f"installed to {prefix} ({grp.getgrgid(0).gr_name}-owned)\n{check.stdout.strip()}")
-    print(f"Claude hook command:\n  {hook_command(prefix)}")
+    if managed_dir:
+        print(f"registered the hook in {write_managed(managed_dir, prefix)}")
+        print("Remove any user-settings guard entry (scripts/merge-agent-settings does this) "
+              "so the hook does not run twice.")
+    else:
+        print(f"Claude hook command:\n  {hook_command(prefix)}")
     return 0
 
 
@@ -164,8 +300,11 @@ def uninstall(args) -> int:
     prefix = Path(os.path.abspath(args.prefix))
     if not (prefix / "manifest.json").is_file():
         raise SystemExit(f"{prefix} is not a prod guard install")
+    if not args.no_managed_settings:
+        # Unregister first: a managed entry without the install blocks every call.
+        print(remove_managed(Path(args.managed_dir or default_managed_dir())))
     shutil.rmtree(prefix)
-    print(f"removed {prefix}. Remove the hook entry from Claude settings too, or every call is blocked.")
+    print(f"removed {prefix}. Remove any user-settings guard entry too, or every call is blocked.")
     return 0
 
 
@@ -176,13 +315,24 @@ def main(argv: list) -> int:
     parser.add_argument("--passkey", default=str(ROOT / ".prod-guard.passkey.json"))
     parser.add_argument("--yes", action="store_true", help="do not ask for confirmation")
     parser.add_argument("--allow-dirty", action="store_true", help="install with uncommitted guard changes")
+    parser.add_argument("--managed-dir", help="Claude Code managed settings directory (default: the OS path)")
+    parser.add_argument("--no-managed-settings", action="store_true",
+                        help="do not touch Claude Code managed settings")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--stage", metavar="DIR", help="build the layout into DIR without installing")
     mode.add_argument("--uninstall", action="store_true")
     mode.add_argument("--print-hook-command", action="store_true")
+    mode.add_argument("--print-hook-entry", action="store_true")
+    mode.add_argument("--print-managed-path", action="store_true")
     args = parser.parse_args(argv)
     if args.print_hook_command:
         print(hook_command(Path(os.path.abspath(args.prefix))))
+        return 0
+    if args.print_hook_entry:
+        print(json.dumps(hook_entry(Path(os.path.abspath(args.prefix)))))
+        return 0
+    if args.print_managed_path:
+        print(dropin_path(Path(args.managed_dir or default_managed_dir())))
         return 0
     if args.stage:
         stage(Path(args.stage), Path(args.config), Path(args.passkey), "")

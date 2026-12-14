@@ -99,6 +99,75 @@ class Integrity(unittest.TestCase):
         self.assertIn("changeable install", out.stderr)
 
 
+class ManagedSettings(unittest.TestCase):
+    """The installer registers the hook in a Claude Code managed-settings drop-in."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.managed = Path(self.tmp.name).resolve() / "ClaudeCode"
+        self.installer = load_script(INSTALLER, "installer_managed")
+        self.prefix = Path("/usr/local/libexec/eos-prod-guard")
+        self.quiet = contextlib.redirect_stdout(io.StringIO())
+        self.quiet.__enter__()
+
+    def tearDown(self):
+        self.quiet.__exit__(None, None, None)
+        self.tmp.cleanup()
+
+    def write(self, now=1):
+        return self.installer.write_managed(self.managed, self.prefix, owner=None, now=now)
+
+    def test_drop_in_holds_the_fail_closed_hook_entry(self):
+        target = self.write()
+        self.assertEqual(target, self.managed / "managed-settings.d" / "50-eos-prod-guard.json")
+        self.assertEqual(target.stat().st_mode & 0o777, 0o644)
+        entry = json.loads(target.read_text())["hooks"]["PreToolUse"][0]
+        self.assertEqual(entry, self.installer.hook_entry(self.prefix))
+        self.assertIn("mcp__.*", entry["matcher"])
+        self.assertIn("failing closed", entry["hooks"][0]["command"])
+        self.assertEqual(sorted(p.name for p in target.parent.iterdir()), [target.name], "no temp files left")
+        self.assertEqual(self.write(), target)  # idempotent
+
+    def test_default_path_is_the_documented_macos_location(self):
+        with unittest.mock.patch.object(sys, "platform", "darwin"):
+            self.assertEqual(str(self.installer.dropin_path(self.installer.default_managed_dir())),
+                             "/Library/Application Support/ClaudeCode/managed-settings.d/50-eos-prod-guard.json")
+
+    def test_foreign_file_is_backed_up_and_restored_on_uninstall(self):
+        target = self.managed / "managed-settings.d" / "50-eos-prod-guard.json"
+        target.parent.mkdir(parents=True)
+        target.write_text('{"env": {"KEEP": "1"}}')
+        self.write(now=42)
+        backup = self.managed / "eos-prod-guard-backups" / "50-eos-prod-guard.json.42"
+        self.assertEqual(backup.read_text(), '{"env": {"KEEP": "1"}}')
+        self.assertFalse(backup.name.endswith(".json"), "backups must not load as drop-ins")
+        self.assertIn("restored", self.installer.remove_managed(self.managed))
+        self.assertEqual(target.read_text(), '{"env": {"KEEP": "1"}}')
+        self.assertIn("left", self.installer.remove_managed(self.managed), "a foreign file is never removed")
+
+    def test_uninstall_removes_only_our_drop_in(self):
+        target = self.write()
+        self.assertIn("removed", self.installer.remove_managed(self.managed))
+        self.assertFalse(target.exists())
+        self.assertIn("no managed settings", self.installer.remove_managed(self.managed))
+
+    def test_managed_dirs_must_belong_to_the_owner(self):
+        (self.managed / "managed-settings.d").mkdir(parents=True)
+        with self.assertRaises(SystemExit) as caught:
+            self.installer.write_managed(self.managed, self.prefix, owner=(OTHER_UID, 0))
+        self.assertIn("must be owned by", str(caught.exception))
+        self.assertFalse((self.managed / "managed-settings.d" / "50-eos-prod-guard.json").exists())
+
+    def test_server_managed_settings_are_reported(self):
+        home = Path(self.tmp.name)
+        (home / ".claude-work").mkdir()
+        (home / ".claude-work" / "remote-settings.json").write_text("{}")
+        self.assertEqual(self.installer.server_managed_sources(home), [])
+        (home / ".claude-x").mkdir()
+        (home / ".claude-x" / "remote-settings.json").write_text('{"permissions": {}}')
+        self.assertEqual(self.installer.server_managed_sources(home), [str(home / ".claude-x" / "remote-settings.json")])
+
+
 class HookOutput(unittest.TestCase):
     """The adapter's mapping, with the integrity check stubbed in-process only."""
 
