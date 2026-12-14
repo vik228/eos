@@ -1,0 +1,127 @@
+#!/usr/bin/python3 -I
+"""Claude Code PreToolUse adapter for the EOS prod write guard.
+
+Runs only from the root-owned install made by `scripts/eos-prod-guard-install`
+(default /usr/local/libexec/eos-prod-guard). Before importing any guard module
+it checks that the install directory and the integrity module cannot be changed
+by the current user, then checks every file, the config, the passkey, the
+interpreter and their parent directories. Any problem fails closed (exit 2).
+
+The engine decides; this file only maps the result:
+allow            -> exit 0 with no output (normal permission rules still apply)
+approved once    -> exit 0 with a systemMessage noting the approval was used
+deny             -> permissionDecision deny; approvable calls carry the phone
+                    approval link
+`--self-check` prints the install status for a human and exits 0 or 2.
+"""
+import json
+import os
+import stat
+import sys
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+# Installed copies are flat; in the repo the engine sits next to the hooks dir.
+ENGINE = HERE if (HERE / "guard_engine.py").is_file() else HERE.parents[1] / "prod-guard"
+
+
+def preflight() -> list:
+    """Stdlib-only check of what must be trusted before any guard import."""
+    uid = os.geteuid()
+    if uid == 0:
+        return []
+    problems = []
+    for path in (HERE, ENGINE, ENGINE / "guard_integrity.py", Path(__file__)):
+        try:
+            st = os.lstat(path)
+        except OSError as exc:
+            problems.append(f"{path}: {exc.strerror}")
+            continue
+        if st.st_uid == uid or stat.S_ISLNK(st.st_mode) or os.access(path, os.W_OK):
+            problems.append(f"{path} can be changed by the current user")
+    return problems
+
+
+def integrity_problems() -> list:
+    problems = preflight()
+    if problems:
+        return problems
+    sys.path.insert(0, str(ENGINE))
+    from guard_integrity import install_problems
+    return install_problems(ENGINE, extra=[Path(__file__).resolve()])
+
+
+def fail_closed(problems: list) -> None:
+    shown = "\n  ".join(problems[:10]) + ("\n  ..." if len(problems) > 10 else "")
+    sys.stderr.write("PROD WRITE GUARD: refusing to run from a changeable install; failing closed. "
+                     "Reinstall with `sudo scripts/eos-prod-guard-install` (docs/PROD_WRITE_GUARD.md).\n  "
+                     f"{shown}\n")
+    sys.exit(2)
+
+
+def emit_deny(reason: str) -> None:
+    print(json.dumps({"hookSpecificOutput": {
+        "hookEventName": "PreToolUse",
+        "permissionDecision": "deny",
+        "permissionDecisionReason": reason,
+    }}))
+
+
+def deny_message(decision) -> str:
+    if not decision.action_id:
+        return f"PROD WRITE GUARD: {decision.reason}. This is never approvable from an agent."
+    head = (f"PROD WRITE GUARD: {decision.reason}. Default is DENY. Tell the user exactly what this "
+            f"changes, the risks, and whether it is reversible.")
+    if not decision.approval_url:
+        return f"{head} Phone approval is not set up, so the user must run it themselves outside the agent."
+    import time
+    until = time.strftime("%H:%M", time.localtime(decision.expires_at))
+    return (f"{head} Only the user can approve this exact call, on their phone with a passkey: "
+            f"{decision.approval_url} (request {decision.action_id[:12]}, single use, expires {until}). "
+            f"After they approve, retry the identical call. Never try to approve it yourself.")
+
+
+def self_check() -> None:
+    problems = integrity_problems()
+    if problems:
+        fail_closed(problems)
+    from guard_config import config_path, load_config, passkey_path
+    from guard_engine import load_passkey
+    cfg = load_config(config_path(os.environ))
+    passkey = load_passkey(passkey_path(os.environ))
+    print(f"install: {ENGINE} (trusted)")
+    print(f"config:  {'STRICT: ' + cfg.error if cfg.strict else 'ok'}")
+    if cfg.approval:
+        print(f"approval origin: {cfg.approval.origin} (notifier {cfg.approval.notifier.kind})")
+    print(f"passkey: {passkey.fingerprint + ' for ' + passkey.rp_id if passkey else 'MISSING'}")
+    sys.exit(0 if passkey and cfg.approval and not cfg.strict else 2)
+
+
+def main() -> None:
+    if sys.argv[1:] == ["--self-check"]:
+        self_check()
+    try:
+        problems = integrity_problems()
+        if problems:
+            fail_closed(problems)
+        from guard_config import config_path, load_config, passkey_path
+        from guard_engine import gate, load_passkey, make_context
+
+        data = json.load(sys.stdin)
+        cfg = load_config(config_path(os.environ))
+        decision = gate(data.get("tool_name", ""), data.get("tool_input") or {}, cfg,
+                        make_context(data.get("cwd")), load_passkey(passkey_path(os.environ)))
+    except SystemExit:
+        raise
+    except Exception as exc:  # fail closed on any guard error: exit 2 blocks the call
+        sys.stderr.write(f"PROD WRITE GUARD: guard error ({type(exc).__name__}: {exc}); failing closed\n")
+        sys.exit(2)
+    if decision.kind == "allow":
+        if decision.reason.startswith("approved:"):
+            print(json.dumps({"systemMessage": f"Prod write guard: phone approval used for {decision.reason[10:]}"}))
+        return
+    emit_deny(deny_message(decision))
+
+
+if __name__ == "__main__":
+    main()

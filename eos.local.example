@@ -50,3 +50,7 @@
 : "${EOS_MCP_PERSONAL_EMAILS:=}"
 : "${EOS_MCP_WORK_EMAILS:=}"
 : "${EOS_MCP_BRIDGE_SECRET:=}"
+
+# Optional prod write guard (docs/PROD_WRITE_GUARD.md). Space-separated Claude
+# profile dirs without the leading dot, for example "claude-work". Empty = off.
+: "${EOS_PROD_GUARD_CLAUDE_PROFILES:=}"

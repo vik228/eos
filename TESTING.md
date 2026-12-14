@@ -9,6 +9,7 @@ Run all checks:
 ~/personal/eos/tests/test_git_profiles.sh
 ~/personal/eos/tests/test_workspace_scripts.sh
 ~/personal/eos/tests/test_tools.sh
+~/personal/eos/tests/test_prod_guard.sh
 eos doctor
 ```
 
