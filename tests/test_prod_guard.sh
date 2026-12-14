@@ -63,8 +63,10 @@ if approve 0000000000000000 >/dev/null 2>&1; then fail "unknown id was approved"
 # Missing config fails closed; broken input fails closed.
 out="$(GUARD_CONFIG="$tmp/missing.json" hook Bash 'aws --profile acme-ro s3 ls')"
 grep -q 'failing closed' <<<"$out" || fail "missing config did not fail closed: $out"
-out="$(printf 'not json' | env -i HOME="$tmp/home" PATH=/usr/bin:/bin EOS_PROD_GUARD_STATE_DIR="$tmp/state" "$HOOK")"
-grep -q '"permissionDecision": "deny"' <<<"$out" || fail "bad input did not fail closed: $out"
+rc=0
+printf 'not json' | env -i HOME="$tmp/home" PATH=/usr/bin:/bin EOS_PROD_GUARD_STATE_DIR="$tmp/state" "$HOOK" \
+  >/dev/null 2>"$tmp/err" || rc=$?
+[[ "$rc" == 2 ]] && grep -q 'failing closed' "$tmp/err" || fail "bad input did not fail closed (exit $rc)"
 
 # Engine CLI is usable by other harnesses.
 printf '%s' '{"tool_name":"Bash","tool_input":{"command":"aws --profile acme-ro s3 ls"},"cwd":"/"}' \

@@ -6,7 +6,7 @@ allow            -> exit 0 with no output (normal permission rules still apply)
 approved once    -> exit 0 with a systemMessage noting the approval was used
 deny             -> permissionDecision deny; approvable calls include the exact
                     approve command for the user
-Any error inside the guard denies the call (fail closed).
+Any error inside the guard exits 2, which blocks the call (fail closed).
 """
 import json
 import os
@@ -35,9 +35,9 @@ def main() -> None:
         cfg = load_config(config_path(os.environ))
         decision = gate(data.get("tool_name", ""), data.get("tool_input") or {}, cfg,
                         make_context(data.get("cwd")))
-    except Exception as exc:  # fail closed on any guard error
-        emit_deny(f"PROD WRITE GUARD: guard error ({type(exc).__name__}: {exc}); failing closed")
-        return
+    except Exception as exc:  # fail closed on any guard error: exit 2 blocks the call
+        sys.stderr.write(f"PROD WRITE GUARD: guard error ({type(exc).__name__}: {exc}); failing closed\n")
+        sys.exit(2)
     if decision.kind == "allow":
         if decision.reason.startswith("approved:"):
             print(json.dumps({"systemMessage": f"Prod write guard: one-shot approval used for {decision.reason[10:]}"}))
