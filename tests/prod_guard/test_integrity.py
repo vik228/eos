@@ -168,6 +168,38 @@ class ManagedSettings(unittest.TestCase):
         self.assertEqual(self.installer.server_managed_sources(home), [str(home / ".claude-x" / "remote-settings.json")])
 
 
+class InstallSelfCheck(unittest.TestCase):
+    """The self-check runs as the user through sudo -u, so it gets the full group list."""
+
+    def test_self_check_runs_through_sudo_without_extra_groups(self):
+        installer = load_script(INSTALLER, "installer_self_check")
+        user = installer.pwd.getpwuid(os.getuid())
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp).resolve()
+            (tmp / "config.json").write_text(json.dumps(CONFIG))
+            (tmp / "passkey.json").write_text(json.dumps(TestAuthenticator().record()))
+            args = installer.argparse.Namespace(
+                prefix=str(tmp / "guard"), config=str(tmp / "config.json"), passkey=str(tmp / "passkey.json"),
+                allow_dirty=False)
+            failed = subprocess.CompletedProcess([], 1, "", "boom")
+            sudo_env = {"SUDO_UID": str(os.getuid()), "SUDO_GID": str(os.getgid())}
+            with unittest.mock.patch.object(installer.os, "geteuid", return_value=0), \
+                    unittest.mock.patch.dict(os.environ, sudo_env), \
+                    unittest.mock.patch.object(installer, "git", return_value=""), \
+                    unittest.mock.patch.object(installer, "chown_tree"), \
+                    unittest.mock.patch.object(installer.subprocess, "run", return_value=failed) as run, \
+                    self.assertRaises(SystemExit) as caught:
+                installer.install(args)
+            self.assertIn("self-check as", str(caught.exception))
+            self.assertFalse((tmp / "guard.new").exists(), "a failed self-check leaves nothing staged")
+        command, kwargs = run.call_args.args[0], run.call_args.kwargs
+        self.assertEqual(command[:7], ["/usr/bin/sudo", "-n", "-u", user.pw_name, "--", "/usr/bin/env", "-i"])
+        self.assertEqual(command[-2:], [str(tmp / "guard.new" / "eos-prod-guard"), "--self-check"])
+        self.assertIn(f"HOME={user.pw_dir}", command)
+        for key in ("user", "group", "extra_groups", "env"):
+            self.assertNotIn(key, kwargs)
+
+
 class HookOutput(unittest.TestCase):
     """The adapter's mapping, with the integrity check stubbed in-process only."""
 
