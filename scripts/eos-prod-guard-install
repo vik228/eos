@@ -259,9 +259,12 @@ def install(args) -> int:
         shutil.rmtree(staged)
     manifest = stage(staged, Path(args.config), Path(args.passkey), commit, owner_uid=uid)
     chown_tree(staged)
-    check = subprocess.run([str(staged / "eos-prod-guard"), "--self-check"], capture_output=True, text=True,
-                           user=uid, group=gid, extra_groups=os.getgrouplist(user.pw_name, gid),
-                           env={"PATH": "/usr/bin:/bin", "HOME": user.pw_dir}, cwd="/", check=False)
+    # sudo -u sets the user's full group list (initgroups); macOS often has more
+    # than NGROUPS_MAX groups, which subprocess extra_groups rejects.
+    check = subprocess.run(["/usr/bin/sudo", "-n", "-u", user.pw_name, "--", "/usr/bin/env", "-i",
+                            "PATH=/usr/bin:/bin", f"HOME={user.pw_dir}",
+                            str(staged / "eos-prod-guard"), "--self-check"],
+                           capture_output=True, text=True, cwd="/", check=False)
     if check.returncode != 0:
         shutil.rmtree(staged)
         raise SystemExit(f"self-check as {user.pw_name} failed; nothing installed:\n{check.stdout}{check.stderr}")
