@@ -1,0 +1,194 @@
+#!/usr/bin/python3 -I
+"""Install the EOS prod write guard as a root-owned copy the agent cannot change.
+
+Run it yourself with sudo, after reviewing the guard source. Never run it through an agent.
+
+  sudo eos-prod-guard-install [--prefix DIR] [--yes] [--allow-dirty]
+  sudo eos-prod-guard-install --uninstall [--prefix DIR]
+  eos-prod-guard-install --stage DIR          build the layout only (no root; used by tests)
+  eos-prod-guard-install --print-hook-command [--prefix DIR]
+
+The copy holds the engine, the Claude hook, the approval server, your local config
+(.prod-guard.local.json) and the registered passkey public key
+(.prod-guard.passkey.json), all root:wheel with modes 0755/0644, plus a manifest of
+SHA-256 hashes. The hook refuses to run if any of it, or a parent directory, can be
+changed by your user. Editing the repo changes nothing until you reinstall.
+"""
+import argparse
+import difflib
+import grp
+import hashlib
+import json
+import os
+import pwd
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+DEFAULT_PREFIX = Path("/usr/local/libexec/eos-prod-guard")
+ENGINE_SRC = ROOT / "configs" / "agents" / "prod-guard"
+HOOK_SRC = ROOT / "configs" / "agents" / "claude" / "hooks" / "eos-prod-guard"
+SERVER_SRC = ROOT / "scripts" / "eos-prod-guard-server"
+GUARD_PATHS = ["configs/agents/prod-guard", "configs/agents/claude/hooks/eos-prod-guard",
+               "scripts/eos-prod-guard-server", "scripts/eos-prod-guard-install"]
+MAX_FILE = 1_000_000
+
+
+def hook_command(prefix: Path) -> str:
+    """Claude hook command: missing install or any non-zero exit blocks the call (exit 2)."""
+    hook = prefix / "eos-prod-guard"
+    return (f"/bin/sh -c 'h={hook}; [ -x \"$h\" ] || {{ echo \"PROD WRITE GUARD: $h is not installed; "
+            f"failing closed\" >&2; exit 2; }}; \"$h\" || exit 2'")
+
+
+def read_source(path: Path, owner_uid=None) -> bytes:
+    """Read a source file without following symlinks; optionally require an owner."""
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    with os.fdopen(fd, "rb") as handle:
+        st = os.fstat(handle.fileno())
+        if not (st.st_mode & 0o170000 == 0o100000) or st.st_size > MAX_FILE:
+            raise SystemExit(f"{path} is not a regular file of sane size")
+        if owner_uid is not None and st.st_uid not in (owner_uid, 0):
+            raise SystemExit(f"{path} is owned by uid {st.st_uid}, not by you")
+        return handle.read()
+
+
+def stage(dest: Path, config: Path, passkey: Path, commit: str, owner_uid=None) -> dict:
+    files = {}
+    for src in sorted(ENGINE_SRC.glob("guard_*.py")):
+        files[src.name] = (read_source(src, owner_uid), 0o644)
+    files["eos-prod-guard"] = (read_source(HOOK_SRC, owner_uid), 0o755)
+    files["eos-prod-guard-server"] = (read_source(SERVER_SRC, owner_uid), 0o755)
+    files["config.json"] = (read_source(config, owner_uid), 0o644)
+    files["passkey.json"] = (read_source(passkey, owner_uid), 0o644)
+    for name in ("config.json", "passkey.json"):
+        try:
+            json.loads(files[name][0].decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise SystemExit(f"{name} source is not valid JSON: {exc}")
+    dest.mkdir(mode=0o755)
+    manifest = {"version": 1, "source_commit": commit, "installed_at": int(time.time()), "files": {}}
+    for name, (data, mode) in files.items():
+        path = dest / name
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, mode)
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(data)
+        os.chmod(path, mode)
+        manifest["files"][name] = hashlib.sha256(data).hexdigest()
+    (dest / "manifest.json").write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n")
+    os.chmod(dest / "manifest.json", 0o644)
+    return manifest
+
+
+def git(uid: int, gid: int, *args: str) -> str:
+    out = subprocess.run(["git", "-C", str(ROOT), *args], capture_output=True, text=True, check=False,
+                         user=uid, group=gid, env={"PATH": "/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin"})
+    return out.stdout.strip() if out.returncode == 0 else ""
+
+
+def chown_tree(path: Path) -> None:
+    for item in [path, *path.iterdir()]:
+        os.chown(item, 0, 0, follow_symlinks=False)
+
+
+def show_changes(prefix: Path, staged: Path, manifest: dict) -> None:
+    print(f"source commit: {manifest['source_commit'] or 'unknown'}")
+    old = {}
+    try:
+        old = json.loads((prefix / "manifest.json").read_text())["files"]
+    except (OSError, ValueError, KeyError):
+        print("no current install")
+    for name, digest in sorted(manifest["files"].items()):
+        if old and old.get(name) != digest:
+            print(f"  changed: {name}" if name in old else f"  new:     {name}")
+    for name in sorted(set(old) - set(manifest["files"])):
+        print(f"  removed: {name}")
+    try:
+        before = (prefix / "config.json").read_text().splitlines()
+    except OSError:
+        before = []
+    after = (staged / "config.json").read_text().splitlines()
+    diff = list(difflib.unified_diff(before, after, "installed config.json", "new config.json", lineterm=""))
+    print("\n".join(diff) if diff else "config.json unchanged")
+    key = json.loads((staged / "passkey.json").read_text())
+    print(f"passkey fingerprint: {key.get('fingerprint')} (rp_id {key.get('rp_id')})")
+    print("Compare it with the fingerprint `eos-prod-guard-server register` printed in your terminal.")
+
+
+def install(args) -> int:
+    if os.geteuid() != 0:
+        raise SystemExit("run with sudo (the copy must be root-owned)")
+    if "SUDO_UID" not in os.environ:
+        raise SystemExit("run through sudo from your normal user, so the agent user is known")
+    uid, gid = int(os.environ["SUDO_UID"]), int(os.environ["SUDO_GID"])
+    user = pwd.getpwuid(uid)
+    prefix = Path(os.path.abspath(args.prefix))
+    dirty = git(uid, gid, "status", "--porcelain", "--", *GUARD_PATHS)
+    if dirty and not args.allow_dirty:
+        raise SystemExit(f"uncommitted changes in guard files; review and commit them first:\n{dirty}")
+    commit = git(uid, gid, "rev-parse", "HEAD")
+    prefix.parent.mkdir(parents=True, exist_ok=True, mode=0o755)
+    staged = prefix.with_name(prefix.name + ".new")
+    if staged.exists():
+        shutil.rmtree(staged)
+    manifest = stage(staged, Path(args.config), Path(args.passkey), commit, owner_uid=uid)
+    chown_tree(staged)
+    check = subprocess.run([str(staged / "eos-prod-guard"), "--self-check"], capture_output=True, text=True,
+                           user=uid, group=gid, extra_groups=os.getgrouplist(user.pw_name, gid),
+                           env={"PATH": "/usr/bin:/bin", "HOME": user.pw_dir}, cwd="/", check=False)
+    if check.returncode != 0:
+        shutil.rmtree(staged)
+        raise SystemExit(f"self-check as {user.pw_name} failed; nothing installed:\n{check.stdout}{check.stderr}")
+    show_changes(prefix, staged, manifest)
+    if not args.yes and input(f"Install to {prefix}? [y/N] ").strip().lower() != "y":
+        shutil.rmtree(staged)
+        print("not installed")
+        return 1
+    old = prefix.with_name(f"{prefix.name}.old.{int(time.time())}")
+    if prefix.exists():
+        os.rename(prefix, old)
+    os.rename(staged, prefix)
+    if old.exists():
+        shutil.rmtree(old)
+    print(f"installed to {prefix} ({grp.getgrgid(0).gr_name}-owned)\n{check.stdout.strip()}")
+    print(f"Claude hook command:\n  {hook_command(prefix)}")
+    return 0
+
+
+def uninstall(args) -> int:
+    if os.geteuid() != 0:
+        raise SystemExit("run with sudo")
+    prefix = Path(os.path.abspath(args.prefix))
+    if not (prefix / "manifest.json").is_file():
+        raise SystemExit(f"{prefix} is not a prod guard install")
+    shutil.rmtree(prefix)
+    print(f"removed {prefix}. Remove the hook entry from Claude settings too, or every call is blocked.")
+    return 0
+
+
+def main(argv: list) -> int:
+    parser = argparse.ArgumentParser(prog="eos-prod-guard-install", description=__doc__.split("\n\n")[0])
+    parser.add_argument("--prefix", default=str(DEFAULT_PREFIX))
+    parser.add_argument("--config", default=str(ROOT / ".prod-guard.local.json"))
+    parser.add_argument("--passkey", default=str(ROOT / ".prod-guard.passkey.json"))
+    parser.add_argument("--yes", action="store_true", help="do not ask for confirmation")
+    parser.add_argument("--allow-dirty", action="store_true", help="install with uncommitted guard changes")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--stage", metavar="DIR", help="build the layout into DIR without installing")
+    mode.add_argument("--uninstall", action="store_true")
+    mode.add_argument("--print-hook-command", action="store_true")
+    args = parser.parse_args(argv)
+    if args.print_hook_command:
+        print(hook_command(Path(os.path.abspath(args.prefix))))
+        return 0
+    if args.stage:
+        stage(Path(args.stage), Path(args.config), Path(args.passkey), "")
+        return 0
+    return uninstall(args) if args.uninstall else install(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

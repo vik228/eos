@@ -2,7 +2,10 @@
 
 Global flags may appear anywhere in the argv. The operation is classified with
 an explicit read-only allowlist; anything unknown or unparseable is "unknown",
-which the guard treats as a write.
+which the guard treats as a write. Calls that hand out credentials (export,
+session tokens, role assumption, reading secret keys from the config) are
+"mint": they need approval on admin or unlisted profiles, because they would
+put that profile's power into the agent's context.
 """
 from __future__ import annotations
 
@@ -18,8 +21,17 @@ GLOBAL_BOOL_FLAGS = {
     "--debug", "--no-verify-ssl", "--no-paginate", "--no-sign-request", "--no-cli-pager",
     "--cli-auto-prompt", "--no-cli-auto-prompt",
 }
-# Credential and local CLI setup; never touches account resources.
+# Credential and local CLI setup; never touches account resources. Minting
+# subcommands below are checked first.
 LOCAL_SERVICES = {"sso", "login", "configure", "help"}
+MINT_PAIRS = {
+    ("configure", "export-credentials"), ("sts", "get-session-token"), ("sts", "get-federation-token"),
+    ("sts", "assume-role"), ("sts", "assume-role-with-saml"), ("sts", "assume-role-with-web-identity"),
+    ("sts", "assume-root"), ("sso", "get-role-credentials"),
+}
+# Minting that does not depend on the selected profile (the role is an argument).
+MINT_ALWAYS = {("sso", "get-role-credentials")}
+SECRET_CONFIG_KEY_RE = re.compile(r"(secret|session_token|security_token|access_key)", re.I)
 
 READ_PREFIXES = (
     "get-", "list-", "describe-", "head-", "batch-get-", "lookup-", "search-", "filter-",
@@ -28,7 +40,6 @@ READ_PREFIXES = (
 READ_EXACT = {"query", "scan", "wait", "help", "select-object-content"}
 READ_PAIRS = {
     ("logs", "tail"), ("logs", "start-query"), ("logs", "stop-query"), ("logs", "start-live-tail"),
-    ("sts", "assume-role"), ("sts", "assume-role-with-saml"), ("sts", "assume-role-with-web-identity"),
     ("eks", "update-kubeconfig"), ("iam", "generate-credential-report"),
     ("iam", "generate-service-last-accessed-details"),
 }
@@ -53,13 +64,19 @@ MISSING = object()
 
 @dataclass
 class AwsCall:
-    kind: str  # local | read | write | unknown
+    kind: str  # local | read | mint | write | unknown
     desc: str
     profile: object = MISSING  # raw --profile value, or MISSING
 
 
+def is_mint_operation(service: str, operation: str) -> bool:
+    return (service.lower(), operation.lower()) in MINT_PAIRS
+
+
 def is_read_operation(service: str, operation: str) -> bool:
     op = operation.lower()
+    if is_mint_operation(service, op):
+        return False
     return op in READ_EXACT or op.startswith(READ_PREFIXES) or (service.lower(), op) in READ_PAIRS
 
 
@@ -133,6 +150,12 @@ def parse_aws(args: list) -> AwsCall:
     if not positionals:
         return AwsCall("unknown", "no service", profile)
     service = positionals[0]
+    op = positionals[1] if len(positionals) > 1 else ""
+    if is_mint_operation(service, op):
+        kind = "mint_always" if (service, op) in MINT_ALWAYS else "mint"
+        return AwsCall(kind, f"{service} {op}", profile)
+    if service == "configure" and op == "get" and any(SECRET_CONFIG_KEY_RE.search(a) for a in rest):
+        return AwsCall("mint", "configure get of a secret key", profile)
     if service in LOCAL_SERVICES:
         return AwsCall("local", service, profile)
     if len(positionals) < 2:

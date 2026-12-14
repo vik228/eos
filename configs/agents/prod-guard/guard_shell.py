@@ -74,6 +74,19 @@ WRITE_WORD_RE = re.compile(
     r"|(\b(terraform|tofu)\s+(apply|destroy|import)\b)"
     r"|(\bhelm\s+(install|upgrade|uninstall|delete|rollback)\b)"
     r"|(\.(delete|put|upload|create|update)\w*\()")
+# Code that hides what it calls. Static scanning cannot see through these, so
+# together with any cloud or prod marker they need approval. This is an
+# accident guard, not a defence against an agent that wants to hide.
+OBFUSCATION_RE = re.compile(
+    r"__import__|\bimportlib\b|\bexec\s*\(|\beval\s*\(|\bcompile\s*\(|\bbase64\b|\b[ab]64decode\b"
+    r"|\bcodecs\b|\bbytes\.fromhex\b|\bmarshal\b|\bpickle\b|\batob\s*\(|\bnew\s+Function\b|\bFunction\s*\("
+    r"|\bgetattr\s*\([^)]*?(\+|\bjoin\b|%|\bformat\b|\bchr\s*\(|\bf[\"']|\[)"
+    r"|\brequire\s*\([^)]*\+|\bsend\s*\(\s*\(?[^)]*\+")
+CLOUD_MARKER_RE = re.compile(
+    r"\b(aws|amazonaws|boto3?|botocore|kubectl|kubernetes|kubeconfig|terraform|tofu|helm|argocd|gcloud|gsutil"
+    r"|bigquery|azure|psql|clickhouse|credentials|region_name|profile_name|endpoint_url|Bucket)\b"
+    r"|['\"](s3|ec2|sts|iam|rds|lambda|dynamodb|kms|ssm|secretsmanager|eks|ecs|cloudformation|route53|sqs|sns"
+    r"|organizations|logs)['\"]|\b(client|resource|Session)\s*\(|\barn:aws|\bAWS_[A-Z_]+", re.I)
 UNRESOLVED_PROFILE_RE = re.compile(r"--profile[=\s]+[\"']?\$|profile_name\s*=\s*(?![\"'\s])")
 MAX_SCRIPT_BYTES = 1_000_000
 
@@ -112,6 +125,27 @@ def mention_scan(text: str, cfg: GuardConfig) -> Optional[str]:
         if write:
             return f"mentions {cloud.group(1)} with a write-style operation ({write.group(0).strip()})"
     return None
+
+
+def obfuscation_reason(code: str, context: str, cfg: GuardConfig) -> Optional[str]:
+    """Obfuscation primitive in the code plus a cloud or prod marker anywhere."""
+    primitive = OBFUSCATION_RE.search(code)
+    if not primitive:
+        return None
+    text = f"{code}\n{context}"
+    marker = CLOUD_MARKER_RE.search(text)
+    label = marker.group(0) if marker else None
+    if label is None:
+        label = next((p for p in sorted(cfg.admin_aws_profiles)
+                      if re.search(r"(?<![\w-])" + re.escape(p) + r"(?![\w-])", text)), None)
+    if label is None and cfg.has_prod_marker(text):
+        label = "a production marker"
+    if label is None and cfg.strict:
+        label = "unknown markers while the guard config is unavailable"
+    if label is None:
+        return None
+    return (f"hides what it calls ({primitive.group(0).strip()}) near a cloud or prod marker "
+            f"({label}); static checks cannot see through this")
 
 
 def tokenize(text: str) -> list:
@@ -276,7 +310,7 @@ class ShellAnalyzer:
 
     def wrapper_reason(self, assigns: dict, argv: list) -> Optional[str]:
         text = " ".join([f"{k}={v}" for k, v in assigns.items()] + argv + [self.root_text])
-        reason = mention_scan(text, self.cfg)
+        reason = mention_scan(text, self.cfg) or obfuscation_reason(text, "", self.cfg)
         return f"wrapper command {reason}" if reason else None
 
     def read_file(self, raw: Optional[str], env: dict) -> tuple:
@@ -442,8 +476,14 @@ class ShellAnalyzer:
         call = parse_aws(args)
         if call.kind == "local":
             return None
+        if call.kind == "mint_always":
+            return f"aws {call.desc} mints credentials for a role named in the command"
         profile = self.effective_profile(call.profile, env)
         label = "an unresolvable profile variable" if profile is None else f"profile {profile}"
+        if call.kind == "mint":
+            if self.cfg.profile_is_admin(profile):
+                return f"aws {call.desc} mints credentials for admin or unlisted {label}"
+            return None
         if call.kind == "read":
             if self.cfg.profile_is_admin(profile):
                 return f"aws {call.desc} uses admin or unlisted {label}"
@@ -528,7 +568,8 @@ class ShellAnalyzer:
             arg = args[i]
             if arg in ("-c", "-e", "-E", "--eval", "-p", "--print"):
                 code = args[i + 1] if i + 1 < len(args) else ""
-                reason = mention_scan(code, self.cfg)
+                context = " ".join([f"{k}={v}" for k, v in assigns.items()] + [self.root_text])
+                reason = mention_scan(code, self.cfg) or obfuscation_reason(code, context, self.cfg)
                 return f"inline script {reason}" if reason else self.wrapper_reason(assigns, argv)
             if arg == "-m":
                 return self.wrapper_reason(assigns, argv)
@@ -579,7 +620,7 @@ class ShellAnalyzer:
             reason = self.child(env).analyze(content)
             if reason:
                 return f"script {path.name}: {reason}"
-        reason = mention_scan(content, self.cfg)
+        reason = mention_scan(content, self.cfg) or obfuscation_reason(content, self.root_text, self.cfg)
         return f"script {path.name} {reason}" if reason else None
 
     @staticmethod

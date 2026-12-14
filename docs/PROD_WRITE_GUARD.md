@@ -1,67 +1,124 @@
 # Prod Write Guard
 
 The prod write guard is a tool-call hook that stops coding agents from changing
-production by mistake. Reads go through. Writes to production, and any use of
-an admin profile, need a one-shot approval that only you can give, bound to
-the exact call.
+production by mistake. Reads go through. Writes to production, credential
+minting, and any use of an admin profile need a one-shot approval that only you
+can give, on your phone, with a passkey, bound to the exact call.
 
-It is opt-in. Nothing is installed until you configure it and register it.
+It is opt-in. Nothing is installed until you configure it, register a passkey,
+and run the installer yourself.
+
+What it is and is not:
+
+- The **guard** is an accident guard with a strong approval step. The approval
+  cannot be forged by an agent (it is a passkey signature checked against a
+  public key), and the guard code cannot be edited by an agent (it runs from a
+  root-owned copy). The classification of commands is static and can be evaded
+  by an agent that is trying to hide what it does.
+- The **hard boundary** is credentials. Keep admin credentials away from your
+  user and issue them only through the passkey-gated broker described in
+  [ADR 0008](../adr/0008-phone-approval-for-prod-writes.md). The guard is the
+  UX on top of that.
 
 ## What it decides
-
-For every guarded tool call the engine returns one of:
 
 | Decision | Meaning |
 |---|---|
 | `allow` | Not a guarded write. Normal agent permissions still apply. |
-| `needs_approval` | A guarded write. Denied unless you approved this exact call. |
-| `deny` | Never allowed, not even with approval: the call touches the approval state, the approve command, or the guard config. |
+| `needs_approval` | A guarded write. Denied unless you approved this exact call on your phone. |
+| `deny` | Never allowed: the call touches the approval state, the passkey staging file, the guard config, or the human-only commands (`eos-prod-guard-install`, `eos-prod-guard-server`). |
 
 What needs approval:
 
 - **AWS CLI**: any operation outside the read-only allowlist, on any profile.
-  Global flags (`--profile`, `--region`, `--output`, ...) are parsed wherever
-  they appear. Read-only means `get-*`, `list-*`, `describe-*`, `head-*`,
-  `batch-get-*`, `lookup-*`, `search-*`, `filter-*`, `query`, `scan`, `wait`,
-  a few explicit pairs (`logs tail`, `logs start-query`, `sts assume-role`,
-  `eks update-kubeconfig`), `s3 ls`, and `s3 cp`/`s3 sync` only to a local
+  Global flags are parsed wherever they appear. Read-only means `get-*`,
+  `list-*`, `describe-*`, `head-*`, `batch-get-*`, `lookup-*`, `search-*`,
+  `filter-*`, `query`, `scan`, `wait`, a few explicit pairs (`logs tail`,
+  `eks update-kubeconfig`), `s3 ls`, and `s3 cp`/`s3 sync` to a local
   destination. Unknown or unparseable commands count as writes.
-- **Admin or unknown profiles**: any AWS call (read or write) using an admin
-  profile, a profile not listed as read-only (unless you set
-  `unlisted_profiles_are_admin` to false), or a profile taken from a variable
-  the guard cannot resolve (`--profile "$P"`, `AWS_PROFILE=$X`). `sso`,
-  `login` and `configure` stay allowed so you can refresh credentials.
+- **Credential minting** on an admin or unlisted profile:
+  `configure export-credentials`, `configure get` of a secret key or token,
+  `sts get-session-token`, `sts get-federation-token`, `sts assume-role*`,
+  `sts assume-root`. `sso get-role-credentials` always needs approval because
+  the role is named in the command. `sso login`, `login`, and other
+  `configure` subcommands stay allowed so you can refresh credentials.
+- **Admin or unknown profiles**: any AWS call using an admin profile, a profile
+  not listed as read-only (unless `unlisted_profiles_are_admin` is false), or a
+  profile taken from a variable the guard cannot resolve.
 - **Scripts and wrappers**: `./x.sh`, `bash x.sh`, `sh -c`, `source`, `eval`,
   `env`, `xargs`, `sudo`, `timeout`, `python file.py`, `python -c`, `make`,
-  `npm`/`uv run` and similar, and scripts on your `PATH` under your home
-  directory. The guard reads the local script (and Makefile or
-  `package.json`) and requires approval when the command line, its env
-  assignments, or the script mention an admin profile, `AWS_PROFILE`, a
-  profile variable, a configured production marker, or a cloud tool together
-  with a delete/put/create style operation. Shell scripts are also analyzed
-  command by command with variables passed in, so `PROFILE=<admin> ./x.sh`
-  where `x.sh` runs `aws --profile "$PROFILE" ...` is caught.
-- **kubectl** write verbs (`apply`, `delete`, `exec`, `scale`, `rollout
-  restart`, ...) on a production context, or when the context cannot be
-  determined (`--kubeconfig` without `--context`, no current context).
-- **terraform/tofu** `apply`, `destroy`, `import`, `state rm|mv|push`, ...;
+  `npm`/`uv run` and similar. The guard reads the local script and requires
+  approval when the command line or the script mentions an admin profile,
+  `AWS_PROFILE`, a profile variable, a production marker, or a cloud tool with a
+  delete/put/create style operation. Shell scripts are analyzed command by
+  command with variables passed in.
+- **Obfuscated code near cloud or prod markers**: inline interpreter code
+  (`python -c`, `node -e`, ...) or a script file that uses `__import__`,
+  `importlib`, `exec`, `eval`, `compile`, `base64`, `codecs`, `marshal`,
+  `pickle`, `getattr` with a built string, `require` with a built string, and
+  similar, together with any cloud or prod marker anywhere in the code or the
+  command line (`aws`, `boto3`, a quoted service name such as `'s3'`,
+  `client(`, `Bucket`, `AWS_*`, an admin profile, a configured prod marker).
+  The only read-only signal the guard trusts is a `readonly_commands` entry.
+- **kubectl** write verbs on a production context or an unknown context;
+  **terraform/tofu** `apply`, `destroy`, `import`, `state rm|mv|push`;
   **helm** `install|upgrade|uninstall|rollback`; **argocd** `app sync|delete|...`.
 - **psql / clickhouse-client** write or DDL SQL when a production marker
   appears in the command or its environment.
-- **aws-mcp**: `run_script` passes only if a static scan (Python `ast`) finds
-  nothing but literal `call_boto3(service_name="...", operation_name="...")`
-  calls whose operation is on the read-only allowlist. Dynamic operation
-  names, `**kwargs`, aliases of `call_boto3`, `getattr`/`eval`/`exec`,
-  dunder attributes, imports of `boto3`, and other `aws_mcp` helpers all need
-  approval. Presigned URLs pass only when every request is a download.
-  Documentation and region tools pass. Any other aws-mcp tool needs approval.
+- **aws-mcp**: `run_script` passes only if a static scan finds nothing but
+  literal read-only `call_boto3(...)` calls. Credential minting operations
+  (`AssumeRole`, `GetSessionToken`, ...) need approval. Presigned URLs pass only
+  when download-only. Any other aws-mcp tool outside the read list needs
+  approval.
 - **Other MCP servers** you list in the config: tools whose name matches a
   write pattern, and SQL tools whose query is a write.
 
-## Configuration
+**Static scanning is not adversary-proof.** A determined agent can hide a call
+from any pattern (fully encoded payloads, code fetched at run time, a program
+outside your home directory, a fake `kubectl` on `PATH` that reports a dev
+context). These rules catch mistakes and lazy bypasses. Use the credential
+broker for the real boundary.
 
-All environment-specific values live in an ignored local file. Nothing
-private belongs in the repository.
+## How approval works
+
+1. A guarded call is denied. The hook records a pending request in
+   `~/.local/state/eos/prod-guard/pending/`: the full call, the reason,
+   `action_id` (SHA-256 of the tool name and full input), a random nonce, and an
+   expiry (10 minutes by default).
+2. The hook sends a notification with a link (ntfy or a Slack webhook). The
+   notification is only a pointer, never the approval. By default it contains
+   only a short request id and the link.
+3. You open the link on your phone. The local approval server shows the exact
+   call, rebuilt from the stored call, and asks for your passkey over the
+   challenge `sha256(domain, action_id, nonce, expiry)`.
+4. The server checks the assertion and stores it next to the request.
+5. When the agent retries the identical call, the hook rebuilds `action_id` from
+   the call it is about to run, rebuilds the challenge, and verifies the
+   signature, challenge, origin, rpId hash, user presence and verification,
+   sign count, credential id, and expiry against the registered public key. It
+   allows the call once and records the nonce as used.
+
+The verifier holds only a public key. Nothing in the state directory is
+trusted: a forged `approval.json`, a forged assertion made with another key, an
+edited expiry, or a pending request whose displayed call was swapped all fail
+verification. Everything is logged to `audit.log` (mode 600).
+
+## Files
+
+| Path | What | Who can change it |
+|---|---|---|
+| `configs/agents/prod-guard/`, the hook, `scripts/eos-prod-guard-*` | Source in the checkout | You and agents. Changes take effect only when you reinstall. |
+| `.prod-guard.local.json` | Your config (ignored by Git) | Copied into the install. |
+| `.prod-guard.passkey.json` | Registered public key (ignored by Git) | Copied into the install. |
+| `/usr/local/libexec/eos-prod-guard/` | The installed copy: engine, hook, server, `config.json`, `passkey.json`, `manifest.json` | root only (`root:wheel`, 0755/0644). |
+| `~/.local/state/eos/prod-guard/` | Pending requests, assertions, used nonces, audit log | Your user. Untrusted by design. |
+
+The installed hook refuses to run, and blocks the call with exit 2, if any of
+its files, the config, the passkey, the Python interpreter, or any parent
+directory can be changed by the current user, or if the files do not match the
+manifest. `eos-prod-guard --self-check` shows the status.
+
+## Configuration
 
 ```bash
 cd ~/personal/eos
@@ -82,134 +139,221 @@ $EDITOR .prod-guard.local.json
 | `aws_mcp_servers` | MCP server names that are the AWS MCP server. Default `["aws-mcp", "aws_mcp"]`. |
 | `mcp_write_tools` | `{"prefix": "mcp__server__", "write_pattern": "<regex on tool name>"}` |
 | `mcp_sql_tools` | `{"prefix": "mcp__server__", "fields": ["query"]}` |
+| `approval.rp_id` | Passkey relying party id: the host name you open on the phone, for example `approve.example.com`. Not an IP address. |
+| `approval.origin` | Exact page origin, `https://` on `rp_id` or a subdomain (`http://localhost:<port>` only for desktop testing). |
+| `approval.listen_host`, `approval.listen_port` | Where the server listens. Loopback only (`127.0.0.1`, `::1`, `localhost`); default port 8765. |
+| `approval.ttl_seconds` | Request lifetime, 60 to 900, default 600. |
+| `approval.notifier` | `{"kind": "none"}`, `{"kind": "ntfy", "url": "https://..."}` or `{"kind": "slack_webhook", "url": "https://hooks.slack.com/..."}`; `include_reason` (default false) adds the reason to the message. |
 
-The file path defaults to `.prod-guard.local.json` in the EOS checkout and can
-be overridden with `EOS_PROD_GUARD_CONFIG` in the agent's environment.
+**Fail closed.** If the config is missing, unreadable, not valid JSON, has an
+unknown key, or has a wrong type (including the `approval` section), the guard
+runs in strict mode: every profile is admin, every cluster is production, and
+nothing can be approved. Without a registered passkey or `approval` section,
+guarded calls are denied with no approval link.
 
-**Fail closed.** If the file is missing, unreadable, not valid JSON, has an
-unknown key, or has a wrong type, the guard runs in strict mode: every profile
-is admin, every cluster is production, every SQL write is production, and
-aws-mcp `run_script` always needs approval. The deny reason says
-`failing closed` and names the problem. Unrelated commands such as `git
-status` still pass.
-
-Check a decision without installing anything:
+Check a decision without installing anything (a dry run from the checkout):
 
 ```bash
 printf '%s' '{"tool_name":"Bash","tool_input":{"command":"aws --profile my-ro s3 ls"},"cwd":"'"$PWD"'"}' \
   | python3 configs/agents/prod-guard/guard_engine.py
 ```
 
-## Approving a call
+## Reaching the server from your phone
 
-When a call is denied, the reason ends with a command like:
+WebAuthn needs HTTPS on a real host name, and the server listens on loopback
+only. Put one of these in front. Never bind the server to a public interface.
 
-```text
-! ~/personal/eos/scripts/eos-prod-guard-approve 3f9c0a1b2c4d5e6f
+**Cloudflare Tunnel plus Cloudflare Access.** Exposing the approval page on the
+internet is allowed only behind Cloudflare Access (or an equivalent identity
+gate), never as an open public URL. The passkey is still the real gate; Access
+keeps the page and its call details away from everyone else.
+
+```bash
+cloudflared tunnel login
+cloudflared tunnel create eos-approve
+cloudflared tunnel route dns eos-approve approve.example.com
+cat > ~/.cloudflared/eos-approve.yml <<'EOF'
+tunnel: eos-approve
+credentials-file: /Users/<you>/.cloudflared/<tunnel-id>.json
+ingress:
+  - hostname: approve.example.com
+    service: http://127.0.0.1:8765
+  - service: http_status:404
+EOF
+cloudflared tunnel --config ~/.cloudflared/eos-approve.yml run eos-approve
 ```
 
-Type it yourself in the Claude Code prompt (the `!` prefix runs it in your
-shell, outside the agent's tools), or run it in your own terminal. It prints
-the exact call you are approving. The approval:
+In the Cloudflare Zero Trust dashboard add a self-hosted Access application for
+`approve.example.com` with a policy that allows only your identity, and a short
+session. Then set `approval.rp_id` to `approve.example.com` and
+`approval.origin` to `https://approve.example.com`.
 
-- covers only the call with that id (a hash of the tool name and full input),
-- works once and expires after 10 minutes,
-- is recorded in `~/.local/state/eos/prod-guard/audit.log` (mode 600) along
-  with every needs-approval and consumed event.
+**Tailscale Serve (private alternative).** Nothing is public; the phone needs
+Tailscale running.
 
-`eos-prod-guard-approve --list` shows pending calls. The state directory can
-be moved with `EOS_PROD_GUARD_STATE_DIR`. Agent tool calls that mention the
-approve command or the state directory are always denied.
+```bash
+tailscale serve --bg --https=443 http://127.0.0.1:8765
+```
 
-## Install for Claude Code
+Use the machine's `https://<machine>.<tailnet>.ts.net` name as `origin` and its
+host name as `rp_id`. Do not use Tailscale Funnel.
 
-Do this yourself after reviewing the code. Replace `<profile>` with your
-Claude config directory, for example `.claude-work`.
+The passkey is bound to `rp_id`. Changing the host name means registering a
+new passkey and reinstalling.
 
-1. **Back up the current settings and any existing guard.**
+## Install
+
+Do every step yourself, in your own terminal. Never let an agent run them.
+
+1. **Review and commit** the guard source you are about to trust:
+
+   ```bash
+   cd ~/personal/eos
+   git status && git log -1
+   git diff origin/main -- configs/agents/prod-guard configs/agents/claude/hooks/eos-prod-guard scripts/eos-prod-guard-*
+   ```
+
+   The installer refuses uncommitted changes to guard files.
+
+2. **Write the config** (see Configuration) with the `approval` section, and
+   start the tunnel (see above).
+
+3. **Register the phone passkey** (one time):
+
+   ```bash
+   scripts/eos-prod-guard-server register
+   ```
+
+   Open the printed `https://<rp_id>/register/<token>` link on your phone and
+   create the passkey in the phone's own passkey store with Face ID, Touch ID,
+   or a PIN. The command writes only the public key to
+   `.prod-guard.passkey.json` and prints its fingerprint. Write the fingerprint
+   down.
+
+4. **Install the root-owned copy:**
+
+   ```bash
+   sudo scripts/eos-prod-guard-install
+   ```
+
+   It stages the copy next to `/usr/local/libexec/eos-prod-guard`, runs the
+   hook's self-check as your user, and shows the source commit, the config diff
+   against the current install, and the passkey fingerprint. Confirm only if the
+   fingerprint matches step 3. Use `--prefix` for another location; every parent
+   directory must be root-owned.
+
+5. **Start the approval server** from the install, in a terminal or tmux window
+   you keep open (or a user LaunchAgent that runs the same command):
+
+   ```bash
+   /usr/local/libexec/eos-prod-guard/eos-prod-guard-server serve
+   ```
+
+6. **Check:** `/usr/local/libexec/eos-prod-guard/eos-prod-guard --self-check`
+   prints `trusted`, the origin, and the passkey fingerprint.
+
+7. **Back up Claude settings**, replacing `<profile>` with your Claude config
+   directory (for example `.claude-work`):
 
    ```bash
    stamp="$(date +%Y%m%d-%H%M%S)"
    mkdir -p ~/personal/eos/backups/prod-guard-$stamp
    cp -a ~/<profile>/settings.json ~/personal/eos/backups/prod-guard-$stamp/
-   cp -a ~/<profile>/hooks ~/personal/eos/backups/prod-guard-$stamp/ 2>/dev/null || true
    ```
 
-2. **Write and check the config** (see Configuration). Try a few commands you
-   run often through the engine CLI above.
-
-3. **Register the hook.** Either let EOS render it:
+8. **Register the hook.** Either let EOS render it, by adding to `.eos.local`:
 
    ```bash
-   # in .eos.local
    : "${EOS_PROD_GUARD_CLAUDE_PROFILES:=claude-work}"
+   # optional, when installed elsewhere:
+   # : "${EOS_PROD_GUARD_PREFIX:=/usr/local/libexec/eos-prod-guard}"
    ```
 
-   then run `scripts/install-agent-instructions --agent claude` (or
-   `scripts/merge-agent-settings`). Rendering adds the guard first in
-   `PreToolUse` for the listed profiles only and removes it from any profile
-   that is no longer listed. It never touches other hook entries.
-
-   Or add it by hand at the start of `hooks.PreToolUse` in
-   `~/<profile>/settings.json`:
+   and running `scripts/merge-agent-settings`. Rendering puts the guard first
+   in `PreToolUse` for the listed profiles, removes earlier guard entries, and
+   removes it from profiles no longer listed. Or add it by hand at the start of
+   `hooks.PreToolUse`:
 
    ```json
    {
      "matcher": "Bash|Read|Write|Edit|MultiEdit|NotebookEdit|Grep|Glob|mcp__.*",
-     "hooks": [{"type": "command", "command": "/absolute/path/to/eos/configs/agents/claude/hooks/eos-prod-guard",
+     "hooks": [{"type": "command", "command": "<output of scripts/eos-prod-guard-install --print-hook-command>",
                 "timeout": 15, "statusMessage": "Prod write guard"}]
    }
    ```
 
-4. **Remove the previous guard entry**, if you had one, from
-   `hooks.PreToolUse`. Two guards both run, and a deny from either wins, so
-   the old one would keep blocking reads. Install the new entry first so
-   there is no unguarded moment.
+   The command is a small `/bin/sh` wrapper: if the install is missing, or the
+   hook exits non-zero for any reason, it exits 2, which blocks the call.
 
-5. **Verify** in a new session: a read on a read-only profile runs; an admin
-   write is denied with an approve command; that command allows it once.
+9. **Verify** in a new session: a read on a read-only profile runs; an admin
+   write is denied with a link; approving on the phone lets the identical retry
+   run once; the next identical call is denied again.
+
+Reinstall (step 4) after every change to the guard source, the config, or the
+passkey. Editing the repo alone changes nothing.
 
 ## Rollback
 
 ```bash
 cp -a ~/personal/eos/backups/prod-guard-<stamp>/settings.json ~/<profile>/settings.json
+sudo scripts/eos-prod-guard-install --uninstall
 ```
 
-If you used rendering, also clear `EOS_PROD_GUARD_CLAUDE_PROFILES` in
-`.eos.local`, otherwise the next merge adds the guard again. Approval state in
-`~/.local/state/eos/prod-guard` can be deleted at any time.
+Restore settings first: with the hook entry still present and the install
+removed, every tool call is blocked. If you used rendering, also clear
+`EOS_PROD_GUARD_CLAUDE_PROFILES` in `.eos.local`. The state directory can be
+deleted at any time.
 
 ## Other harnesses
 
-The engine has no Claude dependency. `guard_engine.py --gate` reads
-`{"tool_name", "tool_input", "cwd"}` on stdin, applies the approval step, and
-prints `{"kind": "allow"|"deny", "reason", "action_id"}`. An adapter only maps
-that to its harness:
+The engine has no Claude dependency. An adapter calls the installed copy:
 
-- **Codex**: a `PreToolUse` command hook in `~/.codex*/hooks.json`, like the
-  existing EOS hook. Codex sends shell calls with `tool_name` and a `command`
-  that may be a list; the engine accepts both. Block with
-  `{"decision": "block", "reason": ...}` and never emit `"continue": false`.
-  There is no in-prompt `!` shell that bypasses hooks in every Codex version,
-  so run the approve command in your own terminal. Which MCP calls reach
-  Codex `PreToolUse` depends on the Codex version and must be tested before
-  relying on it.
-- **opencode**: a plugin with a `tool.execute.before` handler that spawns
-  `python3 guard_engine.py --gate` with the tool name and args (`bash` maps to
-  the shell rules) and throws an error with the reason on `deny`.
+```bash
+/usr/bin/python3 -I /usr/local/libexec/eos-prod-guard/guard_engine.py --gate
+```
+
+It reads `{"tool_name", "tool_input", "cwd"}` on stdin and prints
+`{"kind": "allow"|"deny", "reason", "action_id", "approval_url", "expires_at"}`.
+`--gate` refuses (exit 2) outside a trusted install; the adapter must treat any
+non-zero exit as a block.
+
+- **Codex**: a `PreToolUse` command hook in `~/.codex*/hooks.json`. Codex sends
+  shell calls with a `command` that may be a list; the engine accepts both.
+  Block with `{"decision": "block", "reason": ...}`. Which MCP calls reach Codex
+  `PreToolUse` depends on the Codex version; test before relying on it.
+- **opencode**: a plugin with a `tool.execute.before` handler that spawns the
+  command above and throws with the reason on `deny` or a non-zero exit.
 
 Both are documented, not shipped, until they are tested against the real
 harnesses.
 
-## Limits
+## Limits and remaining risks
 
-The guard catches mistakes and the bypasses listed above. It is not a sandbox:
-an agent running shell commands as your user can, with enough effort, defeat
-any check that runs as your user, for example by building a path from pieces
-or rewriting the hook. Keep admin credentials short-lived and behind a second
-factor. See [ADR 0008](../adr/0008-phone-approval-for-prod-writes.md) for the
-approval design that moves the final yes off the machine.
-
-Content the guard cannot read (a script piped in from the network, a program
-outside your home directory, a Python module run with `-m`) is judged only by
-its command line.
+- **Static classification is evadable** (see above). The broker is the boundary.
+- **Claude settings are user-writable.** An agent could remove the hook entry
+  from `settings.json`; Claude Code may pick that up in a later session.
+  Hardening: put the hook in Claude Code managed settings (root-owned) with
+  managed hooks only; this is not automated here.
+- **The approval server runs as your user.** An agent could stop it and serve a
+  look-alike page on the same port that shows a harmless call while asking you
+  to sign the challenge of a harmful pending request. Check that the request id
+  on the page matches the one in the agent's deny message. Hardening: run the
+  server under a separate account.
+- **Replay within the expiry window.** The used-nonce ledger lives in your
+  user's state directory. An agent that copies an assertion before it is used
+  and later deletes the used marker can run the same approved call a second
+  time before it expires (10 minutes at most). The broker example keeps its
+  ledger root-only.
+- **Sign counter** lives in user state too, and synced passkeys report 0, so
+  cloned-authenticator detection is weak.
+- **Synced passkeys** may also exist on the Mac. An agent with browser control
+  can start a ceremony there, but finishing it still needs your Touch ID or
+  password. Prefer a device-bound passkey or a hardware key if you have one.
+- **Registration and install trust you.** The staging file and the installer
+  are user-writable before install. Compare the fingerprint, review the diff,
+  and keep the guard files committed.
+- **Notifications go to a third party.** They carry only a link and a short id
+  by default. A leaked ntfy topic or Slack webhook lets someone send fake
+  notifications, which grant nothing.
+- **Fail closed means blocked.** A broken install or config blocks every call
+  the hook sees until you fix it or remove the hook entry.

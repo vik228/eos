@@ -5,10 +5,13 @@ ROOT="${EOS_ROOT:-$HOME/personal/eos}"
 fragment="$ROOT/configs/agents/claude/settings.fragment.json"
 hook="$ROOT/configs/agents/claude/hooks/eos-agent-hook"
 capture="$ROOT/scripts/eos-kb-capture"
-prod_guard="$ROOT/configs/agents/claude/hooks/eos-prod-guard"
-[[ -f "$fragment" && -x "$hook" && -x "$capture" && -x "$prod_guard" ]] || { echo "Claude settings sources are missing" >&2; exit 1; }
+prod_guard_install="$ROOT/scripts/eos-prod-guard-install"
+[[ -f "$fragment" && -x "$hook" && -x "$capture" && -x "$prod_guard_install" ]] || { echo "Claude settings sources are missing" >&2; exit 1; }
 # Opt-in: space-separated Claude profile dirs without the dot, for example "claude-work".
+# The hook runs from the root-owned install (docs/PROD_WRITE_GUARD.md); until it is
+# installed, a rendered entry blocks every tool call (fail closed).
 prod_guard_profiles="${EOS_PROD_GUARD_CLAUDE_PROFILES:-}"
+prod_guard="$("$prod_guard_install" --print-hook-command ${EOS_PROD_GUARD_PREFIX:+--prefix "$EOS_PROD_GUARD_PREFIX"})"
 
 merge_one() {
   local target="$1"
@@ -28,8 +31,9 @@ guard_entry = {
     "matcher": "Bash|Read|Write|Edit|MultiEdit|NotebookEdit|Grep|Glob|mcp__.*",
     "hooks": [{"type": "command", "command": guard_cmd, "timeout": 15, "statusMessage": "Prod write guard"}],
 }
+# Drop every rendered prod guard entry (current and earlier forms) before re-adding.
 pre = [e for e in data.setdefault("hooks", {}).get("PreToolUse", [])
-       if not any(h.get("command") == guard_cmd for h in e.get("hooks", []))]
+       if not any("eos-prod-guard" in h.get("command", "") for h in e.get("hooks", []))]
 if target.parent.name.lstrip(".") in os.environ["EOS_PROD_GUARD_PROFILES"].split():
     pre.insert(0, guard_entry)
 data["hooks"]["PreToolUse"] = pre

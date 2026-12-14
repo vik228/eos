@@ -14,4 +14,5 @@ kb/**/__pycache__/
 kb/build/
 kb/src/*.egg-info/
 .prod-guard.local.json
+.prod-guard.passkey.json
 __pycache__/

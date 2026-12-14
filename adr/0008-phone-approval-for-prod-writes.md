@@ -2,119 +2,181 @@
 
 ## Status
 
-Proposed (design only, not implemented)
+Accepted and implemented (phone passkey approval, root-owned install). The
+credential broker in "Hard boundary" is a documented, opt-in example and is not
+installed by EOS.
 
 ## Context
 
 The prod write guard (`docs/PROD_WRITE_GUARD.md`) denies production writes
-until the user approves one exact call. Today the approval is a local file
-written by `eos-prod-guard-approve`. Any process running as the user can write
-that file, so the only thing keeping an agent from approving itself is a
-pattern check on its tool calls. That stops mistakes, not a determined or
-prompt-injected agent.
+until the user approves one exact call. A review of the first version found
+three fail-open gaps, each reproduced against the engine CLI:
 
-The approval must be something only the human can complete, from their
-phone, and that no agent can complete with any tool it has.
+- **G1, approval forgery.** The approval was an unsigned `approval.json` in the
+  user's state directory, keyed by a plain hash of the call. A `python3 -c`
+  that built the path by string concatenation passed the guard and could write
+  it. Any agent could approve itself.
+- **G2, editable guard.** The hook ran from the repository, and edits to the
+  classifier source were allowed. An agent could rewrite the guard.
+- **G3, evadable scan.** `__import__('bo'+'to3')...delete_object(...)` passed,
+  and `aws configure export-credentials --profile <admin>` was treated as local
+  setup, putting admin credentials into the agent's context.
+
+The user wants to approve from their phone.
 
 ## Requirements
 
-- Completed only by the human on their phone. Never by an agent.
-- Unreachable from agent tools: no shell command, MCP tool, browser tool,
-  chat message, Slack action, or file write on the dev machine can produce a
-  valid approval.
-- An approval is signed, bound to one action hash (tool name plus full
-  input), has a short TTL (10 minutes or less), is single use, and is logged.
-- The phone shows the exact call being approved, not an agent's summary.
-- Fails closed: no network, no approval.
+- Completed only by the human, on their phone. No agent tool (shell, MCP,
+  browser, chat, file write) can produce a valid approval.
+- Bound to one exact call (tool name plus full input), single use, short TTL,
+  logged.
+- The phone shows the exact call being approved.
+- The guard code, its config and the trusted key cannot be changed by the
+  agent's user.
+- Fails closed everywhere.
 
-## Options Ruled Out
+## Options compared
 
-- **Slack reactions or replies.** Agents often have Slack tools. A reaction or
-  message is just an API call an agent can make.
-- **MCP approval tools.** Anything exposed over MCP is, by construction, an
-  agent tool.
-- **Anything reachable from the dev machine as the user**: local files,
-  keychain items readable without user presence, localhost web pages, email
-  links the agent can open, browser automation. If an agent tool can reach
-  it, an agent can complete it.
-
-## Options Compared
-
-### A. Passkey (WebAuthn) approval page
-
-The hook sends the action to a small approval service (user-owned, outside
-the dev machine). It returns an approval URL. The user opens it on the phone,
-sees the full call, and approves with a passkey bound to the phone
-(biometric, user verification required). The service signs
-`{action_hash, expires_at, nonce}` with a key that never leaves the service;
-the hook verifies the signature with the public key and records the nonce as
-used.
-
-- Agent cannot complete it: WebAuthn needs the authenticator and user
-  verification on the phone. A passkey synced to the dev machine's platform
-  authenticator would break this, so the credential must be phone-only
-  (device-bound or a hardware key) and registration must require it.
-- Strong binding: the signed challenge includes the action hash.
-- Cost: needs a hosted service with TLS, passkey registration, and a public
-  key pinned in the guard config.
-
-### B. TOTP code typed into a page
-
-The phone authenticator app shows a code; the user types it into an approval
-page (not into chat, where the agent would see it and could replay it).
-
-- The TOTP secret must live on the server, never on the dev machine, or an
-  agent could compute codes.
-- A code is not bound to an action: anyone holding a fresh code could approve
-  any pending call within the window. Binding needs the page to show the
-  action and the server to tie that code use to that hash, and codes are
-  phishable.
-- Simpler than passkeys, weaker everywhere that matters.
-
-### C. Claude Code permission prompts on mobile
-
-If Claude Code's own permission prompt can be answered from a phone (remote
-or mobile control of a session), the guard could return `ask` instead of
-`deny`.
-
-- The answer is a session input, and the same session surface may be
-  reachable by other automation; there is no signature, no action-hash
-  binding we control, and no audit log we own.
-- Ties the guard to one harness, while the engine is harness-agnostic.
-- Useful as convenience, not as the security boundary.
+- **Passkey (WebAuthn) page, verified by public key.** The phone signs a
+  challenge bound to the call with a passkey that needs user verification. The
+  verifier needs only the public key, so there is no secret on the machine for
+  an agent to steal. WebAuthn also binds the signature to the origin, so a
+  look-alike link cannot collect a usable approval. Chosen.
+- **TOTP code typed into a page.** The verifier needs the shared secret, which
+  would live on the machine where the agent runs, and a code is not bound to a
+  call. Rejected.
+- **Slack reactions, MCP approval tools, chat replies.** These are API calls an
+  agent can make. Rejected; Slack and ntfy are used only to deliver a link.
+- **Claude Code remote permission prompts.** No signature, no call binding we
+  control, one harness only. Possible later as convenience, never as the gate.
+- **A hosted approval service that signs approvals with its own key.** Moves the
+  trust to a service we must run and secure. Not needed: the passkey signature
+  itself is the approval.
 
 ## Decision
 
-Adopt option A, a passkey (WebAuthn) approval page with a phone-bound
-credential, as the target design. Option B is rejected as the boundary; it
-could serve as a fallback only if bound server-side to one action. Option C
-may be offered later as a convenience on top of A, never instead of it.
+### Approval
 
-Shape of the flow:
+1. The hook records a pending request: the call, the reason, `action_id`
+   (SHA-256 of the canonical call), a 128-bit random nonce, and an expiry
+   (default 10 minutes, at most 15).
+2. It notifies through a pluggable notifier (ntfy or a Slack webhook,
+   configured locally). The message is a pointer: a short request id and the
+   link, no call text by default.
+3. A small local approval server (stdlib Python, loopback only) renders the
+   call from the stored request, recomputing `action_id` so a swapped display
+   is refused, and runs `navigator.credentials.get` with challenge
+   `sha256("eos-prod-guard/approval/v1", action_id, nonce, expiry)`,
+   `userVerification: required`, and the registered credential id.
+4. The server verifies the assertion and stores it with the request.
+5. On retry, the hook recomputes `action_id` from the call it is about to run
+   and verifies signature, challenge, origin, rpId hash, user presence and
+   verification flags, credential id, sign count and expiry against the
+   registered public key, then records the nonce as used and allows once.
 
-1. Hook computes the action hash and sends `{action_hash, display_text,
-   tool_name}` to the approval service, which stores it as pending.
-2. Hook denies with the approval URL (the agent may see the URL; it cannot
-   complete it).
-3. User opens the URL on the phone, reviews the exact call, approves with the
-   passkey.
-4. Service signs `{action_hash, nonce, expires_at}` (Ed25519) and appends to
-   its audit log.
-5. On retry, the hook fetches the signed approval, verifies signature, hash,
-   expiry, and that the nonce is unused (recorded locally and on the service),
-   then allows exactly once.
+Only ES256 (P-256) is accepted; phone passkeys use it. Verification is
+implemented in the standard library (P-256 ECDSA, a minimal CBOR decoder, the
+authenticator data and client data checks), cross-checked against OpenSSL in
+the tests. No dependency: the hook runs as `python3 -I` from a root-owned copy,
+and a third-party package would live in a site-packages directory the user may
+be able to write, reopening G2.
+
+Registration is a one-time command (`eos-prod-guard-server register`) that
+serves a registration page with a random token and writes only the public key
+and its fingerprint to an ignored staging file.
+
+The server never needs to be public. To reach it from the phone, a Cloudflare
+Tunnel with Cloudflare Access in front, or Tailscale Serve, forwards an HTTPS
+host name to loopback. Exposing it publicly is allowed only behind Access (or
+an equivalent identity gate). The passkey remains the real gate.
+
+### Integrity (G2)
+
+`eos-prod-guard-install`, run by the human with sudo, copies the engine, the
+hook, the server, the config and the registered public key into a root-owned
+directory (`/usr/local/libexec/eos-prod-guard`, `root:wheel`, 0755/0644) with a
+SHA-256 manifest. It refuses uncommitted guard changes, runs the hook's
+self-check as the invoking user, and shows the source commit, the config diff
+and the passkey fingerprint before swapping the copy in. The Claude hook
+command points at the install through a `/bin/sh` wrapper that exits 2 when the
+install is missing or the hook fails. Before importing any guard module, the
+hook checks that its directory and integrity module are not changeable by the
+current user, then checks every file, the config, the passkey, the interpreter
+and all parent directories (ownership or write access, which includes ACLs) and
+the manifest. Any problem fails closed. The repository stays editable; changes
+take effect only on reinstall.
+
+### Static scanning (G3)
+
+Static scanning stays as an accident guard and is documented as not
+adversary-proof. Credential minting (`configure export-credentials`,
+`configure get` of secret keys, `sts get-session-token`,
+`sts get-federation-token`, `sts assume-role*`, `sts assume-root`) needs
+approval on admin or unlisted profiles; `sso get-role-credentials` always does.
+Inline interpreter code and script files that use obfuscation primitives
+(`__import__`, `importlib`, `exec`, `eval`, `compile`, `base64`, `getattr` or
+`require` with a built string, and similar) need approval when any cloud or
+prod marker appears anywhere in the code or the command line.
+
+### Hard boundary (documented, opt-in, not installed)
+
+The guard runs as the agent's user, so it is UX, not a security boundary. The
+boundary is credentials: the admin AWS profile has no credentials of its own and
+gets them only from a broker that requires the same phone passkey approval.
+
+`configs/agents/prod-guard/examples/aws_credential_broker.py` is an example
+`credential_process`:
+
+- It runs as root through one narrow sudoers rule
+  (`sudo -n .../aws_credential_broker.py <profile>`), so the agent cannot read
+  its source credentials, ledger or cache.
+- It requests approval for `{profile, role_arn, duration}` through the same
+  pending-request and passkey flow, touching the user's state directory with
+  the user's effective uid so planted symlinks cannot reach root files.
+- It keeps used nonces and sign counters in a root-only ledger, so a replay
+  cannot be restored by the agent.
+- On approval it assumes the admin role with root-only source credentials and
+  returns credentials for at most 15 minutes, cached root-only until expiry.
+
+This only holds if every other admin credential (long-lived keys, an SSO admin
+session) is removed from the user, and the role's trust policy allows only the
+broker's source principal. An approval grants admin to whatever runs as the user
+for the credential lifetime, so keep it short and scope the role. A dedicated
+broker account instead of root is a further hardening; it needs a shared spool
+for requests and assertions.
 
 ## Consequences
 
-- Self-approval stops depending on pattern matching; the signing key and the
-  passkey are both off the dev machine.
-- The guard needs network access to approve; offline means deny.
-- A user-owned service must be run and secured. It stores only action
-  hashes, display text, and audit records, so display text must not contain
-  secrets: the hook should redact known secret patterns before sending.
-- The guard itself still runs as the user and can be edited by an agent. The
-  strongest protection pairs this with credentials that require the same
-  phone factor (for example, admin role assumption gated by MFA on the
-  phone), so a bypassed hook still cannot reach production.
-- The current local approve command stays as the fallback until A is built,
-  with its limits documented.
+- G1 closed: approvals are passkey signatures over a call-bound challenge; the
+  verifier holds no secret. Forged files, foreign keys, edited expiries, wrong
+  origins and replays are rejected (tests cover each).
+- G2 closed for the guard code, config and key: they run from a root-owned,
+  manifest-checked copy, and the hook refuses changeable installs.
+- G3 narrowed: the reported cases need approval; the limit of static scanning
+  is documented.
+- Approval needs the tunnel, the server and the phone; offline means deny.
+- A broken install or config blocks every tool call the hook sees.
+
+## Remaining risks
+
+- **Claude settings are user-writable**: an agent could remove the hook for a
+  later session. Mitigation: Claude Code managed settings with managed hooks
+  only (not automated); the broker does not depend on the hook.
+- **The approval server runs as the user**: a same-user agent could replace it
+  with a look-alike that displays a harmless call while asking for the
+  signature of a harmful pending request. Mitigation today: the request id on
+  the page must match the agent's deny message. Hardening: run the server under
+  a separate account.
+- **Replay window**: the guard's used-nonce ledger is in user state, so an agent
+  that copies an unused assertion and later deletes the used marker can repeat
+  the same approved call once more before expiry (at most 15 minutes). The
+  broker's ledger is root-only.
+- **Sign counter** is in user state and synced passkeys report 0, so cloned
+  authenticator detection is weak.
+- **Synced passkeys** may be usable on the Mac; completing a ceremony still
+  needs the human's biometric or password. A device-bound passkey or hardware
+  key is stronger.
+- **Registration and install trust the human's review**: the staging file and
+  installer are user-writable until installed; the fingerprint check and the
+  committed-source rule narrow this.
+- **Static scanning** can be evaded by a determined agent.

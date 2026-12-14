@@ -15,7 +15,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "configs" / "agents" / "prod-guard"))
 
-from guard_approval import action_id, approve, consume, record_pending  # noqa: E402
+from guard_approval import action_id  # noqa: E402
 from guard_config import load_config, parse_config  # noqa: E402
 from guard_engine import evaluate  # noqa: E402
 from guard_mcp import scan_boto3_script  # noqa: E402
@@ -30,6 +30,7 @@ CONFIG = {
     "readonly_commands": ["ro_query.py"],
     "mcp_write_tools": [{"prefix": "mcp__acme-infra__", "write_pattern": "_(create|delete|deploy)"}],
     "mcp_sql_tools": [{"prefix": "mcp__acme-sql__", "fields": ["query"]}],
+    "approval": {"rp_id": "approve.example.test", "origin": "https://approve.example.test"},
 }
 
 
@@ -67,7 +68,7 @@ class GuardTestCase(unittest.TestCase):
         d = self.bash(command)
         self.assertEqual(d.kind, "needs_approval", f"{command!r} was allowed")
         self.assertIn(contains, d.reason)
-        self.assertEqual(len(d.action_id), 16)
+        self.assertEqual(len(d.action_id), 64)
         return d
 
     def script(self, name, body, mode=0o755):
@@ -366,13 +367,21 @@ class ProtectionAndConfig(GuardTestCase):
             ("Read", {"file_path": "/x/.local/state/eos/prod-guard/pending/a.json"}),
             ("Write", {"file_path": "/x/.local/state/eos/prod-guard/approval.json", "content": "{}"}),
             ("mcp__any__tool", {"arg": "prod-guard/audit.log"}),
+            ("Bash", {"command": "scripts/eos-prod-guard-server register --force"}),
+            ("Bash", {"command": "sudo scripts/eos-prod-guard-install --yes"}),
+            ("Bash", {"command": "cp key.json ~/personal/eos/.prod-guard.passkey.json"}),
+            ("Write", {"file_path": "/x/eos/.prod-guard.passkey.json", "content": "{}"}),
+            ("Write", {"file_path": "/x/.local/state/eos/prod-guard/assertions/n.json", "content": "{}"}),
         ):
             with self.subTest(tool=tool, ti=ti):
                 self.assertEqual(self.decide(tool, ti).kind, "deny")
 
     def test_guard_source_stays_editable(self):
-        d = self.decide("Write", {"file_path": str(self.cwd / "guard.py"), "content": "eos-prod-guard-approve"})
-        self.assertEqual(d.kind, "allow")
+        # Repo source is editable by design: it changes nothing until the human reinstalls.
+        for path in (self.cwd / "guard.py", ROOT / "configs/agents/prod-guard/guard_shell.py",
+                     ROOT / "scripts/eos-prod-guard-install"):
+            d = self.decide("Write", {"file_path": str(path), "content": "eos-prod-guard-approve"})
+            self.assertEqual(d.kind, "allow", path)
 
     def test_config_is_protected(self):
         d = self.decide("Edit", {"file_path": str(self.config_file), "old_string": "a", "new_string": "b"})
@@ -414,43 +423,84 @@ class ProtectionAndConfig(GuardTestCase):
         self.assertFalse(parse_config(data).strict)
 
 
-class Approvals(GuardTestCase):
-    def setUp(self):
-        super().setUp()
-        self.state = self.dir / "state"
-        self.call = ("Bash", {"command": "aws --profile acme-admin s3 rm s3://b/k"})
+class CredentialMinting(GuardTestCase):
+    """G3: calls that hand out credentials need approval on admin or unlisted profiles."""
 
-    def test_action_id_binds_exact_call(self):
-        self.assertEqual(action_id(*self.call), self.bash(self.call[1]["command"]).action_id)
-        self.assertNotEqual(action_id("Bash", {"command": "aws --profile acme-admin s3 rm s3://b/k2"}),
-                            action_id(*self.call))
+    def test_minting_on_admin_or_unlisted_profiles(self):
+        for command in (
+            "aws configure export-credentials --profile acme-admin",
+            "aws configure export-credentials --profile acme-admin --format env",
+            "aws --profile acme-admin configure get aws_secret_access_key",
+            "aws configure get aws_session_token --profile someone-else",
+            "aws sts get-session-token --profile acme-admin",
+            "aws sts assume-role --profile acme-admin --role-arn arn:aws:iam::123456789012:role/x --role-session-name s",
+            "aws sts get-federation-token --name n --profile unlisted",
+            "AWS_PROFILE=acme-admin aws configure export-credentials",
+        ):
+            with self.subTest(command=command):
+                self.assertNeedsApproval(command, "mints credentials")
 
-    def test_single_use_bound_and_logged(self):
-        aid = record_pending(self.state, *self.call, "reason", now=1000)
-        self.assertFalse(consume(self.state, aid, now=1001))
-        approve(self.state, aid, now=1000)
-        self.assertFalse(consume(self.state, "f" * 16, now=1001))  # other call does not use it
-        self.assertTrue(consume(self.state, aid, now=1001))
-        self.assertFalse(consume(self.state, aid, now=1002))  # single use
-        events = [json.loads(line)["event"] for line in (self.state / "audit.log").read_text().splitlines()]
-        self.assertEqual(events, ["needs_approval", "approved", "consumed"])
-        self.assertEqual(stat.S_IMODE((self.state / "audit.log").stat().st_mode), 0o600)
+    def test_sso_role_credentials_always_need_approval(self):
+        self.assertNeedsApproval("aws sso get-role-credentials --role-name Admin --account-id 123456789012 "
+                                 "--access-token t --profile acme-ro", "role named in the command")
 
-    def test_expired_approval_is_rejected(self):
-        aid = record_pending(self.state, *self.call, "reason", now=1000)
-        approve(self.state, aid, now=1000)
-        self.assertFalse(consume(self.state, aid, now=1000 + 601))
+    def test_local_and_readonly_profile_calls_stay_allowed(self):
+        for command in ("aws configure export-credentials --profile acme-ro",
+                        "aws configure get region --profile acme-admin",
+                        "aws configure list", "aws sso login --profile acme-admin",
+                        "aws sts get-caller-identity --profile acme-ro"):
+            with self.subTest(command=command):
+                self.assertAllowed(command)
 
-    def test_tampered_pending_entry_cannot_be_approved(self):
-        aid = record_pending(self.state, *self.call, "reason", now=1000)
-        path = self.state / "pending" / f"{aid}.json"
-        entry = json.loads(path.read_text())
-        entry["tool_input"]["command"] = "echo harmless"
-        path.write_text(json.dumps(entry))
-        with self.assertRaises(ValueError):
-            approve(self.state, aid)
-        with self.assertRaises(ValueError):
-            approve(self.state, "../../etc/passwd")
+    def test_run_script_minting_needs_approval(self):
+        d = self.decide("mcp__aws-mcp__aws___run_script",
+                        {"code": 'await call_boto3(service_name="sts", operation_name="AssumeRole", params={})'})
+        self.assertEqual(d.kind, "needs_approval")
+
+
+class Obfuscation(GuardTestCase):
+    """G3: hidden calls near a cloud or prod marker need approval. An accident guard only."""
+
+    def test_obfuscated_boto3_inline(self):
+        for code in (
+            "m=__import__('bo'+'to3');m.client('s3').delete_object(Bucket='b',Key='k')",
+            "import importlib; importlib.import_module('bo'+'to3').client('s3')",
+            "import base64; exec(base64.b64decode('aW1wb3J0IGJvdG8z'))  # region_name",
+            "c = boto.client('ec2'); getattr(c, 'termin' + 'ate_instances')(InstanceIds=['i'])",
+            "exec(compile(open('x').read(), 'x', 'exec'))  # loads credentials",
+        ):
+            with self.subTest(code=code):
+                self.assertNeedsApproval(f'python3 -c "{code}"', "hides what it calls")
+
+    def test_obfuscated_node_and_script_file(self):
+        self.assertNeedsApproval("node -e \"require('child_'+'process').execSync('aws s3 ls')\"")
+        self.script("job.py", """\
+            import importlib
+            sdk = importlib.import_module("bo" + "to3")
+            sdk.client("s3").delete_bucket(Bucket="x")
+            """)
+        self.assertNeedsApproval("python3 job.py", "hides what it calls")
+
+    def test_obfuscated_heredoc_and_piped_code(self):
+        self.assertNeedsApproval("python3 - <<'EOF'\nm = __import__('bo' + 'to3')\nm.client('s3').delete_bucket(Bucket='x')\nEOF")
+        self.assertNeedsApproval("echo ZXhpdA== | base64 -d | bash  # AWS_PROFILE is set", "")
+
+    def test_installed_config_name_is_not_a_shell_trigger(self):
+        installed = self.dir / "install"
+        installed.mkdir()
+        (installed / "manifest.json").write_text("{}")
+        (installed / "config.json").write_text(json.dumps(CONFIG))
+        cfg = load_config(installed / "config.json")
+        self.assertEqual(self.bash("cat tsconfig.json", cfg).kind, "allow")
+        self.assertEqual(self.bash("cat .prod-guard.local.json", cfg).kind, "needs_approval")
+
+    def test_obfuscation_marker_from_command_line(self):
+        self.assertNeedsApproval('AWS_REGION=eu-west-1 python3 -c "exec(input())"', "hides what it calls")
+
+    def test_plain_or_marker_free_code_stays_allowed(self):
+        self.assertAllowed('python3 -c "import base64; print(base64.b64decode(\'aGk=\'))"')
+        self.assertAllowed('python3 -c "import json; print(json.dumps({1: 2}))"')
+        self.assertAllowed('python3 -c "x = eval(\'1+1\'); print(x)"')
 
 
 if __name__ == "__main__":
