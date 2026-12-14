@@ -242,7 +242,7 @@ class HookOutput(unittest.TestCase):
         self.assertIn("Never try to approve it yourself", denied["permissionDecisionReason"])
         state = self.dir / "state"
         entry = read_json(state / "pending" / f"{action_id('Bash', {'command': command})}.json")
-        store_assertion(state, entry["nonce"], self.key.assertion(
+        store_assertion(state, entry, self.key.assertion(
             challenge_for(entry["action_id"], entry["nonce"], entry["expires_at"])))
         self.assertIn("phone approval used", self.call(command))
         self.assertIn('"deny"', self.call(command))

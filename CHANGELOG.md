@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+- Prod write guard: on macOS the installer now runs the approval server, and
+  cloudflared when `approval.tunnel` is set, as root-owned LaunchDaemons under a
+  hidden `_eosguard` account, so an agent running as the user can neither edit
+  nor stop them. Approval state moves to `/var/db/eos-prod-guard` with one
+  writer per entry (`pending/`, `used/` the user's; `assertions/` and
+  `audit-server.log` the service account's). The installer refuses while
+  another process holds the approval port and prints how to stop the old tmux
+  sessions; afterwards it, and `--check-daemons`, fail unless the server runs as
+  `_eosguard` and alone holds the port. The approval page shows every argument
+  of the call. `--uninstall` boots the daemons out; `--remove-service-account`
+  also removes the account, state and logs.
 - Prod write guard v2 (`docs/PROD_WRITE_GUARD.md`): a harness-agnostic engine
   (`configs/agents/prod-guard/`) with a Claude Code `PreToolUse` adapter. AWS
   CLI global flags are parsed anywhere and operations are classified by an

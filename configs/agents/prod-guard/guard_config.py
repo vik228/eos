@@ -75,6 +75,14 @@ class Notifier:
 
 
 @dataclass(frozen=True)
+class TunnelConfig:
+    """A Cloudflare Tunnel the installer runs as a LaunchDaemon next to the server."""
+    kind: str
+    credentials_file: str
+    cloudflared: str
+
+
+@dataclass(frozen=True)
 class ApprovalConfig:
     rp_id: str
     origin: str
@@ -82,6 +90,11 @@ class ApprovalConfig:
     listen_port: int = 8765
     ttl_seconds: int = 180
     notifier: Notifier = Notifier()
+    tunnel: Optional[TunnelConfig] = None
+
+    @property
+    def host(self) -> str:
+        return urlsplit(self.origin).hostname or ""
 
 
 @dataclass(frozen=True)
@@ -160,7 +173,8 @@ def _int_in(value: object, key: str, low: int, high: int) -> int:
 def parse_approval(data: object) -> ApprovalConfig:
     if not isinstance(data, dict):
         raise ConfigError("approval must be an object")
-    unknown = set(data) - {"rp_id", "origin", "listen_host", "listen_port", "ttl_seconds", "notifier", "$comment"}
+    unknown = set(data) - {"rp_id", "origin", "listen_host", "listen_port", "ttl_seconds", "notifier", "tunnel",
+                           "$comment"}
     if unknown:
         raise ConfigError(f"unknown approval keys: {', '.join(sorted(unknown))}")
     rp_id = data.get("rp_id")
@@ -192,7 +206,22 @@ def parse_approval(data: object) -> ApprovalConfig:
         listen_port=_int_in(data.get("listen_port", 8765), "listen_port", 1024, 65535),
         ttl_seconds=_int_in(data.get("ttl_seconds", 180), "ttl_seconds", 60, 900),
         notifier=Notifier(notifier["kind"], url if notifier["kind"] != "none" else "", include_reason),
+        tunnel=parse_tunnel(data["tunnel"]) if "tunnel" in data else None,
     )
+
+
+def parse_tunnel(data: object) -> TunnelConfig:
+    if not isinstance(data, dict) or set(data) - {"kind", "credentials_file", "cloudflared", "$comment"}:
+        raise ConfigError("approval.tunnel needs only kind, credentials_file and cloudflared")
+    if data.get("kind") != "cloudflared":
+        raise ConfigError("approval.tunnel.kind must be cloudflared")
+    paths = {}
+    for key in ("credentials_file", "cloudflared"):
+        value = data.get(key)
+        if not isinstance(value, str) or not os.path.isabs(os.path.expanduser(value)):
+            raise ConfigError(f"approval.tunnel.{key} must be an absolute path")
+        paths[key] = value
+    return TunnelConfig("cloudflared", **paths)
 
 
 def _is_ip(text: str) -> bool:

@@ -57,7 +57,7 @@ class FlowCase(unittest.TestCase):
     def approve_on_phone(self, call=CALL, **kwargs):
         entry = self.pending(call)
         challenge = challenge_for(entry["action_id"], entry["nonce"], entry["expires_at"])
-        store_assertion(self.state, entry["nonce"], self.key.assertion(challenge, **kwargs))
+        store_assertion(self.state, entry, self.key.assertion(challenge, **kwargs))
         return entry
 
 
@@ -108,14 +108,14 @@ class GateFlow(FlowCase):
         # A forged assertion with a key the agent made itself.
         forger = TestAuthenticator()
         challenge = challenge_for(entry["action_id"], entry["nonce"], entry["expires_at"])
-        store_assertion(self.state, entry["nonce"], forger.assertion(challenge, credential_id=self.key.credential_id))
+        store_assertion(self.state, entry, forger.assertion(challenge, credential_id=self.key.credential_id))
         d = self.gate()
         self.assertEqual(d.kind, "deny")
         self.assertIn("signature does not verify", d.reason)
         # A forged request plus assertion for a brand-new nonce and a far expiry.
         forged = dict(entry, nonce="ab" * 16, expires_at=int(self.now) + 10 ** 6)
         (self.state / "pending" / f"{entry['action_id']}.json").write_text(json.dumps(forged))
-        store_assertion(self.state, forged["nonce"], forger.assertion(
+        store_assertion(self.state, forged, forger.assertion(
             challenge_for(forged["action_id"], forged["nonce"], forged["expires_at"]),
             credential_id=self.key.credential_id))
         self.assertEqual(self.gate().kind, "deny")
@@ -135,7 +135,7 @@ class GateFlow(FlowCase):
         self.gate()
         entry = self.pending()
         stale = challenge_for(entry["action_id"], entry["nonce"], entry["expires_at"] + 1)
-        store_assertion(self.state, entry["nonce"], self.key.assertion(stale))
+        store_assertion(self.state, entry, self.key.assertion(stale))
         self.assertIn("challenge does not match", self.gate().reason)
 
     def test_extending_expiry_in_the_file_breaks_the_signature(self):
