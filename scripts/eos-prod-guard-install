@@ -50,6 +50,7 @@ DEFAULT_PREFIX = Path("/usr/local/libexec/eos-prod-guard")
 ENGINE_SRC = ROOT / "configs" / "agents" / "prod-guard"
 sys.dont_write_bytecode = True  # never leave root-owned caches in the checkout
 sys.path.insert(0, str(ENGINE_SRC))
+import guard_connectors as conn  # noqa: E402
 import guard_service as svc  # noqa: E402
 from guard_approval import SYSTEM_STATE_DIR  # noqa: E402
 from guard_config import load_config  # noqa: E402
@@ -372,12 +373,33 @@ def preflight_services(cfg, uid: int) -> tuple:
     if cfg.approval.tunnel is None:
         print("tunnel: none configured (approval.tunnel); keep your own tunnel pointed at the port")
         return None, None, None
-    running = subprocess.run(["/usr/bin/pgrep", "-u", str(uid), "-x", "cloudflared"],
-                             capture_output=True, text=True, check=False).stdout.split()
-    if running:
-        raise SystemExit(f"cloudflared is running as your user (pid {', '.join(running)}): a second connector "
-                         "for the same tunnel. Stop it (tmux kill-session -t eos-approve-tunnel) and rerun.")
-    return tunnel_sources(cfg, uid)
+    inputs = tunnel_sources(cfg, uid)
+    problems = connector_problems(cfg, inputs[1])
+    if problems:
+        raise SystemExit("\n".join(problems))
+    return inputs
+
+
+def connector_problems(cfg, tid: str) -> list:
+    """Other cloudflared connectors for the approval tunnel block; unresolvable ones only warn.
+
+    The service account's own connector is excluded: it is the one that should run.
+    """
+    found = conn.find_connectors(tid, cfg.approval.tunnel.credentials_file, [existing_service_uid()])
+    problems, warnings = conn.report(found)
+    for warning in warnings:
+        print(f"WARNING: {warning}")
+    return problems
+
+
+def installed_tunnel_id(cfg):
+    """The approval tunnel id from the daemon's credentials copy, else from the configured file."""
+    for path in (svc.TUNNEL_DIR / "credentials.json", Path(os.path.expanduser(cfg.approval.tunnel.credentials_file))):
+        try:
+            return svc.tunnel_id(path.read_bytes())
+        except (OSError, ValueError):
+            continue
+    return None
 
 
 def install_state(uid: int, gid: int) -> tuple:
@@ -422,6 +444,12 @@ def check_daemons(args) -> int:
     agent_uid = int(os.environ.get("SUDO_UID", "-1"))
     problems = daemon_report(cfg.approval.listen_port, agent_uid, svc_uid,
                              with_tunnel=svc.plist_path(svc.TUNNEL_LABEL).exists(), wait=0)
+    if cfg.approval.tunnel is not None:
+        tid = installed_tunnel_id(cfg)
+        if tid is None:
+            print("WARNING: no readable approval tunnel credentials; cloudflared connectors not checked")
+        else:
+            problems += connector_problems(cfg, tid)
     print("\n".join(["FAIL: " + p for p in problems]) or "daemons ok: server runs as "
           f"{svc.SERVICE_ACCOUNT} and alone holds port {cfg.approval.listen_port}")
     return 2 if problems else 0
@@ -574,7 +602,8 @@ def main(argv: list) -> int:
     mode.add_argument("--stage", metavar="DIR", help="build the layout into DIR without installing")
     mode.add_argument("--uninstall", action="store_true")
     mode.add_argument("--check-daemons", action="store_true",
-                      help="verify the server daemon runs as the service account and alone holds the port")
+                      help="verify the server daemon runs as the service account and alone holds the port, "
+                           "and no other cloudflared connector serves the approval tunnel")
     parser.add_argument("--remove-service-account", action="store_true",
                         help="with --uninstall: also remove the service account, shared state and logs")
     mode.add_argument("--print-hook-command", action="store_true")
