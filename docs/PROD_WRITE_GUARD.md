@@ -82,9 +82,10 @@ broker for the real boundary.
 ## How approval works
 
 1. A guarded call is denied. The hook records a pending request in
-   `/var/db/eos-prod-guard/pending/` (`/var/lib/...` on Linux): the full call, the reason,
-   `action_id` (SHA-256 of the tool name and full input), a random nonce, and an
-   expiry (3 minutes by default, `approval.ttl_seconds`).
+   `/var/db/eos-prod-guard/pending/` (`/var/lib/...` on Linux): the canonical call
+   (see below), the reason, `action_id` (SHA-256 of the tool name and canonical
+   input), a random nonce, and an expiry (3 minutes by default,
+   `approval.ttl_seconds`).
 2. The hook sends a notification with a link (ntfy or a Slack webhook). The
    notification is only a pointer, never the approval. By default it contains
    only a short request id and the link.
@@ -92,18 +93,29 @@ broker for the real boundary.
    account, shows the exact stored call (the command or code, then every other
    argument), recomputes `action_id` from that call, and asks for your passkey
    over the challenge `sha256(domain, action_id, nonce, expiry)`. A pending
-   request whose call does not hash to its `action_id` is not shown at all.
+   request whose call is not canonical or does not hash to its `action_id` is
+   not shown at all.
 4. The server checks the assertion and stores it in `assertions/`, which only
    its account can write, and logs the approved `action_id` and tool to
    `audit-server.log`, which your user cannot edit.
-5. When the agent retries the identical call, the hook rebuilds `action_id` from
+5. When the agent retries the identical command, the hook rebuilds `action_id` from
    the call it is about to run, rebuilds the challenge, and verifies the
    signature, challenge, origin, rpId hash, user presence and verification,
    sign count, credential id, and expiry against the registered public key. It
    allows the call once and records the nonce as used.
 
-**Same-call replay window.** An approval is bound to the exact call (tool name
-and full input), not to the session, working directory, environment, or the
+**Canonical call.** An approval binds only the input fields that change what
+runs. For Claude Code's `Bash` tool these are `command`, `run_in_background` and
+`dangerouslyDisableSandbox` (a `false` flag counts as absent). The `description`
+and `timeout` that an agent rewrites on every retry are left out of the hash,
+the pending request, the signed challenge and the phone page. Every other tool
+(MCP tools, file tools, Codex shell tools, unknown tools) binds its full input.
+A retry must use the identical command; a new description or timeout is fine.
+Pending requests created before this rule never verify; retry the call to get a
+new request.
+
+**Same-call replay window.** An approval is bound to the exact canonical call
+(tool name and canonical input), not to the session, working directory, environment, or the
 agent that asked. Until it expires, the first identical call from any agent
 session of your user consumes it. Pending requests for the same call are
 reused until expiry, so one approval covers exactly one run. Keep the window
@@ -379,8 +391,8 @@ Do every step yourself, in your own terminal. Never let an agent run them.
    hook exits non-zero for any reason, it exits 2, which blocks the call.
 
 9. **Verify** in a new session: a read on a read-only profile runs; an admin
-   write is denied with a link; approving on the phone lets the identical retry
-   run once; the next identical call is denied again.
+   write is denied with a link; approving on the phone lets a retry of the identical
+   command run once; the next identical call is denied again.
 
 Reinstall (step 4) after every change to the guard source, the config, or the
 passkey. Editing the repo alone changes nothing.
