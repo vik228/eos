@@ -1,8 +1,9 @@
 """Phone passkey approvals bound to one exact tool call.
 
 Flow:
-1. The hook records a pending request for the call: the full call, the reason,
-   `action_id` (sha256 of the call), a random nonce and an expiry.
+1. The hook records a pending request for the call: the canonical call (see
+   `canonical_input`), the reason, `action_id` (sha256 of that canonical call),
+   a random nonce and an expiry.
 2. The approval server shows that exact call on the phone and asks for the
    passkey over the challenge `sha256(domain, action_id, nonce, expiry)`. It
    stores the resulting assertion next to the request.
@@ -50,6 +51,16 @@ SERVER_LOG = "audit-server.log"
 # Group-readable: the server account is the group of pending/ and used/.
 SHARED_FILE_MODE = 0o640
 ASSERTION_FILE_MODE = 0o644
+# Per tool, the input fields that change what runs. Only these are bound to an
+# approval: hashed into action_id, stored in the pending request, signed through
+# the challenge and shown on the phone. Claude Code's Bash input also carries a
+# description and a timeout that an agent rewrites on every retry; leaving them
+# out lets the retry of an approved command match. A tool not listed keeps its
+# full input (MCP tools, file tools, unknown tools): an extra field only makes
+# the binding stricter.
+ACTION_FIELDS = {"Bash": ("command", "run_in_background", "dangerouslyDisableSandbox")}
+# Flags whose absence and `false` run the same way, so both hash the same.
+DEFAULT_OFF_FLAGS = frozenset({"run_in_background", "dangerouslyDisableSandbox"})
 
 
 def state_dir(env: Mapping[str, str], installed: Optional[bool] = None) -> Path:
@@ -61,8 +72,17 @@ def state_dir(env: Mapping[str, str], installed: Optional[bool] = None) -> Path:
     return SYSTEM_STATE_DIR
 
 
+def canonical_input(tool_name: str, tool_input: object) -> object:
+    """The part of a call that an approval binds: see ACTION_FIELDS."""
+    fields = ACTION_FIELDS.get(tool_name)
+    if fields is None or not isinstance(tool_input, dict):
+        return tool_input
+    return {key: tool_input[key] for key in fields
+            if key in tool_input and not (key in DEFAULT_OFF_FLAGS and tool_input[key] is False)}
+
+
 def action_id(tool_name: str, tool_input: object) -> str:
-    payload = json.dumps({"tool_name": tool_name, "tool_input": tool_input},
+    payload = json.dumps({"tool_name": tool_name, "tool_input": canonical_input(tool_name, tool_input)},
                          sort_keys=True, separators=(",", ":"), ensure_ascii=False)
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
@@ -149,7 +169,7 @@ def _prune(state: Path, now: float, subs: tuple) -> None:
 
 # ---- requests ----------------------------------------------------------------
 def valid_request(entry: Optional[dict], aid: Optional[str] = None) -> bool:
-    """Shape check plus: the stored call really hashes to the stored action_id."""
+    """Shape check plus: the stored call is canonical and hashes to the stored action_id."""
     if not entry:
         return False
     stored = entry.get("action_id")
@@ -161,12 +181,15 @@ def valid_request(entry: Optional[dict], aid: Optional[str] = None) -> bool:
         return False
     if not isinstance(entry.get("expires_at"), int) or not isinstance(entry.get("tool_name"), str):
         return False
-    return action_id(entry["tool_name"], entry.get("tool_input")) == stored
+    tool_input = entry.get("tool_input")
+    if canonical_input(entry["tool_name"], tool_input) != tool_input:
+        return False  # what the phone shows must be exactly what is signed
+    return action_id(entry["tool_name"], tool_input) == stored
 
 
 def request_approval(state: Path, tool_name: str, tool_input: object, reason: str, ttl: int,
                      now: Optional[float] = None) -> tuple:
-    """Return (request, created). Reuses an unexpired request for the same call."""
+    """Return (request, created). Reuses an unexpired request for the same canonical call."""
     now = time.time() if now is None else now
     _ensure(state, "pending", "used")
     _prune(state, now, ("pending", "used"))
@@ -176,7 +199,8 @@ def request_approval(state: Path, tool_name: str, tool_input: object, reason: st
     if valid_request(entry, aid) and entry["expires_at"] > now and not _exists(state / "used" / entry["nonce"]):
         return entry, False
     entry = {
-        "version": 1, "action_id": aid, "tool_name": tool_name, "tool_input": tool_input,
+        "version": 1, "action_id": aid, "tool_name": tool_name,
+        "tool_input": canonical_input(tool_name, tool_input),
         "reason": reason, "nonce": secrets.token_hex(16), "created_at": round(now, 3),
         "expires_at": int(now) + int(ttl),
     }

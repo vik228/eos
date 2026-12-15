@@ -78,7 +78,8 @@ def deny_message(decision) -> str:
     until = time.strftime("%H:%M", time.localtime(decision.expires_at))
     return (f"{head} Only the user can approve this exact call, on their phone with a passkey: "
             f"{decision.approval_url} (request {decision.action_id[:12]}, single use, expires {until}). "
-            f"After they approve, retry the identical call. Never try to approve it yourself.")
+            f"After they approve, retry with the identical command and arguments; only a Bash description "
+            f"or timeout may differ, any other change needs a new approval. Never try to approve it yourself.")
 
 
 def self_check() -> None:

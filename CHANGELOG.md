@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- Prod write guard: an approval now binds the canonical call, so a Claude Code
+  `Bash` retry with a new `description` or `timeout` uses the approval instead
+  of creating a new request. `Bash` binds `command`, `run_in_background` and
+  `dangerouslyDisableSandbox`; every other tool still binds its full input. The
+  pending request, signed challenge and phone page all use the canonical call.
+  Pending requests from before this change no longer verify; retry to get a new
+  one.
 - Prod write guard: on macOS the installer now runs the approval server, and
   cloudflared when `approval.tunnel` is set, as root-owned LaunchDaemons under a
   hidden `_eosguard` account, so an agent running as the user can neither edit

@@ -27,8 +27,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Optional
 
-from guard_approval import (SERVER_LOG, action_id, challenge_for, find_request, log_event, short_id, state_dir,
-                            store_assertion, stored_sign_count, write_private)
+from guard_approval import (SERVER_LOG, action_id, canonical_input, challenge_for, find_request, log_event, short_id,
+                            state_dir, store_assertion, stored_sign_count, write_private)
 from guard_config import ENGINE_DIR, GuardConfig, config_path, is_installed, load_config, passkey_path
 from guard_webauthn import (Passkey, WebAuthnError, b64url_decode, b64url_encode, parse_passkey,
                             verify_assertion, verify_registration)
@@ -95,8 +95,8 @@ button{{font-size:1.1em;padding:.7em 1.4em}}.warn{{color:#a40000}}</style></head
 
 
 def describe_call(entry: dict) -> str:
-    """The whole stored call: the command or code first, then every other argument."""
-    tool_input = entry.get("tool_input")
+    """The whole signed call: the command or code first, then every other argument."""
+    tool_input = canonical_input(entry.get("tool_name", ""), entry.get("tool_input"))
     if isinstance(tool_input, dict):
         for key in ("command", "code"):
             if isinstance(tool_input.get(key), str):
@@ -235,7 +235,7 @@ passkey store, with Face ID, Touch ID or a PIN.</p>
             log_event(srv.state, "phone_rejected", log=SERVER_LOG, nonce=nonce, why=str(exc))
             return self.send_json(400, {"ok": False, "error": str(exc)})
         store_assertion(srv.state, entry, assertion)
-        self.send_json(200, {"ok": True, "message": "Approved once. Ask the agent to retry the identical call."})
+        self.send_json(200, {"ok": True, "message": "Approved once. Ask the agent to retry the identical command."})
 
     def register(self, reg: dict, data: dict) -> None:
         srv: ApprovalServer = self.server
