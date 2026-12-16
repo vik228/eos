@@ -251,6 +251,6 @@ case "$sub" in
   stop) shift; [[ $# -ge 1 ]] || die "stop needs a run id"; cmd_stop "$1" ;;
   list) cmd_list ;;
   -h|--help|help) usage 0 ;;
-  --*) cmd_start "$@" ;;   # `agent-run --agent ...` == `agent-run start ...`
+  --*) cmd_start "$@" ;;   # agent-run --agent ... is the same as agent-run start ...
   *) die "unknown subcommand: $sub" ;;
 esac

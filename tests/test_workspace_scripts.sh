@@ -63,14 +63,14 @@ agents_output="$("$ROOT/scripts/agents" --dry-run)"
 codex_personal_output="$("$ROOT/scripts/codex-personal" --dry-run)"
 [[ "$codex_personal_output" == *"CODEX_HOME=$HOME/.codex-personal $ROOT/bin/guards/codex"* ]]
 [[ "$codex_personal_output" == *"--sandbox danger-full-access"* ]]
-[[ "$codex_personal_output" == *"sandbox_permissions=[\"disk-full-read-access\"]"* ]]
+[[ "$codex_personal_output" != *"sandbox_permissions="* ]]
 [[ "$codex_personal_output" == *"sandbox_workspace_write.network_access=true"* ]]
 [[ "$codex_personal_output" == *"--add-dir"* ]]
 [[ "$codex_personal_output" == *"$HOME/personal/knowledge"* ]]
 [[ "$codex_personal_output" == *"--ask-for-approval never"* ]]
 
 claude_personal_output="$("$ROOT/scripts/claude-personal" --dry-run)"
-[[ "$claude_personal_output" == *"CLAUDE_CONFIG_DIR=$HOME/.claude-personal $HOME/personal/eos/bin/claude --permission-mode auto"* ]]
+[[ "$claude_personal_output" == *"CLAUDE_CONFIG_DIR=$HOME/.claude-personal CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS=${CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS:-0} $HOME/personal/eos/bin/claude --permission-mode auto"* ]]
 
 opencode_personal_output="$("$ROOT/scripts/opencode-personal" --dry-run)"
 [[ "$opencode_personal_output" == *"OPENCODE_CONFIG_DIR=$HOME/.opencode-personal $HOME/personal/eos/bin/opencode --auto"* ]]

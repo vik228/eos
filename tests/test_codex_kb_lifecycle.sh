@@ -65,16 +65,16 @@ work_output="$(EOS_WORK_KNOWLEDGE_ROOT="$kb" CODEX_HOME="$tmp_dir/codex-home" CO
 [[ "$work_output" == *"--ask-for-approval never"* ]]
 [[ "$work_output" == *"--cd $project_real"* ]]
 [[ "$work_output" == *"--sandbox danger-full-access"* ]]
-[[ "$work_output" == *"sandbox_permissions=[\"disk-full-read-access\"]"* ]]
+[[ "$work_output" != *"sandbox_permissions="* ]]
 [[ "$work_output" == *"sandbox_workspace_write.network_access=true"* ]]
 [[ "$work_output" == *"--add-dir $project_real"* ]]
 [[ "$work_output" == *"--add-dir $kb"* ]]
 [[ "$work_output" == *"post-session capture routed through EOS session"* ]]
 
-no_read_output="$(EOS_WORK_KNOWLEDGE_ROOT="$kb" CODEX_WORK_SANDBOX_CONFIG="" CODEX_HOME="$tmp_dir/codex-home" CODEX_WORK_DIR="$project_dir" "$ROOT/scripts/codex-work" --dry-run)"
-[[ "$no_read_output" != *"sandbox_permissions="* ]]
-[[ "$no_read_output" == *"sandbox_workspace_write.network_access=true"* ]]
-[[ "$no_read_output" == *"--add-dir $kb"* ]]
+custom_sandbox_output="$(EOS_WORK_KNOWLEDGE_ROOT="$kb" CODEX_WORK_SANDBOX_CONFIG="sandbox_workspace_write.exclude_slash_tmp=true" CODEX_HOME="$tmp_dir/codex-home" CODEX_WORK_DIR="$project_dir" "$ROOT/scripts/codex-work" --dry-run)"
+[[ "$custom_sandbox_output" == *"-c sandbox_workspace_write.exclude_slash_tmp=true"* ]]
+[[ "$custom_sandbox_output" == *"sandbox_workspace_write.network_access=true"* ]]
+[[ "$custom_sandbox_output" == *"--add-dir $kb"* ]]
 
 no_network_output="$(EOS_WORK_KNOWLEDGE_ROOT="$kb" CODEX_WORK_NETWORK_ACCESS=0 CODEX_HOME="$tmp_dir/codex-home" CODEX_WORK_DIR="$project_dir" "$ROOT/scripts/codex-work" --dry-run)"
 [[ "$no_network_output" != *"sandbox_workspace_write.network_access=true"* ]]
