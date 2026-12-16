@@ -152,7 +152,7 @@ def tokenize(text: str) -> list:
     lexer = shlex.shlex(text, posix=True, punctuation_chars=PUNCT)
     lexer.whitespace = " \t\r"
     lexer.whitespace_split = True
-    lexer.commenters = ""
+    lexer.commenters = "#"
     return list(lexer)
 
 
@@ -253,6 +253,11 @@ class ShellAnalyzer:
         text = text.replace("\\\n", " ")
         if not self.root_text:
             self.root_text = text
+        # Quoted heredocs consumed by cat are literal data, not shell programs.
+        # Keep the original command available when a later interpreter executes it.
+        if not re.search(r"(?:^|[;\n])\s*(?:bash|sh|python[0-9.]*)\s", text):
+            text = re.sub(r"(?m)^(cat\s+[^\n]*<<[ \t]*[\"'](\w+)[\"'][^\n]*\n)(.*?)(^\2[ \t]*$)",
+                          lambda m: m.group(1) + m.group(4), text, flags=re.S | re.M)
         for inner in substitutions(text):
             reason = self.child(self.vars).analyze(inner)
             if reason:
@@ -308,8 +313,24 @@ class ShellAnalyzer:
                 return f"selects {'an unresolvable' if profile is None else 'the admin'} AWS profile"
         return None
 
+    def trusted_readonly(self, raw: str) -> bool:
+        path = Path(raw)
+        if not path.is_absolute():
+            return False
+        try:
+            resolved = path.resolve(strict=True)
+            if str(resolved) not in self.cfg.readonly_commands or not resolved.is_file():
+                return False
+            return all(not os.access(p, os.W_OK) for p in (resolved, *resolved.parents))
+        except OSError:
+            return False
+
     def wrapper_reason(self, assigns: dict, argv: list) -> Optional[str]:
         text = " ".join([f"{k}={v}" for k, v in assigns.items()] + argv + [self.root_text])
+        if argv and (INTERPRETER_RE.match(os.path.basename(argv[0])) or os.path.basename(argv[0]) in SHELLS) and obfuscation_reason(self.root_text, "", self.cfg):
+            return obfuscation_reason(self.root_text, "", self.cfg)
+        if not CLOUD_TOOL_RE.search(" ".join(argv)) and not OBFUSCATION_RE.search(" ".join(argv)):
+            return None
         reason = mention_scan(text, self.cfg) or obfuscation_reason(text, "", self.cfg)
         return f"wrapper command {reason}" if reason else None
 
@@ -364,9 +385,9 @@ class ShellAnalyzer:
             return None
         prog = os.path.basename(argv[0])
         args = argv[1:]
-        if prog in self.cfg.readonly_commands:
+        if self.trusted_readonly(argv[0]):
             return None
-        if INTERPRETER_RE.match(prog) and args and os.path.basename(args[0]) in self.cfg.readonly_commands:
+        if INTERPRETER_RE.match(prog) and args and self.trusted_readonly(args[0]):
             return None
 
         if prog == "env":
@@ -394,6 +415,8 @@ class ShellAnalyzer:
         if prog == "eval":
             return self.child(env).analyze(" ".join(args)) or self.wrapper_reason(assigns, argv)
 
+        if prog in {"gcloud", "gsutil", "az", "aws-mcp"}:
+            return f"{prog} invocation requires approval"
         if prog == "aws":
             return self.aws(args, env)
         if INTERPRETER_RE.match(prog) and args[:2] == ["-m", "awscli"]:
@@ -608,19 +631,16 @@ class ShellAnalyzer:
         return None
 
     def script(self, raw, env, assigns, argv, kind) -> Optional[str]:
-        reason = self.wrapper_reason(assigns, argv)
-        if reason:
-            return reason
         path, content = self.read_file(raw, env)
         if content is None:
-            return None
-        if path is not None and path.name in self.cfg.readonly_commands:
+            return self.wrapper_reason(assigns, argv)
+        if path is not None and self.trusted_readonly(str(path)):
             return None
         if kind == "shell" or (kind is None and self.looks_like_shell(path, content)):
             reason = self.child(env).analyze(content)
             if reason:
                 return f"script {path.name}: {reason}"
-        reason = mention_scan(content, self.cfg) or obfuscation_reason(content, self.root_text, self.cfg)
+        reason = (mention_scan(content, self.cfg) if CLOUD_TOOL_RE.search(content) else None) or obfuscation_reason(content, self.root_text, self.cfg)
         return f"script {path.name} {reason}" if reason else None
 
     @staticmethod
