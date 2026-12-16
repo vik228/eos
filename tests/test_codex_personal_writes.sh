@@ -47,6 +47,10 @@ grep -qx -- '--add-dir' "$tmp/agent.log"
 grep -qx -- "$tmp/knowledge" "$tmp/agent.log"
 grep -qx -- '--sandbox' "$tmp/agent.log"
 grep -qx -- 'danger-full-access' "$tmp/agent.log"
+if grep -q -- 'sandbox_permissions' "$tmp/agent.log"; then
+  echo "unexpected sandbox_permissions flag in codex-personal invocation" >&2
+  exit 1
+fi
 grep -q -- 'sandbox_workspace_write.network_access=true' "$tmp/agent.log"
 grep -qx -- '--ask-for-approval' "$tmp/agent.log"
 grep -qx -- 'never' "$tmp/agent.log"
