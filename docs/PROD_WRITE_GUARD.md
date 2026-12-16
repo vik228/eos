@@ -493,3 +493,27 @@ harnesses.
   notifications, which grant nothing.
 - **Fail closed means blocked.** A broken install or config blocks every call
   the hook sees until you fix it or remove the hook entry.
+
+### Local source and reinstall behavior
+
+Repository source paths are editable and readable without invoking the installer.
+Mentioning the installer in a command such as `wc -l` is not installation. Running
+it remains human-only. Installed code, shared state, managed settings and daemon
+paths remain protected. Local config mentions still require approval because the
+config can contain a notification topic; this change does not relax that rule.
+
+A production marker in arguments to a readable local script does not alone
+require approval. The script is inspected for guarded operations. Quoted heredoc
+text written by `cat` is local data; interpreter execution and obfuscation still
+receive scrutiny. Cloud clients remain guarded.
+
+`readonly_commands` now requires an absolute resolved file path. The file and
+all parent directories must be non-writable by the agent user. Basenames and
+user-writable scripts cannot bypass inspection.
+
+On reinstall, a missing source tunnel credential file can use the installed
+copy only when it is a regular root-owned file with mode 0640 and group
+`_eosguard`. Its TunnelID must match the UUID filename of the configured source.
+A present source takes precedence, including rotated credentials. Neither copy
+being present produces a clear error. Custom non-UUID source filenames cannot
+prove the tunnel identity when missing and require restoring the source first.

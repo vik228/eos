@@ -217,3 +217,17 @@ for requests and assertions.
   installer are user-writable until installed; the fingerprint check and the
   committed-source rule narrow this.
 - **Static scanning** can be evaded by a determined agent.
+
+### Local data and credential reuse follow-up
+
+Wrapper arguments no longer preempt inspection of readable scripts solely on a
+production marker. Readonly command exemptions require immutable absolute paths,
+not basenames. Repository source references are distinct from invoking human-only
+commands. Reinstallation can reuse verified installed tunnel credentials when the
+source UUID filename agrees with TunnelID.
+
+Remaining risks: shell analysis is static and bounded, not a complete shell
+interpreter. Dynamic imports, generated commands and interpreter execution remain
+conservative. Installed path references remain conservative even for reads.
+Credential reuse depends on UUID-named source files; arbitrary aliases need the
+source restored. Filesystem checks are point-in-time checks and are not a sandbox.

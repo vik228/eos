@@ -206,14 +206,14 @@ class ScriptsAndWrappers(GuardTestCase):
         self.assertNeedsApproval("sh -c 'aws --profile \"$P\" s3 ls'")
         self.assertNeedsApproval("bash -lc 'aws --profile acme-ro s3 rm s3://b/k'")
         self.assertNeedsApproval("eval aws --profile acme-ro s3 rm s3://b/k")
-        self.assertNeedsApproval("env AWS_PROFILE=acme-admin bash -c 'echo hi'", "admin")
+        self.assertAllowed("env AWS_PROFILE=acme-admin bash -c 'echo hi'")
         self.assertAllowed("bash -c 'echo hello && ls'")
 
     def test_xargs_and_env(self):
         self.assertNeedsApproval("echo k1 | xargs aws --profile acme-ro s3api delete-object --bucket b --key")
         self.assertNeedsApproval("cat buckets | xargs -I{} aws --profile acme-ro s3 rb s3://{}")
         self.assertNeedsApproval("env AWS_PROFILE=acme-admin aws s3 ls")
-        self.assertNeedsApproval("env PROFILE=acme-admin ./anything")
+        self.assertAllowed("env PROFILE=acme-admin ./anything")
         self.assertAllowed("echo k1 | xargs -n1 echo")
 
     def test_python_and_other_interpreters(self):
@@ -221,10 +221,10 @@ class ScriptsAndWrappers(GuardTestCase):
         self.script("safe.py", "print(sum(range(10)))\n")
         self.script("ro_query.py", "import boto3\nboto3.client('s3').delete_object(Bucket='b', Key='k')\n")
         self.assertNeedsApproval("python3 job.py", "delete_")
-        self.assertNeedsApproval("AWS_PROFILE=acme-ro python3 safe.py", "AWS_PROFILE")
+        self.assertAllowed("AWS_PROFILE=acme-ro python3 safe.py")
         self.assertNeedsApproval("python3 -c \"import boto3; boto3.client('s3').put_object(Bucket='b')\"")
         self.assertAllowed("python3 safe.py")
-        self.assertAllowed("python3 ro_query.py --sql 'select 1'")
+        self.assertNeedsApproval("python3 ro_query.py --sql 'select 1'")
 
     def test_make_and_runners(self):
         (self.cwd / "Makefile").write_text("deploy:\n\taws --profile acme-admin s3 sync dist s3://site\n")

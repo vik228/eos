@@ -263,7 +263,23 @@ def existing_service_uid():
 def tunnel_sources(cfg, uid: int):
     """Read and check the tunnel credentials and binary before anything changes."""
     tunnel = cfg.approval.tunnel
-    creds = read_source(Path(os.path.expanduser(tunnel.credentials_file)), owner_uid=uid)
+    source = Path(os.path.expanduser(tunnel.credentials_file))
+    try:
+        creds = read_source(source, owner_uid=uid)
+    except FileNotFoundError:
+        installed = svc.TUNNEL_DIR / "credentials.json"
+        try:
+            fd = os.open(installed, os.O_RDONLY | os.O_NOFOLLOW)
+        except FileNotFoundError:
+            raise SystemExit("Tunnel credentials are missing from both the configured source and installed copy")
+        with os.fdopen(fd, "rb") as handle:
+            st = os.fstat(handle.fileno())
+            gid = grp.getgrnam(svc.SERVICE_ACCOUNT).gr_gid
+            if st.st_uid != 0 or st.st_gid != gid or st.st_mode & 0o177777 != 0o100640:
+                raise SystemExit("Installed tunnel credentials must be a regular 0640 root:_eosguard file")
+            creds = handle.read(MAX_FILE + 1)
+        if len(creds) > MAX_FILE or svc.tunnel_id(creds) != source.stem.lower():
+            raise SystemExit("Installed TunnelID does not match the configured credentials filename")
     tid = svc.tunnel_id(creds)
     binary = Path(tunnel.cloudflared).resolve()
     fd = os.open(binary, os.O_RDONLY | os.O_NOFOLLOW)
