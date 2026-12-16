@@ -33,7 +33,7 @@ from guard_approval import action_id, consume, log_event, request_approval, shor
 from guard_config import (DEFAULT_CONFIG_NAME, GuardConfig, config_path, is_installed, load_config,  # noqa: E402
                           passkey_path)
 from guard_mcp import mcp_reason  # noqa: E402
-from guard_shell import ShellAnalyzer, ShellContext  # noqa: E402
+from guard_shell import ShellAnalyzer, ShellContext, tokenize, segments  # noqa: E402
 from guard_webauthn import Passkey, WebAuthnError, parse_passkey  # noqa: E402
 
 PATH_FIELDS = ("file_path", "path", "notebook_path", "pattern")
@@ -92,7 +92,21 @@ def evaluate(tool_name: str, tool_input: object, cfg: GuardConfig, ctx: ShellCon
         # File tools: only the target path matters, so the guard source itself stays editable.
         scanned = {k: tool_input.get(k) for k in PATH_FIELDS}
     text = json.dumps(scanned, ensure_ascii=False)
-    if PROTECTED_STATE_RE.search(text) or (scanned is tool_input and PROTECTED_COMMAND_RE.search(text)):
+    human_command = False
+    if tool_name in SHELL_TOOLS:
+        try:
+            for argv, _ in segments(tokenize(_command_text(tool_input))):
+                for i, token in enumerate(argv):
+                    if PROTECTED_COMMAND_RE.search(token) and (i == 0 or
+                            any(Path(a).name in {"bash", "sh", "zsh", "sudo", "env", "python3", "python"}
+                                for a in argv[:i])):
+                        human_command = True
+        except ValueError:
+            human_command = bool(PROTECTED_COMMAND_RE.search(text))
+    installed_target = any(p in text for p in (
+        "/usr/local/libexec/eos-prod-guard", "/var/db/eos-prod-guard",
+        "/Library/Application Support/ClaudeCode", "/Library/LaunchDaemons/"))
+    if PROTECTED_STATE_RE.search(text) or human_command or installed_target:
         return Decision("deny", "the call touches the prod guard approval state, passkey, or human-only commands")
     # The checkout's config name; an installed config is root-owned and needs no shell rule.
     config_names = {DEFAULT_CONFIG_NAME}
