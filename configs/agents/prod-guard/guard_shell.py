@@ -156,23 +156,265 @@ def tokenize(text: str) -> list:
     return list(lexer)
 
 
-def substitutions(text: str) -> list:
-    """Inner text of $(...), <(...), >(...) and backtick substitutions."""
-    found = []
-    i = 0
-    while i < len(text) - 1:
-        if text[i] in "$<>" and text[i + 1] == "(":
-            depth, j = 1, i + 2
-            while j < len(text) and depth:
-                depth += {"(": 1, ")": -1}.get(text[j], 0)
+def _extract_paren_sub(text: str, start: int) -> tuple[str, int]:
+    """Return (inner_text, next_index) for $(...), <(...), >(...), stopping at matching ')'.
+
+    Respects nested parens, single/double quotes, backslash escapes, and comments so
+    quoted parentheses or comments do not prematurely close or open parens. If unclosed,
+    returns through EOF so analysis remains fail-closed.
+    """
+    depth = 1
+    j = start
+    n = len(text)
+    in_single = False
+    in_double = False
+    at_word_start = True
+    while j < n and depth:
+        ch = text[j]
+        if in_single:
+            if ch == "'":
+                in_single = False
+            j += 1
+            continue
+        if in_double:
+            if ch == "\\" and j + 1 < n:
+                j += 2
+                continue
+            if ch == "$" and j + 1 < n and text[j + 1] == "(":
+                _, j = _extract_paren_sub(text, j + 2)
+                continue
+            if ch == '"':
+                in_double = False
+            j += 1
+            continue
+        if ch == "\\" and j + 1 < n:
+            j += 2
+            at_word_start = False
+            continue
+        if ch == "'":
+            in_single = True
+            at_word_start = False
+        elif ch == '"':
+            in_double = True
+            at_word_start = False
+        elif ch == "#" and at_word_start:
+            nl = text.find("\n", j)
+            if nl == -1:
+                break
+            j = nl
+            at_word_start = True
+            continue
+        elif ch == "(":
+            depth += 1
+            at_word_start = True
+        elif ch == ")":
+            depth -= 1
+            at_word_start = False
+            if depth == 0:
+                return text[start:j], j + 1
+        else:
+            at_word_start = ch in " \t\r\n;&|()<>"
+        j += 1
+    return text[start:], n
+
+
+def _extract_backtick_sub(text: str, start: int) -> tuple[str, int]:
+    """Return (inner_text, next_index) up to the matching unescaped backtick."""
+    j = start
+    n = len(text)
+    while j < n:
+        ch = text[j]
+        if ch == "\\" and j + 1 < n:
+            j += 2
+            continue
+        if ch == "`":
+            return text[start:j], j + 1
+        j += 1
+    return text[start:], n
+
+
+def _parse_heredoc_delim(text: str, start: int) -> Optional[tuple[str, bool, bool, int]]:
+    """Parse <<[-]DELIM starting after '<<'. Returns (delim, strip_tabs, is_quoted, next_idx)."""
+    n = len(text)
+    j = start
+    strip_tabs = False
+    if j < n and text[j] == "-":
+        strip_tabs = True
+        j += 1
+    while j < n and text[j] in " \t":
+        j += 1
+    chars: list[str] = []
+    is_quoted = False
+    while j < n and text[j] not in " \t\r\n;|&()<>":
+        ch = text[j]
+        if ch == "'" :
+            is_quoted = True
+            j += 1
+            while j < n and text[j] != "'":
+                chars.append(text[j])
                 j += 1
-            found.append(text[i + 2:j - 1] if not depth else text[i + 2:])
-            i = i + 2
+            if j < n:
+                j += 1
+            continue
+        if ch == '"':
+            is_quoted = True
+            j += 1
+            while j < n and text[j] != '"':
+                if text[j] == "\\" and j + 1 < n and text[j + 1] in ('"', "\\", "$", "`", "\n"):
+                    j += 1
+                chars.append(text[j])
+                j += 1
+            if j < n:
+                j += 1
+            continue
+        if ch == "\\" and j + 1 < n:
+            is_quoted = True
+            chars.append(text[j + 1])
+            j += 2
+            continue
+        chars.append(ch)
+        j += 1
+    if not chars:
+        return None
+    return "".join(chars), strip_tabs, is_quoted, j
+
+
+def _scan_unquoted_heredoc_subs(body: str) -> list[str]:
+    """Scan $(...) and `...` in an unquoted heredoc body (quotes stay literal there)."""
+    found: list[str] = []
+    i = 0
+    n = len(body)
+    while i < n:
+        ch = body[i]
+        if ch == "\\" and i + 1 < n:
+            i += 2
+            continue
+        if ch == "$" and i + 1 < n and body[i + 1] == "(":
+            inner, i = _extract_paren_sub(body, i + 2)
+            if inner.strip():
+                found.append(inner)
+            continue
+        if ch == "`":
+            inner, i = _extract_backtick_sub(body, i + 1)
+            if inner.strip():
+                found.append(inner)
             continue
         i += 1
-    ticks = text.split("`")
-    found.extend(ticks[k] for k in range(1, len(ticks), 2))
-    return [s for s in found if s.strip()]
+    return found
+
+
+def substitutions(text: str) -> list:
+    """Inner text of $(...), <(...), >(...) and backtick substitutions.
+
+    Skips single-quoted strings, shell '#' comments, and quoted heredoc bodies,
+    while preserving substitutions inside double quotes and unquoted heredoc bodies.
+    """
+    found: list[str] = []
+    pending_heredocs: list[tuple[str, bool, bool]] = []
+    i = 0
+    n = len(text)
+    in_single = False
+    in_double = False
+    at_word_start = True
+    while i < n:
+        ch = text[i]
+        if in_single:
+            if ch == "'":
+                in_single = False
+            i += 1
+            continue
+        if in_double:
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if ch == "$" and i + 1 < n and text[i + 1] == "(":
+                inner, i = _extract_paren_sub(text, i + 2)
+                if inner.strip():
+                    found.append(inner)
+                continue
+            if ch == "`":
+                inner, i = _extract_backtick_sub(text, i + 1)
+                if inner.strip():
+                    found.append(inner)
+                continue
+            if ch == '"':
+                in_double = False
+            i += 1
+            continue
+        if ch == "\\" and i + 1 < n:
+            i += 2
+            at_word_start = False
+            continue
+        if ch == "'":
+            in_single = True
+            at_word_start = False
+            i += 1
+            continue
+        if ch == '"':
+            in_double = True
+            at_word_start = False
+            i += 1
+            continue
+        if ch == "#" and at_word_start:
+            nl = text.find("\n", i)
+            if nl == -1:
+                break
+            i = nl
+            continue
+        if ch == "<" and i + 1 < n and text[i + 1] == "<":
+            if i + 2 < n and text[i + 2] == "<":
+                i += 3
+                at_word_start = True
+                continue
+            parsed = _parse_heredoc_delim(text, i + 2)
+            if parsed is not None:
+                delim, strip_tabs, is_quoted, i = parsed
+                pending_heredocs.append((delim, strip_tabs, is_quoted))
+                at_word_start = True
+                continue
+            i += 2
+            at_word_start = True
+            continue
+        if ch == "\n":
+            i += 1
+            at_word_start = True
+            if pending_heredocs:
+                for delim, strip_tabs, is_quoted in pending_heredocs:
+                    body_chunks: list[str] = []
+                    while i < n:
+                        nl = text.find("\n", i)
+                        if nl == -1:
+                            line = text[i:]
+                            next_i = n
+                        else:
+                            line = text[i:nl]
+                            next_i = nl + 1
+                        cmp_line = line.rstrip("\r")
+                        if strip_tabs:
+                            cmp_line = cmp_line.lstrip("\t")
+                        i = next_i
+                        if cmp_line == delim:
+                            break
+                        body_chunks.append(line + ("\n" if nl != -1 else ""))
+                    if not is_quoted and body_chunks:
+                        found.extend(_scan_unquoted_heredoc_subs("".join(body_chunks)))
+                pending_heredocs.clear()
+            continue
+        if ch in "$<>" and i + 1 < n and text[i + 1] == "(":
+            inner, i = _extract_paren_sub(text, i + 2)
+            if inner.strip():
+                found.append(inner)
+            at_word_start = False
+            continue
+        if ch == "`":
+            inner, i = _extract_backtick_sub(text, i + 1)
+            if inner.strip():
+                found.append(inner)
+            at_word_start = False
+            continue
+        at_word_start = ch in " \t\r;&|()<>"
+        i += 1
+    return found
 
 
 def _is_punct(token: str) -> bool:
@@ -238,13 +480,22 @@ def _positionals(args: list, value_flags: set) -> list:
 
 class ShellAnalyzer:
     def __init__(self, cfg: GuardConfig, ctx: ShellContext, depth: int = 0,
-                 variables: Optional[dict] = None, root_text: str = ""):
+                 variables: Optional[dict] = None, root_text: str = "",
+                 active_scripts: Optional[frozenset] = None):
         self.cfg, self.ctx, self.depth = cfg, ctx, depth
         self.vars = dict(variables or {})
         self.root_text = root_text
+        self.active_scripts = active_scripts if active_scripts is not None else frozenset()
 
-    def child(self, variables: dict) -> "ShellAnalyzer":
-        return ShellAnalyzer(self.cfg, self.ctx, self.depth + 1, variables, self.root_text)
+    def child(self, variables: dict, active_scripts: Optional[frozenset] = None) -> "ShellAnalyzer":
+        return ShellAnalyzer(
+            self.cfg,
+            self.ctx,
+            self.depth + 1,
+            variables,
+            self.root_text,
+            self.active_scripts if active_scripts is None else active_scripts,
+        )
 
     # ---- entry -------------------------------------------------------------
     def analyze(self, text: str) -> Optional[str]:
@@ -636,8 +887,17 @@ class ShellAnalyzer:
             return self.wrapper_reason(assigns, argv)
         if path is not None and self.trusted_readonly(str(path)):
             return None
+        resolved = None
+        if path is not None:
+            try:
+                resolved = path.resolve()
+            except OSError:
+                resolved = path
+        if resolved is not None and resolved in self.active_scripts:
+            return self.profile_reason(argv, assigns, env)
+        next_scripts = self.active_scripts | ({resolved} if resolved is not None else set())
         if kind == "shell" or (kind is None and self.looks_like_shell(path, content)):
-            reason = self.child(env).analyze(content)
+            reason = self.child(env, active_scripts=next_scripts).analyze(content)
             if reason:
                 return f"script {path.name}: {reason}"
         reason = (mention_scan(content, self.cfg) if CLOUD_TOOL_RE.search(content) else None) or obfuscation_reason(content, self.root_text, self.cfg)

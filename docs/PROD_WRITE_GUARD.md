@@ -507,6 +507,14 @@ require approval. The script is inspected for guarded operations. Quoted heredoc
 text written by `cat` is local data; interpreter execution and obfuscation still
 receive scrutiny. Cloud clients remain guarded.
 
+Command-substitution extraction skips single-quoted strings, shell `#` comments,
+and quoted heredoc bodies (`<<'EOF'`, `<<"EOF"`, `<<\EOF`) so prose backticks in
+variables, comments, or quoted heredocs are not resolved as executable scripts;
+unquoted substitutions, double-quoted substitutions, and unquoted heredoc
+expansions remain scanned. Script analysis also tracks the set of resolved
+active script paths on the call stack so self-referential wrappers break cycles
+without tripping the nesting depth limit.
+
 `readonly_commands` now requires an absolute resolved file path. The file and
 all parent directories must be non-writable by the agent user. Basenames and
 user-writable scripts cannot bypass inspection.
