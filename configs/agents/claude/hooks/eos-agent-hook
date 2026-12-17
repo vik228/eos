@@ -142,42 +142,84 @@ def has_forbidden_chars(text: str) -> bool:
             return True
     return False
 
+def is_claude_turn_boundary(rec: dict) -> bool:
+    if rec.get("type") != "user" or rec.get("isSidechain"):
+        return False
+    msg = rec.get("message") if isinstance(rec.get("message"), dict) else {}
+    content = msg.get("content")
+    if isinstance(content, str) and content.strip():
+        return True
+    if isinstance(content, list):
+        return any(not (isinstance(item, dict) and item.get("type") == "tool_result") for item in content)
+    return False
+
 try:
     d = json.load(sys.stdin)
 except Exception:
     d = {}
 
 value = " ".join(str(d.get(k, "")) for k in ("last_assistant_message", "assistant_message", "response") if d.get(k))
-if not value.strip():
-    tp = d.get("transcriptPath") or ""
-    if tp:
-        p = pathlib.Path(tp)
-        if p.is_file():
-            try:
-                records = [json.loads(line) for line in p.read_text(errors="replace").splitlines() if line.strip()]
-                last_user_idx = -1
-                for idx, rec in enumerate(records):
-                    if rec.get("type") == "USER_INPUT":
-                        last_user_idx = idx
-                candidates = records[last_user_idx + 1:] if last_user_idx >= 0 else records
-                chunks = []
-                full_path = p.with_name("transcript_full.jsonl")
-                for rec in candidates:
-                    if rec.get("type") == "PLANNER_RESPONSE":
-                        content = rec.get("content") or ""
-                        if "content" in (rec.get("truncated_fields") or []) and full_path.is_file():
-                            step_idx = rec.get("step_index")
+if value and has_forbidden_chars(value):
+    print("1")
+    sys.exit(0)
+
+tp = d.get("transcript_path") or d.get("transcriptPath") or ""
+if tp:
+    p = pathlib.Path(tp)
+    if p.is_file():
+        try:
+            records = []
+            for line in p.read_text(errors="replace").splitlines():
+                if not line.strip():
+                    continue
+                try:
+                    records.append(json.loads(line))
+                except Exception:
+                    continue
+            last_boundary_idx = -1
+            for idx, rec in enumerate(records):
+                if rec.get("type") == "USER_INPUT" or is_claude_turn_boundary(rec):
+                    last_boundary_idx = idx
+            candidates = records[last_boundary_idx + 1:] if last_boundary_idx >= 0 else records
+            full_records = None
+            full_path = p.with_name("transcript_full.jsonl")
+            for rec in candidates:
+                rtype = rec.get("type")
+                if rtype == "PLANNER_RESPONSE":
+                    content = rec.get("content") or ""
+                    if "content" in (rec.get("truncated_fields") or []) and full_path.is_file():
+                        if full_records is None:
+                            full_records = []
                             for fline in full_path.read_text(errors="replace").splitlines():
-                                frec = json.loads(fline)
-                                if frec.get("step_index") == step_idx:
-                                    content = frec.get("content") or content
-                                    break
-                        if content:
-                            chunks.append(str(content))
-                value = chunks[-1] if chunks else ""
-            except Exception:
-                pass
-print("1" if has_forbidden_chars(value) else "0")
+                                if not fline.strip():
+                                    continue
+                                try:
+                                    full_records.append(json.loads(fline))
+                                except Exception:
+                                    continue
+                        step_idx = rec.get("step_index")
+                        for frec in full_records:
+                            if frec.get("step_index") == step_idx:
+                                content = frec.get("content") or content
+                                break
+                    if content and has_forbidden_chars(str(content)):
+                        print("1")
+                        sys.exit(0)
+                elif rtype == "assistant" and not rec.get("isSidechain"):
+                    msg = rec.get("message") if isinstance(rec.get("message"), dict) else {}
+                    content = msg.get("content")
+                    if isinstance(content, str) and has_forbidden_chars(content):
+                        print("1")
+                        sys.exit(0)
+                    if isinstance(content, list):
+                        for block in content:
+                            if isinstance(block, dict) and block.get("type") == "text" and isinstance(block.get("text"), str):
+                                if has_forbidden_chars(block["text"]):
+                                    print("1")
+                                    sys.exit(0)
+        except Exception:
+            pass
+print("0")
 ')"
 
 native_session="$(printf '%s' "$payload" | python3 -c 'import json,sys
