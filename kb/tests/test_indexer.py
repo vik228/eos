@@ -768,3 +768,72 @@ def test_prepare_gate_refuses_corrupt_record(bundle: Path) -> None:
     with pytest.raises(GateError) as raised:
         prepare_gate_activation(bundle)
     assert raised.value.code == "gate.corrupt"
+
+
+def test_new_log_under_logs_defaults_to_historical_without_freshness(bundle: Path) -> None:
+    index_bundle(bundle)
+    write_concept(
+        bundle,
+        "logs/2026/daily.md",
+        resource="kb:daily",
+        title="Daily Log",
+        body="daily",
+        type="Log",
+        date="2026-12-02",
+    )
+    write_concept(
+        bundle,
+        "projects/demo/logs/review.md",
+        resource="kb:review",
+        title="Review Log",
+        body="review",
+        type="Log",
+        date="2026-12-02",
+    )
+    report = validate_bundle(bundle)
+    assert "freshness.contract_required" not in {error.code for error in report.errors}
+
+
+def test_new_log_outside_logs_dir_still_requires_freshness(bundle: Path) -> None:
+    index_bundle(bundle)
+    write_concept(
+        bundle,
+        "areas/fake-log.md",
+        resource="kb:fakelog",
+        title="Fake Log",
+        body="fake",
+        type="Log",
+        date="2026-12-02",
+    )
+    report = validate_bundle(bundle)
+    assert ("freshness.contract_required", "areas/fake-log.md") in _contract_codes(report)
+
+
+def test_new_non_log_under_logs_dir_still_requires_freshness(bundle: Path) -> None:
+    index_bundle(bundle)
+    write_concept(
+        bundle,
+        "logs/2026/doc.md",
+        resource="kb:logdoc",
+        title="Non-Log Under Logs",
+        body="doc",
+        type="Decision",
+    )
+    report = validate_bundle(bundle)
+    assert ("freshness.contract_required", "logs/2026/doc.md") in _contract_codes(report)
+
+
+def test_new_log_under_logs_with_explicit_tracked_keeps_tracked(bundle: Path) -> None:
+    index_bundle(bundle)
+    write_concept(
+        bundle,
+        "logs/2026/tracked.md",
+        resource="kb:trackedlog",
+        title="Tracked Log",
+        body="tracked",
+        type="Log",
+        date="2026-12-02",
+        freshness="tracked",
+    )
+    report = validate_bundle(bundle)
+    assert ("freshness.review_window_missing", "logs/2026/tracked.md") in _contract_codes(report)

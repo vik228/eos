@@ -182,6 +182,51 @@ printf '%s\n' \
 agy_stop_ok="$(event Stop "{\"hookEventName\":\"Stop\",\"cwd\":\"$tmp\",\"transcriptPath\":\"$agy_transcript\"}")"
 grep -q '"decision": "allow"' <<<"$agy_stop_ok"
 
+# Antigravity Stop checks all PLANNER_RESPONSE blocks after USER_INPUT, not just the last one.
+printf '%s\n' \
+  '{"step_index":0,"type":"USER_INPUT","content":"explain batch norm"}' \
+  '{"step_index":1,"type":"PLANNER_RESPONSE","content":"yeh \u091c\u093e\u0928\u0947 galat hai"}' \
+  '{"step_index":2,"type":"PLANNER_RESPONSE","content":"Clean final response with plain - dash."}' \
+  >"$agy_transcript"
+agy_stop_middle_bad="$(event Stop "{\"hookEventName\":\"Stop\",\"cwd\":\"$tmp\",\"transcriptPath\":\"$agy_transcript\"}")"
+grep -q '"decision": "continue"' <<<"$agy_stop_middle_bad"
+
+# Claude Code Stop checks all assistant text blocks in transcript_path even when last_assistant_message is clean.
+claude_transcript="$tmp/claude-transcript.jsonl"
+printf '%s\n' \
+  '{"type":"user","message":{"role":"user","content":"check latency"}}' \
+  '{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"yeh \u091c\u093e\u0928\u0947 galat hai"}]}}' \
+  '{"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","id":"t1","name":"Bash","input":{"command":"ls"}}]}}' \
+  '{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"ok"}]}}' \
+  '{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"Clean final block."}]}}' \
+  >"$claude_transcript"
+claude_stop_middle_bad="$(event Stop "{\"hook_event_name\":\"Stop\",\"last_assistant_message\":\"Clean final block.\",\"transcript_path\":\"$claude_transcript\"}")"
+grep -q '"decision": "block"' <<<"$claude_stop_middle_bad"
+
+# Claude Code Stop without last_assistant_message falls back to transcript_path.
+claude_stop_no_last_bad="$(event Stop "{\"hook_event_name\":\"Stop\",\"transcript_path\":\"$claude_transcript\"}")"
+grep -q '"decision": "block"' <<<"$claude_stop_no_last_bad"
+
+# Stop hook feedback starts a new turn boundary so retries with clean text pass.
+printf '%s\n' \
+  '{"type":"user","message":{"role":"user","content":"Stop hook feedback:\nFinal responses must use English or Hinglish."}}' \
+  '{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"Clean retry block."}]}}' \
+  >>"$claude_transcript"
+claude_stop_retry_ok="$(event Stop "{\"hook_event_name\":\"Stop\",\"last_assistant_message\":\"Clean retry block.\",\"transcript_path\":\"$claude_transcript\"}")"
+grep -q '"continue":true' <<<"$claude_stop_retry_ok"
+
+# Forbidden chars inside thinking, tool_result, or sidechain records must not block Stop.
+claude_noise_transcript="$tmp/claude-noise-transcript.jsonl"
+printf '%s\n' \
+  '{"type":"user","message":{"role":"user","content":"check noise"}}' \
+  '{"type":"assistant","message":{"role":"assistant","content":[{"type":"thinking","thinking":"yeh \u091c\u093e\u0928\u0947 thinking"},{"type":"tool_use","id":"t2","name":"Bash","input":{"command":"cat x"}}]}}' \
+  '{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t2","content":"file has \u091c\u093e\u0928\u0947 devanagari"}]}}' \
+  '{"type":"assistant","isSidechain":true,"message":{"role":"assistant","content":[{"type":"text","text":"sidechain \u091c\u093e\u0928\u0947 text"}]}}' \
+  '{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"Clean visible answer."}]}}' \
+  >"$claude_noise_transcript"
+claude_stop_noise_ok="$(event Stop "{\"hook_event_name\":\"Stop\",\"last_assistant_message\":\"Clean visible answer.\",\"transcript_path\":\"$claude_noise_transcript\"}")"
+grep -q '"continue":true' <<<"$claude_stop_noise_ok"
+
 agy_kb_block="$(event PreToolUse "{\"hookEventName\":\"PreToolUse\",\"cwd\":\"$tmp\",\"toolCall\":{\"name\":\"write_file\",\"args\":{\"Path\":\"$tmp/kb-root/projects/eos/stable.md\"}}}")"
 grep -q '"decision": "deny"' <<<"$agy_kb_block"
 agy_kb_allow="$(event PreToolUse "{\"hookEventName\":\"PreToolUse\",\"cwd\":\"$tmp\",\"toolCall\":{\"name\":\"edit_file\",\"args\":{\"Path\":\"$tmp/kb-root/projects/eos/_pending-kb-updates.md\"}}}")"

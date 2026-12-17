@@ -194,6 +194,19 @@ def _init(args: argparse.Namespace) -> CommandResult:
     )
 
 
+def _validation_errors_data(errors: Sequence[Any]) -> dict[str, Any]:
+    return {
+        "errors": [
+            {
+                "code": error.code,
+                "file": error.relative_file,
+                "message": error.message,
+            }
+            for error in errors
+        ]
+    }
+
+
 def _index(args: argparse.Namespace) -> CommandResult:
     try:
         route = resolve_workspace(Path.cwd(), kb=args.kb)
@@ -210,7 +223,16 @@ def _index(args: argparse.Namespace) -> CommandResult:
     except Exception as exc:
         return CommandResult("index", ResultStatus.VALIDATION_FAILURE, str(exc), ExitCode.VALIDATION, True, "index.failure", "$.kb")
     if report.errors:
-        return CommandResult("index", ResultStatus.VALIDATION_FAILURE, f"indexed with {len(report.errors)} validation error(s)", ExitCode.VALIDATION, True, report.errors[0].code, report.errors[0].relative_file)
+        return CommandResult(
+            "index",
+            ResultStatus.VALIDATION_FAILURE,
+            f"indexed with {len(report.errors)} validation error(s)",
+            ExitCode.VALIDATION,
+            True,
+            report.errors[0].code,
+            report.errors[0].relative_file,
+            data=_validation_errors_data(report.errors),
+        )
     display_kb = args.kb.expanduser() if args.kb is not None else route.kb
     return CommandResult("index", ResultStatus.INDEXED, f"indexed {display_kb}", ExitCode.SUCCESS)
 
@@ -231,7 +253,16 @@ def _validate(args: argparse.Namespace) -> CommandResult:
     except Exception as exc:
         return CommandResult("validate", ResultStatus.VALIDATION_FAILURE, str(exc), ExitCode.VALIDATION, True, "validate.failure", "$.kb")
     if report.errors:
-        return CommandResult("validate", ResultStatus.VALIDATION_FAILURE, f"validation failed with {len(report.errors)} error(s)", ExitCode.VALIDATION, True, report.errors[0].code, report.errors[0].relative_file)
+        return CommandResult(
+            "validate",
+            ResultStatus.VALIDATION_FAILURE,
+            f"validation failed with {len(report.errors)} error(s)",
+            ExitCode.VALIDATION,
+            True,
+            report.errors[0].code,
+            report.errors[0].relative_file,
+            data=_validation_errors_data(report.errors),
+        )
     display_kb = args.kb.expanduser() if args.kb is not None else route.kb
     return CommandResult("validate", ResultStatus.VALIDATED, f"validated {display_kb}", ExitCode.SUCCESS)
 
@@ -1071,6 +1102,13 @@ def _render(result: CommandResult, *, as_json: bool, stream: TextIO) -> None:
         if result.error_field and not result.error_field.startswith("$"):
             detail = f"{detail} [{result.error_field}]"
         print(f"error[{result.error_code}]: {detail}", file=stream)
+        if (
+            isinstance(result.data, dict)
+            and isinstance(result.data.get("errors"), list)
+            and len(result.data["errors"]) > 1
+        ):
+            for item in result.data["errors"]:
+                print(f"- {item['code']} [{item['file']}]: {item['message']}", file=stream)
     else:
         print(f"error[{result.status}]: {result.message}", file=stream)
 

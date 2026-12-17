@@ -716,6 +716,49 @@ def test_validate_text_output_includes_offending_file(
     assert "[freshness-gate.json]" in captured.err
 
 
+def test_validate_reports_all_failing_files_in_json_and_text(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from eos_kb.indexer import index_bundle
+
+    monkeypatch.setenv("EOS_KB_STATE_ROOT", str(tmp_path / "state"))
+    kb = tmp_path / "knowledge"
+    first = kb / "areas" / "first.md"
+    first.parent.mkdir(parents=True)
+    first.write_text(
+        "---\ntitle: First\ntype: Decision\nstatus: stable\nfreshness: tracked\nreview_every: 30d\n---\nFirst.\n",
+        encoding="utf-8",
+    )
+    assert index_bundle(kb).errors == []
+    for name in ("second.md", "third.md"):
+        doc = kb / "areas" / name
+        doc.write_text(
+            f"---\ntitle: {name}\ntype: Decision\nstatus: stable\n---\n[First](first.md)\n",
+            encoding="utf-8",
+        )
+    # Keep first.md linking back to avoid orphan errors obscuring the freshness diagnostics.
+    first.write_text(
+        "---\ntitle: First\ntype: Decision\nstatus: stable\nfreshness: tracked\nreview_every: 30d\n---\n"
+        "[Second](second.md) [Third](third.md)\n",
+        encoding="utf-8",
+    )
+
+    json_code = main(["validate", "--kb", str(kb), "--json"])
+    json_err = json.loads(capsys.readouterr().err)
+    assert json_code == ExitCode.VALIDATION
+    error_files = [item["file"] for item in json_err["data"]["errors"]]
+    assert "areas/second.md" in error_files
+    assert "areas/third.md" in error_files
+
+    text_code = main(["validate", "--kb", str(kb)])
+    text_err = capsys.readouterr().err
+    assert text_code == ExitCode.VALIDATION
+    assert "areas/second.md" in text_err
+    assert "areas/third.md" in text_err
+
+
 @pytest.mark.parametrize("command", ("checkpoint", "end"))
 def test_lifecycle_allows_unknown_freshness_as_advisory(
     command: str,

@@ -207,6 +207,9 @@ def parse_concept_text(document: str, relative_file: str, *, trust: Trust = Trus
     status = Status(metadata.get("status", Status.STABLE.value))
     generated = metadata.get("generated", False)
     source_paths = eos.get("source_paths", [])
+    freshness_mode = metadata.get("freshness")
+    if freshness_mode is None and metadata["type"] == "Log" and _is_log_path(relative_file):
+        freshness_mode = "historical"
     return Concept(
         relative_file=relative_file,
         concept_type=metadata["type"],
@@ -232,10 +235,15 @@ def parse_concept_text(document: str, relative_file: str, *, trust: Trust = Trus
         verified=tuple(metadata.get("verified", [])),
         source_revision=eos.get("source_revision"),
         stale_after=metadata.get("stale_after"),
-        freshness_mode=metadata.get("freshness"),
+        freshness_mode=freshness_mode,
         review_every=metadata.get("review_every"),
         reviewed_at=metadata.get("reviewed_at"),
     )
+
+
+def _is_log_path(relative_file: str) -> bool:
+    parts = Path(relative_file).parts
+    return "logs" in parts[:-1]
 
 
 def parse_concept(path: Path, *, root: Path | None = None, trust: Trust = Trust.UNVERIFIED, freshness: Freshness = Freshness.UNKNOWN) -> Concept:

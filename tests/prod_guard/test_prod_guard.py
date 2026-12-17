@@ -503,5 +503,53 @@ class Obfuscation(GuardTestCase):
         self.assertAllowed('python3 -c "x = eval(\'1+1\'); print(x)"')
 
 
+class SubstitutionAndCycleSafety(GuardTestCase):
+    """False positives from backticks in comments/quotes/heredocs and self-referential wrappers."""
+
+    def test_case_a_backticks_in_script_comments_do_not_recurse_or_block(self):
+        tool = self.home / "bin" / "mytool"
+        tool.write_text("#!/usr/bin/env bash\n# Usage: `mytool --flag` == `mytool start`\necho ok\n")
+        tool.chmod(0o755)
+        self.assertAllowed("mytool --flag")
+        self.assertNeedsApproval("echo `aws --profile acme-ro s3 rm s3://b/k`")
+
+    def test_case_b_quoted_and_heredoc_prose_backticks_do_not_trigger_file_scan(self):
+        sub = self.cwd / "sub"
+        sub.mkdir()
+        (sub / "_bundle_ops.py").write_text(
+            "def load(src):\n    return compile(src, '<x>', 'exec')\n# uses credentials\n"
+        )
+        self.assertAllowed("H='Repo: lane\nOwns: `sub/_bundle_ops.py`'; ls")
+        self.assertAllowed(
+            "python3 - <<'EOF'\nmsg = \"Owns: `sub/_bundle_ops.py`\"\nprint(msg)\nEOF"
+        )
+        self.assertNeedsApproval("python3 sub/_bundle_ops.py", "hides what it calls")
+        self.assertNeedsApproval("`sub/_bundle_ops.py`")
+        self.assertNeedsApproval('echo "$(python3 sub/_bundle_ops.py)"', "hides what it calls")
+        self.assertNeedsApproval("cat <<EOF\n$(aws --profile acme-ro s3 rm s3://b/k)\nEOF")
+        self.assertNeedsApproval("echo foo#`aws --profile acme-ro s3 rm s3://b/k`")
+
+    def test_case_c_codex_guard_and_self_exec_wrapper_do_not_hit_depth_limit(self):
+        codex_copy = self.home / "bin" / "codex"
+        codex_copy.write_text((ROOT / "bin" / "guards" / "codex").read_text())
+        codex_copy.chmod(0o755)
+        self.assertAllowed("codex --version")
+
+        wrap = self.home / "bin" / "mywrap"
+        wrap.write_text('#!/usr/bin/env bash\nexec mywrap "$@"\n')
+        wrap.chmod(0o755)
+        self.assertAllowed("mywrap --version")
+
+        bad_wrap = self.home / "bin" / "badwrap"
+        bad_wrap.write_text("#!/usr/bin/env bash\naws --profile acme-ro s3 rm s3://b/k\nexec badwrap \"$@\"\n")
+        bad_wrap.chmod(0o755)
+        self.assertNeedsApproval("badwrap --version")
+
+        admin_wrap = self.home / "bin" / "adminwrap"
+        admin_wrap.write_text('#!/usr/bin/env bash\nAWS_PROFILE=acme-admin exec adminwrap "$@"\n')
+        admin_wrap.chmod(0o755)
+        self.assertNeedsApproval("adminwrap --version")
+
+
 if __name__ == "__main__":
     unittest.main()
