@@ -13,7 +13,11 @@ cases:
     argv: ["validate", "--kb", "${TMP}/missing", "--strict"]
     exit_code: 3
     stdout: ""
-    stderr: "error[gate.missing]: validation failed with 3 error(s) [freshness-gate.json]\n"
+    stderr: |
+      error[gate.missing]: validation failed with 3 error(s) [freshness-gate.json]
+      - gate.missing [freshness-gate.json]: Freshness gate is not activated; run kb index to activate it.
+      - index_missing [manifest.json]: Run kb index to create the external search state.
+      - invalid_kb_root [${TMP}/missing]: Knowledge root must be an existing directory.
   recovery:
     recovery: not_applicable
   output_shape:
