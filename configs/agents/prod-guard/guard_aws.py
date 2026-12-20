@@ -156,6 +156,10 @@ def parse_aws(args: list) -> AwsCall:
         return AwsCall(kind, f"{service} {op}", profile)
     if service == "configure" and op == "get" and any(SECRET_CONFIG_KEY_RE.search(a) for a in rest):
         return AwsCall("mint", "configure get of a secret key", profile)
+    if service == "configure":
+        if op == "list" or (op == "get" and rest in (["region"], ["output"])):
+            return AwsCall("local", f"configure {op}", profile)
+        return AwsCall("unknown", f"configure {op}", profile)
     if service in LOCAL_SERVICES:
         return AwsCall("local", service, profile)
     if len(positionals) < 2:

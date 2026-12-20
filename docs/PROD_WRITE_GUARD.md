@@ -4,6 +4,10 @@ The prod write guard is a tool-call hook that stops coding agents from changing
 production by mistake. Reads go through. Writes to production, credential
 minting, and any use of an admin profile need a one-shot approval that only you
 can give, on your phone, with a passkey, bound to the exact call.
+The local configure exceptions are `configure list`, `configure get region`,
+and `configure get output`. Credential export and secret-key reads still require
+approval for admin profiles. Admin profile environment assignments before other
+programs require approval, except existing configured immutable read-only commands.
 
 It is opt-in. Nothing is installed until you configure it, register a passkey,
 and run the installer yourself.
