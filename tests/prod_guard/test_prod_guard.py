@@ -15,7 +15,6 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "configs" / "agents" / "prod-guard"))
 
-from guard_approval import action_id  # noqa: E402
 from guard_config import load_config, parse_config  # noqa: E402
 from guard_engine import evaluate  # noqa: E402
 from guard_mcp import scan_boto3_script  # noqa: E402
@@ -206,7 +205,7 @@ class ScriptsAndWrappers(GuardTestCase):
         self.assertNeedsApproval("sh -c 'aws --profile \"$P\" s3 ls'")
         self.assertNeedsApproval("bash -lc 'aws --profile acme-ro s3 rm s3://b/k'")
         self.assertNeedsApproval("eval aws --profile acme-ro s3 rm s3://b/k")
-        self.assertAllowed("env AWS_PROFILE=acme-admin bash -c 'echo hi'")
+        self.assertNeedsApproval("env AWS_PROFILE=acme-admin bash -c 'echo hi'")
         self.assertAllowed("bash -c 'echo hello && ls'")
 
     def test_xargs_and_env(self):
@@ -362,7 +361,7 @@ class ProtectionAndConfig(GuardTestCase):
         legacy = "prod-write-" + "approval"
         for tool, ti in (
             ("Bash", {"command": "eos-prod-guard-approve 0123456789abcdef"}),
-            ("Bash", {"command": f"echo 1 > ~/.local/state/eos/prod-guard/approval.json"}),
+            ("Bash", {"command": "echo 1 > ~/.local/state/eos/prod-guard/approval.json"}),
             ("Bash", {"command": f"touch ~/.agent/{legacy}"}),
             ("Read", {"file_path": "/x/.local/state/eos/prod-guard/pending/a.json"}),
             ("Write", {"file_path": "/x/.local/state/eos/prod-guard/approval.json", "content": "{}"}),

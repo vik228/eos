@@ -8,6 +8,7 @@ script is still found.
 """
 from __future__ import annotations
 
+import ast
 import os
 import re
 import shlex
@@ -15,6 +16,7 @@ import shutil
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Mapping, Optional
+from urllib.parse import unquote_plus, urlsplit
 
 from guard_aws import parse_aws
 from guard_config import GuardConfig
@@ -672,6 +674,11 @@ class ShellAnalyzer:
             return self.aws(args, env)
         if INTERPRETER_RE.match(prog) and args[:2] == ["-m", "awscli"]:
             return self.aws(args[2:], env)
+        reason = self.profile_reason([], {k: env[k] for k in ("AWS_PROFILE", "AWS_DEFAULT_PROFILE") if k in env}, env)
+        if reason:
+            return reason
+        if prog in ("curl", "wget", "http", "https"):
+            return self.http_sql(" ".join(args))
         if prog == "kubectl":
             return self.kubectl(args, env, assigns)
         if prog in ("terraform", "tofu", "terragrunt"):
@@ -804,6 +811,53 @@ class ShellAnalyzer:
             return f"argocd {pos[0]} {pos[1]} changes a deployment"
         return None
 
+    def literal_http_read(self, code: str) -> bool:
+        """Recognize only standalone requests calls with entirely literal inputs."""
+        try:
+            tree = ast.parse(code)
+        except SyntaxError:
+            return False
+        calls = []
+        for node in tree.body:
+            if isinstance(node, ast.Import) and all(a.name == "requests" and not a.asname for a in node.names):
+                continue
+            if not isinstance(node, ast.Expr) or not isinstance(node.value, ast.Call):
+                return False
+            call = node.value
+            if not (isinstance(call.func, ast.Attribute) and isinstance(call.func.value, ast.Name)
+                    and call.func.value.id == "requests" and call.func.attr in {"get", "post"}):
+                return False
+            try:
+                values = [ast.literal_eval(a) for a in call.args]
+                values += [ast.literal_eval(k.value) for k in call.keywords]
+            except (ValueError, TypeError):
+                return False
+            text = " ".join(str(v) for v in values)
+            if not re.search(r"\bSELECT\b", unquote_plus(text), re.I) or self.http_sql(text):
+                return False
+            calls.append(call)
+        return bool(calls)
+
+    def http_sql(self, text: str) -> Optional[str]:
+        """Classify literal SQL over HTTP without contacting an endpoint."""
+        decoded = unquote_plus(text)
+        urls = re.findall(r"https?://[^\s\"'<>]+", decoded)
+        known_port = False
+        for url in urls:
+            try:
+                known_port |= urlsplit(url).port in (8123, 8443)
+            except ValueError:
+                pass
+        prod = self.cfg.strict or self.cfg.has_prod_marker(text)
+        if not urls or not (known_port or prod):
+            return None
+        if SQL_WRITE.search(decoded):
+            return "HTTP SQL write or DDL against a protected endpoint"
+        # Dynamic, file-backed and otherwise opaque payloads fail closed in prod.
+        if prod and ("$" in text or "@" in text or not re.search(r"\bSELECT\b", decoded, re.I)):
+            return "unclassified HTTP SQL payload against production"
+        return None
+
     def sql(self, prog: str, args: list, env: dict, assigns: dict) -> Optional[str]:
         text = " ".join(args + [f"{k}={v}" for k, v in assigns.items()])
         for i, arg in enumerate(args):
@@ -843,6 +897,11 @@ class ShellAnalyzer:
             if arg in ("-c", "-e", "-E", "--eval", "-p", "--print"):
                 code = args[i + 1] if i + 1 < len(args) else ""
                 context = " ".join([f"{k}={v}" for k, v in assigns.items()] + [self.root_text])
+                http_reason = self.http_sql(code)
+                if http_reason:
+                    return http_reason
+                if self.literal_http_read(code):
+                    return None
                 reason = mention_scan(code, self.cfg) or obfuscation_reason(code, context, self.cfg)
                 return f"inline script {reason}" if reason else self.wrapper_reason(assigns, argv)
             if arg == "-m":
@@ -900,6 +959,9 @@ class ShellAnalyzer:
             reason = self.child(env, active_scripts=next_scripts).analyze(content)
             if reason:
                 return f"script {path.name}: {reason}"
+        http_reason = self.http_sql(content)
+        if http_reason:
+            return http_reason
         reason = (mention_scan(content, self.cfg) if CLOUD_TOOL_RE.search(content) else None) or obfuscation_reason(content, self.root_text, self.cfg)
         return f"script {path.name} {reason}" if reason else None
 
