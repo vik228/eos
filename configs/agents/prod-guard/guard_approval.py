@@ -59,6 +59,10 @@ ASSERTION_FILE_MODE = 0o644
 # full input (MCP tools, file tools, unknown tools): an extra field only makes
 # the binding stricter.
 ACTION_FIELDS = {"Bash": ("command", "run_in_background", "dangerouslyDisableSandbox")}
+# Native inputs used by integrations; Codex 0.178.0 itself emits Bash/command.
+for _shell_tool in ("exec_command", "shell", "local_shell", "bash"):
+    ACTION_FIELDS[_shell_tool] = ("command", "cmd", "workdir", "cwd", "shell", "login",
+                                  "tty", "env", "sandbox_permissions", "additional_permissions")
 # Flags whose absence and `false` run the same way, so both hash the same.
 DEFAULT_OFF_FLAGS = frozenset({"run_in_background", "dangerouslyDisableSandbox"})
 
@@ -74,6 +78,9 @@ def state_dir(env: Mapping[str, str], installed: Optional[bool] = None) -> Path:
 
 def canonical_input(tool_name: str, tool_input: object) -> object:
     """The part of a call that an approval binds: see ACTION_FIELDS."""
+    if tool_name in {"exec_command", "shell", "local_shell", "bash"} and (
+            not isinstance(tool_input, dict) or not any(k in tool_input for k in ("cmd", "command"))):
+        return tool_input
     fields = ACTION_FIELDS.get(tool_name)
     if fields is None or not isinstance(tool_input, dict):
         return tool_input
