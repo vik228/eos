@@ -113,7 +113,7 @@ runs. For Claude Code's `Bash` tool these are `command`, `run_in_background` and
 `dangerouslyDisableSandbox` (a `false` flag counts as absent). The `description`
 and `timeout` that an agent rewrites on every retry are left out of the hash,
 the pending request, the signed challenge and the phone page. Every other tool
-(MCP tools, file tools, Codex shell tools, unknown tools) binds its full input.
+(MCP tools, file tools, unknown tools) binds its full input. Native Codex shell inputs bind command, working directory, shell, login, terminal, environment and permission options; display and polling fields are omitted.
 A retry must use the identical command; a new description or timeout is fine.
 Pending requests created before this rule never verify; retry the call to get a
 new request.
@@ -529,3 +529,57 @@ copy only when it is a regular root-owned file with mode 0640 and group
 A present source takes precedence, including rotated credentials. Neither copy
 being present produces a clear error. Custom non-UUID source filenames cannot
 prove the tunnel identity when missing and require restoring the source first.
+
+## Codex 0.178.0 adapter
+
+Verified with `codex --version` and upstream tag `rust-v0.178.0`, commit
+`1009efd55b938f3e7c7e04d2ca19e4e54b2d389d`:
+[release source](https://github.com/openai/codex/tree/rust-v0.178.0/codex-rs).
+The config loader always adds the system layer, including when its TOML file
+is absent (`config/src/loader/mod.rs`). Hook discovery loads sibling
+`hooks.json` and marks System layers managed (`hooks/src/engine/discovery.rs`).
+Thus `/etc/codex/hooks.json` needs no new `config.toml`. The installer merges a
+root-owned registration there by default. Root ownership of `/etc/codex` and
+its parents prevents the agent user from editing or replacing the registration.
+This covers all CODEX_HOME values, including both EOS profiles, without duplicate
+user registrations. Existing Claude user hooks are untouched; Claude registration
+still uses only the managed-settings drop-in.
+
+For systems where system registration is inappropriate, the human can select
+`--codex-user-hooks`. It discovers homes from EOS's `scripts/codex-*` CODEX_HOME
+configuration, resolving HOME for the invoking user. Explicit runtime home
+overrides can be supplied using repeated `--codex-home PATH` flags instead.
+User registrations live at `$CODEX_HOME/hooks.json`. They are removable by the
+agent user and must be trusted in Codex's `/hooks` UI. Use the same selection
+flags when uninstalling. Registration backs up existing files, preserves other
+entries and their order and formatting, and is idempotent. Uninstall removes
+only the exact guard group; it never restores a backup over later edits.
+
+Payloads contain `tool_name`, `tool_input` and `cwd`. Shell and unified
+`exec_command` calls arrive as `Bash` with `tool_input.command`; existing Bash
+canonicalization therefore ignores descriptions and timeout on retries. Codex
+0.178.0 does not expose all execution options in this payload: approval cannot
+bind omitted shell, login or environment options. The shared engine's existing
+same-call replay limitation also applies to cwd. Do not treat this as complete
+execution isolation.
+
+The adapter calls the same `gate` function as Claude. Allow returns no output;
+needs_approval and deny return `hookSpecificOutput` with `hookEventName` equal
+to `PreToolUse`, `permissionDecision` equal to `deny`, and
+`permissionDecisionReason` containing the shared phone link and retry guidance.
+Integrity failures exit 2. No agent may approve its own request.
+
+MCP calls reach the hook with namespaced names and decoded arguments, so the
+configured MCP rules apply. `apply_patch` reaches it with the patch in
+`tool_input.command`; this does not make arbitrary patch contents cloud commands,
+and the existing engine does not classify patches as production writes.
+Most importantly, **write_stdin skips PreToolUse** in this release. Commands
+sent to an already running interactive shell are outside this guard. A hook on
+initial shell launch cannot inspect later terminal input. Keep production
+credentials unavailable to agents; this adapter is an accident guard, not an
+unbypassable production boundary. Disabling hooks or using another executable
+also remains outside this enforcement boundary.
+
+After reviewing and merging this change, the human runs the existing installer
+from the updated checkout, using their existing private config and passkey.
+Restart Codex sessions afterward. Agents must not run installation themselves.

@@ -82,6 +82,32 @@ def hook_entry(prefix: Path) -> dict:
                        "statusMessage": "Prod write guard"}]}
 
 
+def codex_entry(prefix):
+    entry = hook_entry(prefix)
+    entry['matcher'] = '.*'
+    entry['hooks'][0]['command'] = entry['hooks'][0]['command'].replace('/eos-prod-guard;', '/eos-prod-guard-codex;')
+    return entry
+
+
+def register_codex(args, prefix, remove=False):
+    from guard_codex import register
+    if args.codex_user_hooks and not args.codex_home:
+        import re
+        home = Path(pwd.getpwuid(int(os.environ['SUDO_UID'])).pw_dir)
+        for wrapper in sorted((ROOT / 'scripts').glob('codex-*')):
+            match = re.search(r'CODEX_HOME="\$\{CODEX_HOME:-\$HOME/([^}]+)\}', wrapper.read_text())
+            if match:
+                args.codex_home.append(str(home / match.group(1)))
+        if not args.codex_home:
+            raise SystemExit('No EOS CODEX_HOME definitions found')
+    paths = [Path(home) / 'hooks.json' for home in args.codex_home] if args.codex_home else [Path('/etc/codex/hooks.json')]
+    for path in paths:
+        owner = (int(os.environ['SUDO_UID']), int(os.environ['SUDO_GID'])) if args.codex_home else (0, 0)
+        if owner:
+            _mkdir_owned(path.parent, owner)
+        register(path, codex_entry(prefix), remove=remove, owner=owner)
+
+
 def default_managed_dir() -> Path:
     path = MANAGED_DIRS.get("linux" if sys.platform.startswith("linux") else sys.platform)
     if path is None:
@@ -197,6 +223,7 @@ def stage(dest: Path, config: Path, passkey: Path, commit: str, owner_uid=None) 
     files = {}
     for src in sorted(ENGINE_SRC.glob("guard_*.py")):
         files[src.name] = (read_source(src, owner_uid), 0o644)
+    files["eos-prod-guard-codex"] = (read_source(ENGINE_SRC / "guard_codex_adapter.py", owner_uid), 0o755)
     files["eos-prod-guard"] = (read_source(HOOK_SRC, owner_uid), 0o755)
     files["eos-prod-guard-server"] = (read_source(SERVER_SRC, owner_uid), 0o755)
     files["config.json"] = (read_source(config, owner_uid), 0o644)
@@ -567,6 +594,7 @@ def install(args) -> int:
               "so the hook does not run twice.")
     else:
         print(f"Claude hook command:\n  {hook_command(prefix)}")
+    register_codex(args, prefix)
     problems = install_services(cfg, prefix, uid, svc_uid, svc_gid, tunnel_inputs)
     if problems:
         print("DAEMON SELF-CHECK FAILED:\n  " + "\n  ".join(problems), file=sys.stderr)
@@ -580,6 +608,7 @@ def uninstall(args) -> int:
     prefix = Path(os.path.abspath(args.prefix))
     if not (prefix / "manifest.json").is_file():
         raise SystemExit(f"{prefix} is not a prod guard install")
+    register_codex(args, prefix, remove=True)
     if not args.no_managed_settings:
         # Unregister first: a managed entry without the install blocks every call.
         print(remove_managed(Path(args.managed_dir or default_managed_dir())))
@@ -606,6 +635,8 @@ def uninstall(args) -> int:
 
 def main(argv: list) -> int:
     parser = argparse.ArgumentParser(prog="eos-prod-guard-install", description=__doc__.split("\n\n")[0])
+    parser.add_argument("--codex-user-hooks", action="store_true", help="Use homes from EOS Codex wrapper configuration instead of system scope")
+    parser.add_argument("--codex-home", action="append", default=[], help="Explicit EOS CODEX_HOME fallback; repeat for each home, instead of system registration")
     parser.add_argument("--prefix", default=str(DEFAULT_PREFIX))
     parser.add_argument("--config", default=str(ROOT / ".prod-guard.local.json"))
     parser.add_argument("--passkey", default=str(ROOT / ".prod-guard.passkey.json"))
