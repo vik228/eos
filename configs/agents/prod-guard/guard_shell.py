@@ -93,6 +93,14 @@ UNRESOLVED_PROFILE_RE = re.compile(r"--profile[=\s]+[\"']?\$|profile_name\s*=\s*
 MAX_SCRIPT_BYTES = 1_000_000
 
 
+class HumanOnlyInvocation(Exception):
+    """An actual invocation that agents must never execute."""
+
+
+class InteractiveShellDenied(Exception):
+    """A bare shell would permit later unhooked terminal input."""
+
+
 @dataclass
 class ShellContext:
     cwd: Path
@@ -100,6 +108,7 @@ class ShellContext:
     home: Path
     kube_context: Callable[[], Optional[str]] = lambda: None
     max_depth: int = 4
+    tty: bool = False
     _kube_cache: dict = field(default_factory=dict)
 
     def current_kube_context(self) -> Optional[str]:
@@ -638,6 +647,22 @@ class ShellAnalyzer:
             return None
         prog = os.path.basename(argv[0])
         args = argv[1:]
+        if prog in {'prod-write-approve', 'eos-prod-guard-approve',
+                    'eos-prod-guard-install', 'eos-prod-guard-server'}:
+            raise HumanOnlyInvocation(prog)
+        shell_command = any(a.startswith('-') and not a.startswith('--') and 'c' in a[1:] for a in args)
+        shell_script = bool(_positionals(args, {'--rcfile', '--init-file'}))
+        interactive_shell = prog in SHELLS and not shell_command and not shell_script and not stdin_file
+        if interactive_shell and self.ctx.tty:
+            raise InteractiveShellDenied('bare interactive shell with tty')
+        one_shot = any(a in {'-c', '-e', '--eval', '--query', '-q', '--command', '-f', '--file', '--execute'}
+                       or a.startswith(('--query=', '--command=', '--execute=')) for a in args)
+        ssh_positionals = _positionals(args, {'-b', '-c', '-D', '-E', '-e', '-F', '-I', '-i', '-J', '-L', '-l', '-m', '-O', '-o', '-p', '-Q', '-R', '-S', '-W', '-w'})
+        interactive = (interactive_shell or (prog == 'ssh' and len(ssh_positionals) <= 1)
+                       or (INTERPRETER_RE.match(prog) and ('-i' in args or (not one_shot and not shell_script)))
+                       or (prog in {'psql', 'mysql', 'clickhouse', 'clickhouse-client'} and not one_shot and not stdin_file))
+        if interactive and self.cfg.has_prod_marker(' '.join(argv + list(env.values()))):
+            return 'interactive session on production permits later unhooked input'
         if self.trusted_readonly(argv[0]):
             return None
         if INTERPRETER_RE.match(prog) and args and self.trusted_readonly(args[0]):
