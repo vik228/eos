@@ -32,6 +32,8 @@ class HumanCommands(GuardTestCase):
                             f"cat <<'EOF'\n{name}\nEOF"):
                 with self.subTest(command=command):
                     self.assertAllowed(command)
+            self.assertAllowed(f'cat <<EOF\n{name}\nEOF')
+            self.assertAllowed(f"tee notes.txt <<'EOF'\n{name}\nEOF")
 
     def test_invocations(self):
         for name in ('prod-write-approve', 'eos-prod-guard-install'):

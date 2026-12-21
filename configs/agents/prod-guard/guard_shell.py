@@ -515,6 +515,15 @@ class ShellAnalyzer:
         text = text.replace("\\\n", " ")
         if not self.root_text:
             self.root_text = text
+        for inner in substitutions(text):
+            reason = self.child(self.vars).analyze(inner)
+            if reason:
+                return reason
+        # These commands consume stdin as data. Expansions in unquoted bodies
+        # have already been analyzed above; the body itself is not executable.
+        text = re.sub(
+            r"(?m)^([ \t]*(?:cat|tee|grep|rg|printf|echo)\b[^\n]*<<-?[ \t]*(['\"]?)(\w+)\2[^\n]*\n).*?^[ \t]*\3[ \t]*$",
+            lambda m: m.group(1) + m.group(3), text, flags=re.S | re.M)
         # Quoted heredocs consumed by cat are literal data, not shell programs.
         # Keep the original command available when a later interpreter executes it.
         if not re.search(r"(?:^|[;\n])\s*(?:bash|sh|python[0-9.]*)\s", text):
