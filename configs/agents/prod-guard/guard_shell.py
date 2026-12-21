@@ -665,8 +665,14 @@ class ShellAnalyzer:
         interactive_shell = prog in SHELLS and not shell_command and not shell_script and not stdin_file
         if interactive_shell and self.ctx.tty:
             raise InteractiveShellDenied('bare interactive shell with tty')
-        one_shot = any(a in {'-c', '-e', '--eval', '--query', '-q', '--command', '-f', '--file', '--execute'}
-                       or a.startswith(('--query=', '--command=', '--execute=')) for a in args)
+        query_flags = ({'-c', '-f', '--command', '--file'} if prog == 'psql' else
+                       {'-e', '--execute'} if prog == 'mysql' else
+                       {'-q', '--query', '--queries-file'} if prog in {'clickhouse', 'clickhouse-client'} else
+                       {'-c', '-e', '--eval', '-m'})
+        one_shot = any(a in query_flags or any(
+            a.startswith(flag + '=') if flag.startswith('--') else
+            a.startswith(flag) and len(a) > len(flag)
+            for flag in query_flags) for a in args)
         ssh_positionals = _positionals(args, {'-b', '-c', '-D', '-E', '-e', '-F', '-I', '-i', '-J', '-L', '-l', '-m', '-O', '-o', '-p', '-Q', '-R', '-S', '-W', '-w'})
         interactive = (interactive_shell or (prog == 'ssh' and len(ssh_positionals) <= 1)
                        or (INTERPRETER_RE.match(prog) and ('-i' in args or (not one_shot and not shell_script)))

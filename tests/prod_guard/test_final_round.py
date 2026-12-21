@@ -20,8 +20,11 @@ class HumanCommands(GuardTestCase):
         for command in ('', 'bash', 'env bash', 'bash -i', '(zsh)'):
             self.assertEqual(self.decide('exec_command', {'cmd': command, 'tty': True}).kind, 'deny')
         for command in ('psql -h db.prod.acme.test', 'mysql -h db.prod.acme.test',
+                        'psql -q -h db.prod.acme.test',
                         'ssh db.prod.acme.test', 'clickhouse-client --host db.prod.acme.test'):
             self.assertNeedsApproval(command)
+        self.assertAllowed('psql -h db.prod.acme.test -c"SELECT 1"')
+        self.assertAllowed('ssh db.prod.acme.test echo ok')
         self.assertEqual(self.decide('exec_command', {'cmd': 'bash -c "echo ok"', 'tty': True}).kind, 'allow')
 
     def test_literal_names(self):
