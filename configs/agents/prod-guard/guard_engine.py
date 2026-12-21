@@ -123,6 +123,8 @@ def evaluate(tool_name: str, tool_input: object, cfg: GuardConfig, ctx: ShellCon
     reason = None
     if tool_name in SHELL_TOOLS:
         command = _command_text(tool_input)
+        if not command.strip() and tool_input.get('tty'):
+            return Decision('deny', 'bare interactive shell with tty')
         if any(name in command for name in config_names):
             reason = "the command touches the prod guard config"
         else:

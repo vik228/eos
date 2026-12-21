@@ -11,12 +11,13 @@ class HumanCommands(GuardTestCase):
                          '.claude/hooks/check.py', '.claude/settings.json'):
                 with self.subTest(operation=operation, path=path):
                     patch = f'*** Begin Patch\n*** {operation}: {path}\n*** End Patch'
-                    self.assertEqual(self.decide('apply_patch', {'input': patch}).kind, 'deny')
+                    for field in ('command', 'input', 'patch'):
+                        self.assertEqual(self.decide('apply_patch', {field: patch}).kind, 'deny')
         self.assertEqual(self.decide('apply_patch', {'input':
             '*** Begin Patch\n*** Add File: app.py\n+print(1)\n*** End Patch'}).kind, 'allow')
 
     def test_interactive_sessions(self):
-        for command in ('bash', 'env bash', 'bash -i', '(zsh)'):
+        for command in ('', 'bash', 'env bash', 'bash -i', '(zsh)'):
             self.assertEqual(self.decide('exec_command', {'cmd': command, 'tty': True}).kind, 'deny')
         for command in ('psql -h db.prod.acme.test', 'mysql -h db.prod.acme.test',
                         'ssh db.prod.acme.test', 'clickhouse-client --host db.prod.acme.test'):
