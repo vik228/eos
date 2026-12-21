@@ -93,6 +93,14 @@ UNRESOLVED_PROFILE_RE = re.compile(r"--profile[=\s]+[\"']?\$|profile_name\s*=\s*
 MAX_SCRIPT_BYTES = 1_000_000
 
 
+class HumanOnlyInvocation(Exception):
+    """An actual invocation that agents must never execute."""
+
+
+class InteractiveShellDenied(Exception):
+    """A bare shell would permit later unhooked terminal input."""
+
+
 @dataclass
 class ShellContext:
     cwd: Path
@@ -100,6 +108,7 @@ class ShellContext:
     home: Path
     kube_context: Callable[[], Optional[str]] = lambda: None
     max_depth: int = 4
+    tty: bool = False
     _kube_cache: dict = field(default_factory=dict)
 
     def current_kube_context(self) -> Optional[str]:
@@ -506,6 +515,16 @@ class ShellAnalyzer:
         text = text.replace("\\\n", " ")
         if not self.root_text:
             self.root_text = text
+        for inner in substitutions(text):
+            reason = self.child(self.vars).analyze(inner)
+            if reason:
+                return reason
+        # These commands consume stdin as data. Expansions in unquoted bodies
+        # have already been analyzed above; the body itself is not executable.
+        if not re.search(r"(?:^|[;\n])\s*(?:bash|sh|zsh|python[0-9.]*)\s", text):
+            text = re.sub(
+                r"(?m)^([ \t]*(?:cat|tee|grep|rg|printf|echo)\b[^\n]*<<-?[ \t]*(['\"]?)(\w+)\2[^\n]*\n).*?^[ \t]*\3[ \t]*$",
+                lambda m: m.group(1) + m.group(3), text, flags=re.S | re.M)
         # Quoted heredocs consumed by cat are literal data, not shell programs.
         # Keep the original command available when a later interpreter executes it.
         if not re.search(r"(?:^|[;\n])\s*(?:bash|sh|python[0-9.]*)\s", text):
@@ -638,6 +657,28 @@ class ShellAnalyzer:
             return None
         prog = os.path.basename(argv[0])
         args = argv[1:]
+        if prog in {'prod-write-approve', 'eos-prod-guard-approve',
+                    'eos-prod-guard-install', 'eos-prod-guard-server'}:
+            raise HumanOnlyInvocation(prog)
+        shell_command = any(a.startswith('-') and not a.startswith('--') and 'c' in a[1:] for a in args)
+        shell_script = bool(_positionals(args, {'--rcfile', '--init-file'}))
+        interactive_shell = prog in SHELLS and not shell_command and not shell_script and not stdin_file
+        if interactive_shell and self.ctx.tty:
+            raise InteractiveShellDenied('bare interactive shell with tty')
+        query_flags = ({'-c', '-f', '--command', '--file'} if prog == 'psql' else
+                       {'-e', '--execute'} if prog == 'mysql' else
+                       {'-q', '--query', '--queries-file'} if prog in {'clickhouse', 'clickhouse-client'} else
+                       {'-c', '-e', '--eval', '-m'})
+        one_shot = any(a in query_flags or any(
+            a.startswith(flag + '=') if flag.startswith('--') else
+            a.startswith(flag) and len(a) > len(flag)
+            for flag in query_flags) for a in args)
+        ssh_positionals = _positionals(args, {'-b', '-c', '-D', '-E', '-e', '-F', '-I', '-i', '-J', '-L', '-l', '-m', '-O', '-o', '-p', '-Q', '-R', '-S', '-W', '-w'})
+        interactive = (interactive_shell or (prog == 'ssh' and len(ssh_positionals) <= 1)
+                       or (INTERPRETER_RE.match(prog) and ('-i' in args or (not one_shot and not shell_script)))
+                       or (prog in {'psql', 'mysql', 'clickhouse', 'clickhouse-client'} and not one_shot and not stdin_file))
+        if interactive and self.cfg.has_prod_marker(' '.join(argv + list(env.values()))):
+            return 'interactive session on production permits later unhooked input'
         if self.trusted_readonly(argv[0]):
             return None
         if INTERPRETER_RE.match(prog) and args and self.trusted_readonly(args[0]):

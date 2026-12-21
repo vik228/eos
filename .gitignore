@@ -16,3 +16,4 @@ kb/src/*.egg-info/
 .prod-guard.local.json
 .prod-guard.passkey.json
 __pycache__/
+configs/agents/Claude outputs/

@@ -572,10 +572,19 @@ Integrity failures exit 2. No agent may approve its own request.
 MCP calls reach the hook with namespaced names and decoded arguments, so the
 configured MCP rules apply. `apply_patch` reaches it with the patch in
 `tool_input.command`; this does not make arbitrary patch contents cloud commands,
-and the existing engine does not classify patches as production writes.
+but patch target headers are checked for guard code, installed paths, hooks,
+managed settings and local configuration. These edits are denied, including
+renames; ordinary patch targets remain allowed.
 Most importantly, **write_stdin skips PreToolUse** in this release. Commands
 sent to an already running interactive shell are outside this guard. A hook on
-initial shell launch cannot inspect later terminal input. Keep production
+initial shell launch cannot inspect later terminal input. The engine now denies
+bare shells launched with a tty and requires approval for recognized interactive
+shells, REPLs and database clients carrying production markers. Existing cloud
+exec-session checks remain in force. One-shot commands retain their normal checks.
+Known limit: terminals already open before installation, custom interactive
+programs, and dynamically constructed sessions cannot be exhaustively identified
+by static command analysis. Their later input has no hook event to inspect.
+Keep production
 credentials unavailable to agents; this adapter is an accident guard, not an
 unbypassable production boundary. Disabling hooks or using another executable
 also remains outside this enforcement boundary.
