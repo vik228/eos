@@ -300,6 +300,10 @@ def test_mcp_tools_governance_and_capture(tmp_path: Path) -> None:
     ).json()["result"]
     assert not log2["isError"]
     assert "-2.md" in log2["content"][0]["text"]
+    captured = list((personal_kb / 'logs').rglob('*.md'))
+    assert len(captured) == 2
+    for path in captured:
+        assert 'freshness: historical' in path.read_text().split('---')[1]
 
     # kb_due_reviews surfaces the due decision
     due = client.post(

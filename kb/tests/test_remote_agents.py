@@ -775,6 +775,7 @@ def test_claude_wrappers_export_print_bg_wait_ceiling() -> None:
     repo_root = Path(__file__).resolve().parents[2]
     for script_name in ("claude-work", "claude-personal"):
         env = os.environ.copy()
+        env['EOS_ROOT'] = str(repo_root)
         env.pop("CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS", None)
         res = subprocess.run(
             ["bash", str(repo_root / "scripts" / script_name), "--dry-run"],
