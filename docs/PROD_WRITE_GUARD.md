@@ -85,14 +85,15 @@ broker for the real boundary.
 
 ## How approval works
 
-1. A guarded call is denied. The hook records a pending request in
+1. A guarded call is put on hold. The hook records a pending request in
    `/var/db/eos-prod-guard/pending/` (`/var/lib/...` on Linux): the canonical call
    (see below), the reason, `action_id` (SHA-256 of the tool name and canonical
-   input), a random nonce, and an expiry (3 minutes by default,
-   `approval.ttl_seconds`).
+   input), a random nonce, and an expiry. The lifetime is 15 minutes plus 10
+   seconds per line of the call, at most 30 minutes.
 2. The hook sends a notification with a link (ntfy or a Slack webhook). The
    notification is only a pointer, never the approval. By default it contains
-   only a short request id and the link.
+   only a short request id and the link. If it cannot be delivered, the call is
+   denied at once with the link in the message.
 3. You open the link on your phone. The approval server, running as its own
    account, shows the exact stored call (the command or code, then every other
    argument), recomputes `action_id` from that call, and asks for your passkey
@@ -102,11 +103,37 @@ broker for the real boundary.
 4. The server checks the assertion and stores it in `assertions/`, which only
    its account can write, and logs the approved `action_id` and tool to
    `audit-server.log`, which your user cannot edit.
-5. When the agent retries the identical command, the hook rebuilds `action_id` from
+5. The waiting hook (or a retry of the identical command) rebuilds `action_id` from
    the call it is about to run, rebuilds the challenge, and verifies the
    signature, challenge, origin, rpId hash, user presence and verification,
    sign count, credential id, and expiry against the registered public key. It
    allows the call once and records the nonce as used.
+
+**The agent continues by itself.** In Claude Code, Codex and opencode the hook
+holds the call for up to 12 hours, so after your approval the call runs and the
+session goes on. Press Esc in the session to stop the wait. The Mac must be on
+and awake. A normal permission prompt of the agent can still appear afterwards.
+Antigravity does not wait; see Other harnesses.
+
+**Send again.** An expired page has a "Send again" button. It creates a new
+request for the same call with a new nonce and a fresh timer, and opens it. The
+new request needs its own passkey approval; the old one can never be used.
+
+**Closed sessions.** If the session was closed before you approved, a small
+helper (`guard_resume.py`, a LaunchAgent under your user, from the root-owned
+install) opens a tmux window that resumes the session by its id and tells the
+agent to retry the identical command. The retry goes through the normal check,
+so the helper cannot approve anything. It leaves a session that is still open
+alone: there you stopped the wait yourself, and you ask for the retry.
+
+**What the page shows.** A summary that the guard works out from the call
+itself, the reason, and the whole command with the relevant parts highlighted.
+Long commands are folded; flagged lines are always visible, and one tap shows
+the rest. When the guard cannot tell what a call does, it says so. Invisible and
+direction-changing characters appear as `U+` codes. "Details" has the exact
+signed call as ASCII JSON. The agent, project and description come from the
+agent's side: they are labelled as not verified and are not signed. When a
+command runs a file, the file's contents are not part of what you approve.
 
 **Canonical call.** An approval binds only the input fields that change what
 runs. For Claude Code's `Bash` tool these are `command`, `run_in_background` and
@@ -122,9 +149,10 @@ new request.
 (tool name and canonical input), not to the session, working directory, environment, or the
 agent that asked. Until it expires, the first identical call from any agent
 session of your user consumes it. Pending requests for the same call are
-reused until expiry, so one approval covers exactly one run. Keep the window
-short: the default is 180 seconds, which is enough to open the link and use the
-passkey. Do not approve a request you did not just see the agent ask for.
+reused until expiry, so one approval covers exactly one run. The window is 15 to
+30 minutes, long enough to notice the phone and read the command. A longer
+window also gives another session more time to use the same approval, so read the
+project and command before you approve.
 
 The verifier holds only a public key. Nothing in the state directory is
 trusted for integrity: a forged `approval.json`, a forged assertion made with
@@ -146,6 +174,8 @@ swapped all fail verification. The hook logs to `audit.log` (your user, mode
 | `.../audit.log` | The hook's log | Your user. |
 | `/Library/LaunchDaemons/local.eos.prod-guard.{server,tunnel}.plist` | The daemons | root only. |
 | `/usr/local/libexec/eos-prod-guard-tunnel/` | cloudflared copy, rendered `config.yml`, credentials copy | `root:_eosguard` 0750, files 0640 (binary 0755). |
+| `/Library/LaunchAgents/local.eos.prod-guard.resume.plist` | Starts the helper that reopens closed sessions, as your user. | root only; you can stop the helper, which only ends the reopening. |
+| `~/.opencode*/plugins/eos-prod-guard.js`, `~/.config/opencode/plugins/eos-prod-guard.js`, the `eos-prod-guard` key in `~/.gemini/config/hooks.json` | opencode and Antigravity registration | You and agents (see Other harnesses). |
 | `/Library/Logs/eos-prod-guard/` | `server.log`, `tunnel.log` | Directory root only; files written by `_eosguard`. |
 
 The state directory sits under `/var/db` because every parent must be
@@ -181,7 +211,7 @@ $EDITOR .prod-guard.local.json
 | `approval.rp_id` | Passkey relying party id: the host name you open on the phone, for example `approve.example.com`. Not an IP address. |
 | `approval.origin` | Exact page origin, `https://` on `rp_id` or a subdomain (`http://localhost:<port>` only for desktop testing). |
 | `approval.listen_host`, `approval.listen_port` | Where the server listens. Loopback only (`127.0.0.1`, `::1`, `localhost`); default port 8765. |
-| `approval.ttl_seconds` | Request lifetime and same-call replay window, 60 to 900, default 180. |
+| `approval.ttl_seconds` | Base request lifetime and same-call replay window, 60 to 1800, default 900. Values under 900 count as 900; reading time is added, up to 1800 in total. |
 | `approval.notifier` | `{"kind": "none"}`, `{"kind": "ntfy", "url": "https://..."}` or `{"kind": "slack_webhook", "url": "https://hooks.slack.com/..."}`; `include_reason` (default false) adds the reason to the message. |
 | `approval.tunnel` | Optional. `{"kind": "cloudflared", "credentials_file": "/Users/<you>/.cloudflared/<tunnel-id>.json", "cloudflared": "/opt/homebrew/bin/cloudflared"}`. The installer then runs the tunnel as a LaunchDaemon too (see Install). |
 
@@ -385,18 +415,20 @@ Do every step yourself, in your own terminal. Never let an agent run them.
    {
      "matcher": "Bash|Read|Write|Edit|MultiEdit|NotebookEdit|Grep|Glob|mcp__.*",
      "hooks": [{"type": "command", "command": "<output of scripts/eos-prod-guard-install --print-hook-command>",
-                "timeout": 15, "statusMessage": "Prod write guard"}]
+                "timeout": 43800, "onFailure": "block",
+                "statusMessage": "Prod write guard (if this waits, check your phone)"}]
    }
    ```
 
    `scripts/eos-prod-guard-install --print-hook-entry` prints this whole entry.
+   Keep `onFailure`: without it, a hook that times out lets the call run.
 
    The command is a small `/bin/sh` wrapper: if the install is missing, or the
    hook exits non-zero for any reason, it exits 2, which blocks the call.
 
 9. **Verify** in a new session: a read on a read-only profile runs; an admin
-   write is denied with a link; approving on the phone lets a retry of the identical
-   command run once; the next identical call is denied again.
+   write waits and your phone gets a link; approving there lets it run once
+   without a retry; the next identical call asks again.
 
 Reinstall (step 4) after every change to the guard source, the config, or the
 passkey. Editing the repo alone changes nothing.
@@ -408,7 +440,8 @@ sudo scripts/eos-prod-guard-install --uninstall
 ```
 
 It removes the managed settings drop-in first (restoring a backed-up file, if
-any), boots out both LaunchDaemons and removes their plists, removes the tunnel
+any) and the Codex, opencode and Antigravity registrations, boots out the resume
+helper and both LaunchDaemons and removes their plists, removes the tunnel
 directory (the credentials copy), then the install. It keeps the `_eosguard`
 account, `/var/db/eos-prod-guard` and the logs; add `--remove-service-account`
 to remove them too. If you used the user-settings fallback, restore those
@@ -438,15 +471,25 @@ It reads `{"tool_name", "tool_input", "cwd"}` on stdin and prints
 `--gate` refuses (exit 2) outside a trusted install; the adapter must treat any
 non-zero exit as a block.
 
-- **Codex**: a `PreToolUse` command hook in `~/.codex*/hooks.json`. Codex sends
-  shell calls with a `command` that may be a list; the engine accepts both.
-  Block with `{"decision": "block", "reason": ...}`. Which MCP calls reach Codex
-  `PreToolUse` depends on the Codex version; test before relying on it.
-- **opencode**: a plugin with a `tool.execute.before` handler that spawns the
-  command above and throws with the reason on `deny` or a non-zero exit.
+The installer registers these itself:
 
-Both are documented, not shipped, until they are tested against the real
-harnesses.
+- **Codex**: see the Codex section below.
+- **opencode 2.x**: a plugin in each existing opencode config folder
+  (`~/.opencode-personal`, `~/.opencode`, `~/.opencode-work`,
+  `~/.config/opencode`). It sends every tool call to the root-owned hook
+  (`eos-prod-guard --harness opencode`) and throws on a deny or on any failure,
+  which stops the call. Tested with opencode 2.4.2: a denied command does not
+  run, and a held one continues. opencode 1.x has another plugin API and is not
+  covered. Restart opencode after the install, including its background service.
+- **Antigravity**: an `eos-prod-guard` entry in `~/.gemini/config/hooks.json`;
+  other entries stay. Antigravity runs the call when a hook fails or times out,
+  so the entry is a wrapper that answers "deny" on every failure, and the guard
+  does not wait there: it denies at once with the phone link, and you ask the
+  agent to retry after approving. **Not yet verified in the real app.** Until you
+  have seen it block a call, do not rely on it.
+
+Both registrations are files your user can change, so an agent could remove
+them. Claude Code and Codex use root-owned registrations instead.
 
 ## Limits and remaining risks
 
@@ -480,8 +523,7 @@ harnesses.
   prints its SHA-256; compare it with the release you expect.
 - **Replay within the expiry window.** The used-nonce ledger (`used/`) is still
   written by your user. An agent that deletes a used marker can run the same
-  approved call a second time before it expires (`ttl_seconds`, 3 minutes by
-  default). The broker example keeps its ledger root-only.
+  approved call a second time before it expires (15 to 30 minutes). The broker example keeps its ledger root-only.
 - **Pending requests are yours.** An agent can delete or hide `pending/` entries
   (denial of service only; a changed entry fails the `action_id` check).
 - **Sign counter** lives in `used/` too, and synced passkeys report 0, so
@@ -497,6 +539,29 @@ harnesses.
   notifications, which grant nothing.
 - **Fail closed means blocked.** A broken install or config blocks every call
   the hook sees until you fix it or remove the hook entry.
+
+### Code that runs and data that is only read
+
+The guard judges text by what consumes it, not by where it appears:
+
+- A heredoc, here-string or pipe that feeds `python`, `node`, `bash` and
+  similar is scanned as a program in that language. The same text fed to `cat`,
+  `tee` or `grep` is data. A heredoc for any other command (`ssh`,
+  `docker exec`) is read as shell, because it may run there.
+- A file is scanned when it is run: `python3 file`, `bash file`, `source file`,
+  `./file`, `python3 < file`, `cat file | bash`. The name and extension do not
+  matter. A file that is only opened, or passed to a script as an argument, is
+  not scanned.
+- Files that a command writes and then runs are scanned with the text it wrote.
+  If the guard cannot work out that text, it judges the whole command.
+- In a Python program that cannot start a process, reach the network or run
+  built code, words in comments and string constants do not count. If it imports
+  a module outside a short list of standard ones, admin profiles and prod
+  markers in strings still count.
+
+Known gaps: a program that reads a data file and runs its content with `exec`
+is judged only by its own text, and so is a Python program that imports a local
+module. Python code with `re.compile(` next to a cloud word still asks.
 
 ### Local source and reinstall behavior
 

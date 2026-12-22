@@ -120,7 +120,7 @@ def main(argv: list) -> int:
         print("usage: sudo -n aws_credential_broker.py <profile>  (through the sudoers rule)", file=sys.stderr)
         return 2
     sys.path.insert(0, str(GUARD_DIR))
-    from guard_approval import request_approval, short_id, state_dir
+    from guard_approval import approval_ttl, request_approval, short_id, state_dir
     from guard_config import load_config
     from guard_engine import default_notify, load_passkey
     from guard_integrity import changeable_paths
@@ -156,7 +156,7 @@ def main(argv: list) -> int:
     if not try_approved(state, LEDGER, call, passkey, time.time(), io):
         with io():
             entry, created = request_approval(state, *call, f"admin credentials for {profile}",
-                                              cfg.approval.ttl_seconds)
+                                              approval_ttl(cfg.approval.ttl_seconds, *call))
         url = f"{cfg.approval.origin}/r/{entry['nonce']}"
         if created:
             try:
