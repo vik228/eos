@@ -65,13 +65,27 @@ def merge(text, entry, remove=False):
     return text[:pos] + token + (',' if event[3] else '') + text[pos:]
 
 
+def owned_entries(text, entry):
+    """Registered entries that run the same guard command but differ in other settings."""
+    data = json.loads(text)
+    hooks = data.get('hooks') if isinstance(data, dict) else None
+    groups = hooks.get('PreToolUse') if isinstance(hooks, dict) else None
+    command = entry['hooks'][0]['command']
+    return [g for g in groups if isinstance(g, dict) and g != entry and isinstance(g.get('hooks'), list)
+            and len(g['hooks']) == 1 and isinstance(g['hooks'][0], dict)
+            and g['hooks'][0].get('command') == command] if isinstance(groups, list) else []
+
+
 def register(path, entry, remove=False, owner=None):
     path = Path(path)
     if path.is_symlink():
         raise ValueError('refusing symlink hooks file')
     exists = path.exists()
     original = path.read_bytes().decode('utf-8') if exists else '{}\n'
-    updated = merge(original, entry, remove)
+    updated = original
+    for old in owned_entries(original, entry):  # an earlier install's entry with other settings
+        updated = merge(updated, old, remove=True)
+    updated = merge(updated, entry, remove)
     if updated == original:
         return
     path.parent.mkdir(parents=True, exist_ok=True)

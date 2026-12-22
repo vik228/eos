@@ -10,8 +10,10 @@ interpreter and their parent directories. Any problem fails closed (exit 2).
 The engine decides; this file only maps the result:
 allow            -> exit 0 with no output (normal permission rules still apply)
 approved once    -> exit 0 with a systemMessage noting the approval was used
-deny             -> permissionDecision deny; approvable calls carry the phone
-                    approval link
+deny             -> permissionDecision deny
+An approvable call waits here for the phone, so the agent continues by itself
+after an approval. Without a delivered notification it is denied at once with
+the approval link.
 `--self-check` prints the install status for a human and exits 0 or 2.
 """
 import json
@@ -72,6 +74,10 @@ def deny_message(decision) -> str:
         return f"PROD WRITE GUARD: {decision.reason}. This is never approvable from an agent."
     head = (f"PROD WRITE GUARD: {decision.reason}. Default is DENY. Tell the user exactly what this "
             f"changes, the risks, and whether it is reversible.")
+    if decision.waited:
+        return (f"{head} The user was asked on their phone and the call did not run (request "
+                f"{decision.action_id[:12]}). Do not retry on your own: tell the user, and retry the identical "
+                f"command only when they ask. A retry sends them a new request.")
     if not decision.approval_url:
         return f"{head} Phone approval is not set up, so the user must run it themselves outside the agent."
     import time
@@ -80,6 +86,14 @@ def deny_message(decision) -> str:
             f"{decision.approval_url} (request {decision.action_id[:12]}, single use, expires {until}). "
             f"After they approve, retry with the identical command and arguments; only a Bash description "
             f"or timeout may differ, any other change needs a new approval. Never try to approve it yourself.")
+
+
+def request_source(data: dict) -> dict:
+    """Who is asking, for the approval page. Shown there as not verified."""
+    tool_input = data.get("tool_input")
+    note = tool_input.get("description") if isinstance(tool_input, dict) else None
+    return {"agent": "Codex", "project": os.path.basename(str(data.get("cwd") or "").rstrip("/")),
+            "session": str(data.get("session_id") or "")[-8:], "note": note}
 
 
 def self_check() -> None:
@@ -109,11 +123,14 @@ def main() -> None:
             fail_closed(problems)
         from guard_config import config_path, load_config, passkey_path
         from guard_engine import gate, load_passkey, make_context
+        from guard_resume import resume_info
 
         data = json.load(sys.stdin)
         cfg = load_config(config_path(os.environ))
         decision = gate(data.get("tool_name", ""), data.get("tool_input") or {}, cfg,
-                        make_context(data.get("cwd")), load_passkey(passkey_path(os.environ)))
+                        make_context(data.get("cwd")), load_passkey(passkey_path(os.environ)),
+                        source=request_source(data), wait=True,
+                        resume=resume_info("codex", data.get("session_id"), data.get("cwd"), os.environ))
     except SystemExit:
         raise
     except Exception as exc:  # fail closed on any guard error: exit 2 blocks the call

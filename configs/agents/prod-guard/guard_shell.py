@@ -19,6 +19,7 @@ from typing import Callable, Mapping, Optional
 from urllib.parse import unquote_plus, urlsplit
 
 from guard_aws import parse_aws
+from guard_code import HEREDOC_TOKEN_RE, python_views, split_heredocs
 from guard_config import GuardConfig
 
 PUNCT = "();<>|&\n"
@@ -40,6 +41,17 @@ RUNNER_FILES = {
     "invoke": ("tasks.py",), "nox": ("noxfile.py",), "tox": ("tox.ini",),
 }
 RUN_SUBCOMMAND_RUNNERS = {"uv", "poetry", "pdm", "hatch", "pipx", "bundle"}
+PYTHON_RE = re.compile(r"^(python|pypy)[0-9.]*$")
+# Interpreter options that take the next argument as their value, or as code.
+# The same letter differs by language: python -I and -E are plain switches.
+VALUE_FLAGS = {"python": {"-W", "-X", "--check-hash-based-pycs"}, "perl": {"-I"}, "ruby": {"-I", "-r"},
+               "node": {"-r", "--require", "--import", "--loader"}, "php": {"-c", "-d"}}
+CODE_FLAGS = {"python": {"-c"}, "perl": {"-e", "-E"}, "ruby": {"-e"}, "php": {"-r"}}
+DEFAULT_CODE_FLAGS = {"-c", "-e", "-E", "--eval", "-p", "--print"}
+# Commands that treat stdin and file arguments as text and pass some of it on.
+TEXT_FILTERS = {"cat", "tee", "head", "tail", "grep", "egrep", "fgrep", "rg", "sort", "uniq", "cut", "nl", "wc"}
+DATA_READERS = TEXT_FILTERS | {"echo", "printf"}
+VAR_PART_RE = re.compile(r"\$(?:\{([A-Za-z_][A-Za-z0-9_]*)\}|([A-Za-z_][A-Za-z0-9_]*))")
 GUARDED_WORDS = re.compile(r"\b(aws|kubectl|terraform|tofu|terragrunt|helm|argocd|psql|clickhouse)\b")
 
 KUBECTL_WRITE = {"apply", "create", "delete", "replace", "patch", "edit", "scale", "set", "label",
@@ -91,6 +103,18 @@ CLOUD_MARKER_RE = re.compile(
     r"|organizations|logs)['\"]|\b(client|resource|Session)\s*\(|\barn:aws|\bAWS_[A-Z_]+", re.I)
 UNRESOLVED_PROFILE_RE = re.compile(r"--profile[=\s]+[\"']?\$|profile_name\s*=\s*(?![\"'\s])")
 MAX_SCRIPT_BYTES = 1_000_000
+UNKNOWN_TEXT = "\0unknown"  # output the guard cannot work out; compared by identity
+
+
+@dataclass
+class Segment:
+    """One simple command, with where its stdin comes from and its stdout goes."""
+    argv: list
+    stdin_file: Optional[str] = None
+    stdin_text: Optional[str] = None  # heredoc, here-string or piped text
+    heredoc: bool = False
+    piped: bool = False               # stdin is the previous segment
+    outputs: list = field(default_factory=list)  # (path, append)
 
 
 class HumanOnlyInvocation(Exception):
@@ -119,6 +143,11 @@ class ShellContext:
 
 def mention_scan(text: str, cfg: GuardConfig) -> Optional[str]:
     """Strict scan used for opaque wrappers and script files."""
+    return profile_scan(text, cfg) or cloud_write_scan(text, cfg)
+
+
+def profile_scan(text: str, cfg: GuardConfig) -> Optional[str]:
+    """Admin profiles, profile variables and production markers."""
     for profile in sorted(cfg.admin_aws_profiles):
         if re.search(r"(?<![\w-])" + re.escape(profile) + r"(?![\w-])", text):
             return f"mentions the admin AWS profile {profile}"
@@ -128,6 +157,11 @@ def mention_scan(text: str, cfg: GuardConfig) -> Optional[str]:
         return "selects an AWS profile from a variable"
     if cfg.has_prod_marker(text):
         return "mentions a configured production marker"
+    return None
+
+
+def cloud_write_scan(text: str, cfg: GuardConfig) -> Optional[str]:
+    """A cloud tool together with a write-style word."""
     cloud = CLOUD_TOOL_RE.search(text)
     if cloud and cfg.strict:
         return f"mentions {cloud.group(1)} while the guard config is unavailable"
@@ -436,30 +470,44 @@ def _is_redirect(token: str) -> bool:
     return set(token) <= set("<>&") and ("<" in token or ">" in token)
 
 
-def segments(tokens: list) -> list:
-    """Split tokens into simple commands. Returns (argv, stdin_file) pairs."""
-    out, argv, stdin_file = [], [], None
+def segments(tokens: list, bodies: Optional[list] = None) -> list:
+    """Split tokens into simple commands. `bodies` holds the heredocs that were taken out."""
+    out, bodies = [], bodies or []
+    current, piped = Segment([]), False
     i = 0
     while i < len(tokens):
         token = tokens[i]
         if _is_punct(token) and _is_redirect(token):
             target = tokens[i + 1] if i + 1 < len(tokens) else None
-            if token == "<" and target:
-                stdin_file = target
-            if argv and argv[-1].isdigit():
-                argv.pop()
+            heredoc = HEREDOC_TOKEN_RE.match(target or "")
+            if token == "<<" and heredoc and int(heredoc.group(1)) < len(bodies):
+                current.stdin_text, current.heredoc = bodies[int(heredoc.group(1))], True
+            elif token == "<<<" and target:
+                current.stdin_text = target
+            elif token == "<" and target:
+                current.stdin_file = target
+            elif ">" in token and target and not token.endswith(">&"):
+                current.outputs.append((target, ">>" in token))
+            if current.argv and current.argv[-1].isdigit():
+                current.argv.pop()
             i += 2
             continue
         if _is_punct(token):
-            if argv:
-                out.append((argv, stdin_file))
-            argv, stdin_file = [], None
+            if current.argv or current.stdin_text is not None:
+                current.piped, piped = piped, False
+                out.append(current)
+            if "|" in token and "||" not in token:
+                piped = True
+            elif token.strip("()\n"):
+                piped = False
+            current = Segment([])
             i += 1
             continue
-        argv.append(token)
+        current.argv.append(token)
         i += 1
-    if argv:
-        out.append((argv, stdin_file))
+    if current.argv or current.stdin_text is not None:
+        current.piped = piped
+        out.append(current)
     return out
 
 
@@ -497,9 +545,15 @@ class ShellAnalyzer:
         self.vars = dict(variables or {})
         self.root_text = root_text
         self.active_scripts = active_scripts if active_scripts is not None else frozenset()
+        self.cwds = [ctx.cwd]     # where relative paths may resolve, most likely first
+        self.created = {}         # files this command writes: path -> text, None if unknown
+        self.current = Segment([])
+        self.stdin_known = False
+        self.stdin_used = False
+        self.output_runs = False  # a later stage runs what an earlier one prints
 
     def child(self, variables: dict, active_scripts: Optional[frozenset] = None) -> "ShellAnalyzer":
-        return ShellAnalyzer(
+        child = ShellAnalyzer(
             self.cfg,
             self.ctx,
             self.depth + 1,
@@ -507,6 +561,8 @@ class ShellAnalyzer:
             self.root_text,
             self.active_scripts if active_scripts is None else active_scripts,
         )
+        child.cwds, child.created, child.output_runs = list(self.cwds), self.created, self.output_runs
+        return child
 
     # ---- entry -------------------------------------------------------------
     def analyze(self, text: str) -> Optional[str]:
@@ -519,32 +575,127 @@ class ShellAnalyzer:
             reason = self.child(self.vars).analyze(inner)
             if reason:
                 return reason
-        # These commands consume stdin as data. Expansions in unquoted bodies
-        # have already been analyzed above; the body itself is not executable.
-        if not re.search(r"(?:^|[;\n])\s*(?:bash|sh|zsh|python[0-9.]*)\s", text):
-            text = re.sub(
-                r"(?m)^([ \t]*(?:cat|tee|grep|rg|printf|echo)\b[^\n]*<<-?[ \t]*(['\"]?)(\w+)\2[^\n]*\n).*?^[ \t]*\3[ \t]*$",
-                lambda m: m.group(1) + m.group(3), text, flags=re.S | re.M)
-        # Quoted heredocs consumed by cat are literal data, not shell programs.
-        # Keep the original command available when a later interpreter executes it.
-        if not re.search(r"(?:^|[;\n])\s*(?:bash|sh|python[0-9.]*)\s", text):
-            text = re.sub(r"(?m)^(cat\s+[^\n]*<<[ \t]*[\"'](\w+)[\"'][^\n]*\n)(.*?)(^\2[ \t]*$)",
-                          lambda m: m.group(1) + m.group(4), text, flags=re.S | re.M)
-        for inner in substitutions(text):
-            reason = self.child(self.vars).analyze(inner)
-            if reason:
-                return reason
+        # Expansions in unquoted heredoc bodies were analyzed above. The bodies
+        # themselves are judged by the command that reads them.
+        text, bodies = split_heredocs(text, _parse_heredoc_delim)
         try:
             tokens = tokenize(text)
         except ValueError:
-            if GUARDED_WORDS.search(text) or mention_scan(text, self.cfg):
+            whole = "\n".join([text] + bodies)
+            if GUARDED_WORDS.search(whole) or mention_scan(whole, self.cfg):
                 return "could not parse a command that mentions a guarded tool or profile"
             return None
-        for argv, stdin_file in segments(tokens):
-            reason = self.segment(argv, stdin_file)
+        parts = segments(tokens, bodies)
+        self.output_runs = self.output_runs or any(self.runs_stdin(p) for p in parts if p.piped)
+        previous = None
+        for part in parts:
+            known = True
+            if part.piped and part.stdin_file is None and part.stdin_text is None and previous is not None:
+                part.stdin_text, known = previous, previous is not UNKNOWN_TEXT
+            reason = self.run_segment(part, known)
             if reason:
                 return reason
+            previous = self.output_text(part, known)
+            self.note_outputs(part, previous)
         return None
+
+    # ---- data flow between segments ----------------------------------------
+    def run_segment(self, part: Segment, known: bool) -> Optional[str]:
+        self.current, self.stdin_known, self.stdin_used = part, known, False
+        reason = self.segment(list(part.argv), part.stdin_file)
+        if reason or not part.heredoc or self.stdin_used:
+            return reason
+        if self.program(part.argv) in DATA_READERS:
+            return None
+        # An unknown consumer may run the body (ssh, docker exec): read it as shell.
+        return self.child(self.vars).analyze(part.stdin_text)
+
+    @staticmethod
+    def program(argv: list) -> str:
+        """The program of a simple command, past assignments, keywords and plain prefixes."""
+        for i, arg in enumerate(argv):
+            word = os.path.basename(arg)
+            if not (ASSIGN_RE.match(arg) or word in SHELL_KEYWORDS | SIMPLE_PREFIXES | {"sudo", "env", "doas"}
+                    or (i and arg.startswith("-"))):
+                return word
+        return ""
+
+    @staticmethod
+    def runs_stdin(part: Segment) -> bool:
+        words = {os.path.basename(a) for a in part.argv}
+        return any(w in SHELLS or INTERPRETER_RE.match(w) or w in {"xargs", "eval", "source", "parallel"}
+                   for w in words)
+
+    def output_text(self, part: Segment, known: bool) -> str:
+        """Text a segment writes to stdout, or UNKNOWN_TEXT."""
+        prog = self.program(part.argv)
+        args = [a for a in part.argv[1:] if not a.startswith("-")]
+        if prog in ("echo", "printf"):
+            text = " ".join(args)
+            return UNKNOWN_TEXT if "$" in text else text.replace("\\n", "\n")
+        if prog not in TEXT_FILTERS or prog != os.path.basename(part.argv[0]):
+            return UNKNOWN_TEXT
+        found = []
+        if part.stdin_text is not None:
+            if not known:
+                return UNKNOWN_TEXT
+            found.append(part.stdin_text)
+        files = ([part.stdin_file] if part.stdin_file else []) + ([] if prog == "tee" else args)
+        for name in files:
+            content = self.read_file(name, self.vars)[1]
+            if content is not None:
+                found.append(content)
+            elif prog == "cat":
+                return UNKNOWN_TEXT
+        return "\n".join(found) if found else UNKNOWN_TEXT
+
+    def note_outputs(self, part: Segment, text: str) -> None:
+        """Remember files this command writes, so running one scans what was written."""
+        content = None if text is UNKNOWN_TEXT else text
+        outputs = list(part.outputs)
+        if self.program(part.argv) == "tee":
+            appends = any(a in ("-a", "--append") for a in part.argv)
+            names = part.argv[[os.path.basename(a) for a in part.argv].index("tee") + 1:]
+            outputs += [(a, appends) for a in names if not a.startswith("-")]
+        for name, append in outputs:
+            paths = self.paths(name, self.vars)
+            if not paths:
+                continue
+            new = content
+            if append:
+                before = self.read_file(name, self.vars)[1]
+                exists = str(paths[0]) in self.created or paths[0].exists()
+                new = None if content is None or (exists and before is None) else (before or "") + content
+            self.created[str(paths[0])] = new
+        if part.argv[:1] == ["cd"] and len(part.argv) > 1:
+            target = self.paths(part.argv[-1], self.vars)
+            if target:
+                self.cwds = ([target[0]] + [c for c in self.cwds if c != target[0]])[:8]
+
+    def unknown_code_reason(self) -> Optional[str]:
+        """Code this command runs but the guard cannot read: judge the whole command text."""
+        reason = mention_scan(self.root_text, self.cfg) or obfuscation_reason(self.root_text, "", self.cfg)
+        return f"runs code the guard cannot read, and the command {reason}" if reason else None
+
+    def stdin_code(self, lang: str, env: dict, assigns: dict) -> Optional[str]:
+        """The program itself comes from stdin."""
+        self.stdin_used = True
+        text = self.current.stdin_text
+        if not self.stdin_known:
+            return self.unknown_code_reason()
+        if lang == "shell":
+            reason = self.child(env).analyze(text) or self.code_reason(text, lang)
+        else:
+            reason = self.profile_reason([], assigns, env) or self.code_reason(text, lang)
+        return f"code on stdin: {reason}" if reason else None
+
+    def code_reason(self, code: str, lang: str) -> Optional[str]:
+        """Word checks for the text of a program."""
+        words, names = python_views(code) if lang == "python" and not self.output_runs else (code, code)
+        reason = self.http_sql(names)
+        if not reason and CLOUD_TOOL_RE.search(names):
+            reason = profile_scan(names, self.cfg) or cloud_write_scan(words, self.cfg)
+        return reason or obfuscation_reason(words, f"{code}\n{self.root_text}", self.cfg)
 
     # ---- helpers -----------------------------------------------------------
     def resolve(self, value: Optional[str], env: dict) -> Optional[str]:
@@ -606,24 +757,39 @@ class ShellAnalyzer:
         reason = mention_scan(text, self.cfg) or obfuscation_reason(text, "", self.cfg)
         return f"wrapper command {reason}" if reason else None
 
-    def read_file(self, raw: Optional[str], env: dict) -> tuple:
+    def paths(self, raw: Optional[str], env: dict) -> list:
+        """Places a path may point to: the tracked directory first, then the others."""
         if not raw:
-            return None, None
-        resolved = self.resolve(raw, env) if "$" in raw else raw
-        if resolved is None:
-            return None, None
-        path = Path(os.path.expanduser(resolved))
-        if not path.is_absolute():
-            path = self.ctx.cwd / path
-        try:
-            if not path.is_file() or path.stat().st_size > MAX_SCRIPT_BYTES:
+            return []
+
+        def value(match):
+            name = match.group(1) or match.group(2)
+            found = env.get(name, self.ctx.env.get(name))
+            return match.group(0) if found is None else found
+        for _ in range(3):
+            raw = VAR_PART_RE.sub(value, raw)
+        if "$" in raw or "`" in raw:
+            return []
+        path = Path(os.path.expanduser(raw))
+        bases = [Path("/")] if path.is_absolute() else self.cwds
+        return [Path(os.path.normpath(base / path)) for base in bases]
+
+    def read_file(self, raw: Optional[str], env: dict) -> tuple:
+        """Return (path, text). Text is None when the file is missing, unreadable or unknown."""
+        candidates = self.paths(raw, env)
+        for path in candidates:
+            if str(path) in self.created:
+                return path, self.created[str(path)]
+            try:
+                if not path.is_file():
+                    continue
+                if path.stat().st_size > MAX_SCRIPT_BYTES:
+                    return path, None
+                data = path.read_bytes()
+            except OSError:
                 return path, None
-            data = path.read_bytes()
-        except OSError:
-            return path, None
-        if b"\0" in data[:8192]:
-            return path, None
-        return path, data.decode("utf-8", errors="replace")
+            return path, None if b"\0" in data[:8192] else data.decode("utf-8", errors="replace")
+        return (candidates[0] if candidates else None), None
 
     # ---- segments ----------------------------------------------------------
     def segment(self, argv: list, stdin_file: Optional[str]) -> Optional[str]:
@@ -923,40 +1089,74 @@ class ShellAnalyzer:
             if arg in ("-o", "+o", "--rcfile", "--init-file"):
                 i += 2
                 continue
+            if arg == "-s":
+                break
             if arg.startswith(("-", "+")):
                 i += 1
                 continue
             return self.script(arg, env, assigns, argv, "shell")
         if stdin_file:
             return self.script(stdin_file, env, assigns, argv, "shell")
+        if self.current.stdin_text is not None:
+            return self.stdin_code("shell", env, assigns)
         return self.wrapper_reason(assigns, argv)
 
     def interpreter(self, args, env, assigns, stdin_file, argv) -> Optional[str]:
+        """Find the program an interpreter runs: inline code, a file, or stdin."""
+        prog = next((os.path.basename(a) for a in argv if INTERPRETER_RE.match(os.path.basename(a))), "")
+        lang = "python" if PYTHON_RE.match(prog) else re.sub(r"js$|[0-9.]+$", "", prog)
+        code_flags = CODE_FLAGS.get(lang, DEFAULT_CODE_FLAGS)
+        value_flags = VALUE_FLAGS.get(lang, {"-r", "--require", "-I"})
         i = 0
         while i < len(args):
             arg = args[i]
-            if arg in ("-c", "-e", "-E", "--eval", "-p", "--print"):
-                code = args[i + 1] if i + 1 < len(args) else ""
-                context = " ".join([f"{k}={v}" for k, v in assigns.items()] + [self.root_text])
-                http_reason = self.http_sql(code)
-                if http_reason:
-                    return http_reason
-                if self.literal_http_read(code):
-                    return None
-                reason = mention_scan(code, self.cfg) or obfuscation_reason(code, context, self.cfg)
-                return f"inline script {reason}" if reason else self.wrapper_reason(assigns, argv)
-            if arg == "-m":
-                return self.wrapper_reason(assigns, argv)
-            if arg in ("-W", "-X", "-r", "--require", "-I"):
-                i += 2
+            if arg in ("-", "/dev/stdin"):
+                break
+            if arg == "--":
+                if i + 1 < len(args):
+                    return self.interpreter_file(args[i + 1], env, assigns, argv, lang)
+                break
+            if not arg.startswith("-"):
+                return self.interpreter_file(arg, env, assigns, argv, lang)
+            following = args[i + 1] if i + 1 < len(args) else ""
+            if arg.startswith("--"):
+                name, _, value = arg.partition("=")
+                if name in code_flags:
+                    return self.inline_code(value or following, assigns, argv)
+                i += 2 if name in value_flags and not value else 1
                 continue
-            if arg.startswith("-"):
-                i += 1
-                continue
-            return self.script(arg, env, assigns, argv, "other")
+            step = 1
+            for at in range(1, len(arg)):  # a cluster of short options, such as -Ic or -ne
+                flag, rest = "-" + arg[at], arg[at + 1:]
+                if flag in code_flags:
+                    return self.inline_code(rest or following, assigns, argv)
+                if flag == "-m" and lang == "python":
+                    self.stdin_used = True
+                    return self.wrapper_reason(assigns, argv)
+                if flag in value_flags:
+                    step = 1 if rest else 2
+                    break
+            i += step
         if stdin_file:
-            return self.script(stdin_file, env, assigns, argv, "other")
+            return self.interpreter_file(stdin_file, env, assigns, argv, lang)
+        if self.current.stdin_text is not None:
+            return self.stdin_code(lang, env, assigns)
         return self.wrapper_reason(assigns, argv)
+
+    def interpreter_file(self, raw, env, assigns, argv, lang) -> Optional[str]:
+        self.stdin_used = True  # stdin is input for the program, not the program
+        return self.script(raw, env, assigns, argv, lang)
+
+    def inline_code(self, code, assigns, argv) -> Optional[str]:
+        self.stdin_used = True
+        context = " ".join([f"{k}={v}" for k, v in assigns.items()] + [self.root_text])
+        http_reason = self.http_sql(code)
+        if http_reason:
+            return http_reason
+        if self.literal_http_read(code):
+            return None
+        reason = mention_scan(code, self.cfg) or obfuscation_reason(code, context, self.cfg)
+        return f"inline script {reason}" if reason else self.wrapper_reason(assigns, argv)
 
     def runner(self, prog, args, env, assigns, argv) -> Optional[str]:
         reason = self.wrapper_reason(assigns, argv)
@@ -965,7 +1165,7 @@ class ShellAnalyzer:
         if prog in RUN_SUBCOMMAND_RUNNERS and args[:1] in (["run"], ["exec"]):
             rest = self.skip_flags(args[1:], {"--with", "--python", "-p"})
             if rest and rest[0].endswith(".py"):
-                return self.script(rest[0], env, assigns, argv, "other")
+                return self.interpreter_file(rest[0], env, assigns, argv, "python")
             return self.command(rest, env, assigns, None, wrapped=True)
         files = list(RUNNER_FILES.get(prog, ()))
         if prog in ("make", "gmake"):
@@ -984,7 +1184,10 @@ class ShellAnalyzer:
     def script(self, raw, env, assigns, argv, kind) -> Optional[str]:
         path, content = self.read_file(raw, env)
         if content is None:
-            return self.wrapper_reason(assigns, argv)
+            # A missing file may be one this command writes first in a way we cannot follow.
+            writes = bool(self.created) or "<<" in self.root_text
+            missing = path is None or str(path) in self.created or not path.exists()
+            return self.wrapper_reason(assigns, argv) or (self.unknown_code_reason() if writes and missing else None)
         if path is not None and self.trusted_readonly(str(path)):
             return None
         resolved = None
@@ -1000,10 +1203,9 @@ class ShellAnalyzer:
             reason = self.child(env, active_scripts=next_scripts).analyze(content)
             if reason:
                 return f"script {path.name}: {reason}"
-        http_reason = self.http_sql(content)
-        if http_reason:
-            return http_reason
-        reason = (mention_scan(content, self.cfg) if CLOUD_TOOL_RE.search(content) else None) or obfuscation_reason(content, self.root_text, self.cfg)
+        first = content.split("\n", 1)[0]
+        python = kind == "python" or (kind is None and (path.suffix == ".py" or re.match(r"#!.*\bpython", first)))
+        reason = self.code_reason(content, "python" if python else "other")
         return f"script {path.name} {reason}" if reason else None
 
     @staticmethod

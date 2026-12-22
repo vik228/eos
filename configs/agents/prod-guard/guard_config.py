@@ -88,7 +88,7 @@ class ApprovalConfig:
     origin: str
     listen_host: str = "127.0.0.1"
     listen_port: int = 8765
-    ttl_seconds: int = 180
+    ttl_seconds: int = 900
     notifier: Notifier = Notifier()
     tunnel: Optional[TunnelConfig] = None
 
@@ -204,7 +204,7 @@ def parse_approval(data: object) -> ApprovalConfig:
     return ApprovalConfig(
         rp_id=rp_id, origin=origin.rstrip("/"), listen_host=listen_host,
         listen_port=_int_in(data.get("listen_port", 8765), "listen_port", 1024, 65535),
-        ttl_seconds=_int_in(data.get("ttl_seconds", 180), "ttl_seconds", 60, 900),
+        ttl_seconds=_int_in(data.get("ttl_seconds", 900), "ttl_seconds", 60, 1800),
         notifier=Notifier(notifier["kind"], url if notifier["kind"] != "none" else "", include_reason),
         tunnel=parse_tunnel(data["tunnel"]) if "tunnel" in data else None,
     )
