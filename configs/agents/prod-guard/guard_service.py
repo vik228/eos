@@ -26,7 +26,9 @@ SERVICE_ACCOUNT = "_eosguard"
 SERVICE_REAL_NAME = "EOS prod guard"
 SERVER_LABEL = "local.eos.prod-guard.server"
 TUNNEL_LABEL = "local.eos.prod-guard.tunnel"
+RESUME_LABEL = "local.eos.prod-guard.resume"
 LAUNCH_DAEMONS = Path("/Library/LaunchDaemons")
+LAUNCH_AGENTS = Path("/Library/LaunchAgents")
 LOG_DIR = Path("/Library/Logs/eos-prod-guard")
 TUNNEL_DIR = Path("/usr/local/libexec/eos-prod-guard-tunnel")
 SYSTEM_PYTHON = "/usr/bin/python3"
@@ -73,6 +75,21 @@ def server_plist(prefix: Path, log_dir: Path = LOG_DIR, account: str = SERVICE_A
 def tunnel_plist(tunnel_dir: Path = TUNNEL_DIR, log_dir: Path = LOG_DIR, account: str = SERVICE_ACCOUNT) -> bytes:
     args = [str(tunnel_dir / "cloudflared"), "tunnel", "--config", str(tunnel_dir / "config.yml"), "run"]
     return plistlib.dumps(_daemon(TUNNEL_LABEL, args, log_dir / "tunnel.log", account))
+
+
+def resume_plist(prefix: Path, eos_root: Path, uid: int) -> bytes:
+    """The helper that reopens closed sessions. It needs your login session, so it is a LaunchAgent.
+
+    macOS starts it for every user who logs in; for anyone but `uid` it ends at once and stays ended.
+    """
+    return plistlib.dumps({
+        "Label": RESUME_LABEL,
+        "ProgramArguments": [SYSTEM_PYTHON, "-I", "-B", str(prefix / "guard_resume.py"), str(eos_root), str(uid)],
+        "RunAtLoad": True,
+        "KeepAlive": {"SuccessfulExit": False},
+        "ThrottleInterval": 30,
+        "WorkingDirectory": "/",
+    })
 
 
 def tunnel_id(credentials: bytes) -> str:

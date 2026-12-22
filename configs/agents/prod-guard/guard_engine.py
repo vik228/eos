@@ -29,7 +29,8 @@ from typing import Callable, Optional
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from guard_approval import action_id, consume, log_event, request_approval, short_id, state_dir  # noqa: E402
+from guard_approval import (action_id, approval_ttl, consume, log_event, mark_notified, request_approval,  # noqa: E402
+                            short_id, state_dir, wait_for_approval)
 from guard_config import (DEFAULT_CONFIG_NAME, GuardConfig, config_path, is_installed, load_config,  # noqa: E402
                           passkey_path)
 from guard_mcp import mcp_reason  # noqa: E402
@@ -42,7 +43,8 @@ SHELL_TOOLS = {"Bash", "bash", "shell", "exec_command", "local_shell"}
 # Approval state and the passkey staging file, for every tool. Signatures make
 # forged state useless; this keeps agents from touching it by accident.
 PROTECTED_STATE_RE = re.compile(
-    r"prod-guard[/\\](approval|pending|assertions|used|audit)|\.prod-guard\.passkey|prod-write-approval")
+    r"prod-guard[/\\](approval|pending|assertions|used|audit)|\.prod-guard\.passkey|prod-write-approval"
+    r"|plugins[/\\]eos-prod-guard\.js")
 
 
 @dataclass
@@ -52,6 +54,7 @@ class Decision:
     action_id: str = ""
     approval_url: str = ""
     expires_at: int = 0
+    waited: bool = False  # the hook waited for the phone and got no usable approval
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -171,15 +174,22 @@ def default_notify(cfg: GuardConfig, url: str, short: str, reason: str) -> bool:
 
 def gate(tool_name: str, tool_input: object, cfg: GuardConfig, ctx: ShellContext,
          passkey: Optional[Passkey], env=None, notify: Callable = default_notify,
-         now: Optional[float] = None) -> Decision:
+         now: Optional[float] = None, source: Optional[dict] = None, wait: bool = False,
+         clock: Callable = time.time, sleep: Callable = time.sleep, resume: Optional[dict] = None) -> Decision:
     """Evaluate and apply the approval step. Returns allow or deny only.
 
     A needs_approval call is allowed once when a valid passkey assertion for
     this exact call exists (reason starts with "approved:"). Otherwise a
     pending request is recorded, a notification is sent the first time, and
     the call is denied with the approval URL.
+
+    With `wait`, and only when the phone was notified, the call is held until
+    the user approves (then it is allowed, so the agent just continues) or the
+    hold ends (then it is denied). `source` names the agent and project for the
+    approval page; it is shown as unverified and never signed. `resume` is what
+    guard_resume needs to reopen the session if it closes before the approval.
     """
-    now = time.time() if now is None else now
+    now = clock() if now is None else now
     decision = evaluate(tool_name, tool_input, cfg, ctx)
     if decision.kind != "needs_approval":
         return decision
@@ -194,14 +204,21 @@ def gate(tool_name: str, tool_input: object, cfg: GuardConfig, ctx: ShellContext
     if status == "approved":
         return Decision("allow", f"approved: {decision.reason}", aid)
     entry, created = request_approval(state, tool_name, tool_input, decision.reason,
-                                      cfg.approval.ttl_seconds, now)
+                                      approval_ttl(cfg.approval.ttl_seconds, tool_name, tool_input), now, source, resume)
     url = f"{cfg.approval.origin}/r/{entry['nonce']}"
     if created:
         try:
             if notify(cfg, url, short_id(aid), decision.reason):
+                mark_notified(state, entry)
                 log_event(state, "notified", action_id=aid)
         except Exception as exc:  # a failed notification never allows anything
             log_event(state, "notify_failed", action_id=aid, error=f"{type(exc).__name__}: {exc}")
+    if wait and entry.get("notified") is True:
+        status = wait_for_approval(state, tool_name, tool_input, passkey, entry, clock, sleep)
+        if status == "approved":
+            return Decision("allow", f"approved: {decision.reason}", aid)
+        log_event(state, "wait_ended", action_id=aid, nonce=entry["nonce"], why=status)
+        return Decision("deny", f"{decision.reason} (phone approval {status})", aid, waited=True)
     reason = decision.reason if status == "none" else f"{decision.reason} (previous approval {status})"
     return Decision("deny", reason, aid, approval_url=url, expires_at=entry["expires_at"])
 

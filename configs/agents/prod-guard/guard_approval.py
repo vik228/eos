@@ -26,6 +26,8 @@ agent from planting or deleting assertions and from editing the server's log.
 """
 from __future__ import annotations
 
+import contextlib
+import fcntl
 import hashlib
 import json
 import os
@@ -39,7 +41,20 @@ from typing import Mapping, Optional
 from guard_config import is_installed
 from guard_webauthn import Passkey, WebAuthnError, verify_assertion
 
-PENDING_MAX_AGE = 3600
+# How long a hook keeps its call on hold, so "Send again" on an expired page still reaches it.
+HOLD_SECONDS = 12 * 3600
+# Must stay above the hold and above MAX_TTL_SECONDS: used/ markers stop a replay until expiry.
+PENDING_MAX_AGE = HOLD_SECONDS + 3600
+# A request lives at least 15 minutes, plus reading time for a long call.
+MIN_TTL_SECONDS = 900
+MAX_TTL_SECONDS = 1800
+READ_SECONDS_PER_LINE = 10
+READ_CHARS_PER_LINE = 80
+# The harness must not stop the hook while it waits for the phone.
+HOOK_TIMEOUT_SECONDS = HOLD_SECONDS + 600
+POLL_SECONDS = 1.0
+MAX_RENEWALS_KEPT = 50
+SOURCE_FIELDS = {"agent": 40, "project": 80, "session": 16, "note": 300}
 CHALLENGE_DOMAIN = b"eos-prod-guard/approval/v1"
 NONCE_RE = re.compile(r"^[0-9a-f]{32}$")
 AID_RE = re.compile(r"^[0-9a-f]{64}$")
@@ -175,6 +190,23 @@ def _prune(state: Path, now: float, subs: tuple) -> None:
 
 
 # ---- requests ----------------------------------------------------------------
+def approval_ttl(base: int, tool_name: str, tool_input: object) -> int:
+    """Request lifetime: `base` (at least 15 minutes) plus reading time, at most 30 minutes."""
+    call = canonical_input(tool_name, tool_input)
+    values = call.values() if isinstance(call, dict) else [call]
+    texts = [v if isinstance(v, str) else json.dumps(v, indent=2, default=str) for v in values]
+    lines = sum(1 + len(line) // READ_CHARS_PER_LINE for text in texts for line in text.split("\n"))
+    return min(MAX_TTL_SECONDS, max(MIN_TTL_SECONDS, int(base)) + lines * READ_SECONDS_PER_LINE)
+
+
+def clean_source(source: object) -> dict:
+    """Who asked, for display only. It comes from the agent's side and is never signed."""
+    if not isinstance(source, dict):
+        return {}
+    return {key: source[key][:limit] for key, limit in SOURCE_FIELDS.items()
+            if isinstance(source.get(key), str) and source[key].strip()}
+
+
 def valid_request(entry: Optional[dict], aid: Optional[str] = None) -> bool:
     """Shape check plus: the stored call is canonical and hashes to the stored action_id."""
     if not entry:
@@ -195,8 +227,13 @@ def valid_request(entry: Optional[dict], aid: Optional[str] = None) -> bool:
 
 
 def request_approval(state: Path, tool_name: str, tool_input: object, reason: str, ttl: int,
-                     now: Optional[float] = None) -> tuple:
-    """Return (request, created). Reuses an unexpired request for the same canonical call."""
+                     now: Optional[float] = None, source: Optional[dict] = None,
+                     resume: Optional[dict] = None, renews: tuple = ()) -> tuple:
+    """Return (request, created). Reuses an unexpired request for the same canonical call.
+
+    `resume` tells guard_resume how to reopen the session; `renews` lists the
+    expired nonces this request replaces. Neither is signed or trusted.
+    """
     now = time.time() if now is None else now
     _ensure(state, "pending", "used")
     _prune(state, now, ("pending", "used"))
@@ -209,7 +246,8 @@ def request_approval(state: Path, tool_name: str, tool_input: object, reason: st
         "version": 1, "action_id": aid, "tool_name": tool_name,
         "tool_input": canonical_input(tool_name, tool_input),
         "reason": reason, "nonce": secrets.token_hex(16), "created_at": round(now, 3),
-        "expires_at": int(now) + int(ttl),
+        "expires_at": int(now) + int(ttl), "source": clean_source(source),
+        "resume": resume or {}, "renews": list(renews)[-MAX_RENEWALS_KEPT:],
     }
     write_private(path, entry, SHARED_FILE_MODE)
     log_event(state, "needs_approval", action_id=aid, nonce=entry["nonce"], tool_name=tool_name,
@@ -217,22 +255,95 @@ def request_approval(state: Path, tool_name: str, tool_input: object, reason: st
     return entry, True
 
 
-def find_request(state: Path, nonce: str, now: Optional[float] = None) -> Optional[dict]:
-    """Server side: the unexpired, self-consistent request with this nonce."""
+def mark_notified(state: Path, entry: dict) -> None:
+    """Remember that the phone got the link, so a retry of the same call may wait for it."""
+    entry["notified"] = True
+    write_private(state / "pending" / f"{entry['action_id']}.json", entry, SHARED_FILE_MODE)
+
+
+def ask_renewal(state: Path, nonce: str) -> None:
+    """Server side: the user tapped "Send again" on an expired request.
+
+    This only asks for a new request. The hook (or guard_resume when no hook
+    waits) creates it with a new nonce, and it needs its own passkey approval.
+    """
+    _ensure(state, "assertions")
+    write_private(state / "assertions" / f"renew-{nonce}.json", {"asked_at": round(time.time(), 3)}, ASSERTION_FILE_MODE)
+
+
+def renewal_asked(state: Path, nonce: str) -> bool:
+    return _exists(state / "assertions" / f"renew-{nonce}.json")
+
+
+def renew(state: Path, entry: dict, now: float) -> dict:
+    """Replace an expired request with a new one for the same call."""
+    ttl = min(MAX_TTL_SECONDS, max(MIN_TTL_SECONDS, entry["expires_at"] - int(entry.get("created_at") or 0)))
+    old = [n for n in entry.get("renews") or [] if isinstance(n, str)]
+    fresh, created = request_approval(state, entry["tool_name"], entry["tool_input"], str(entry.get("reason", "")), ttl,
+                                      now, entry.get("source"), entry.get("resume"), (*old, entry["nonce"]))
+    if created:
+        mark_notified(state, fresh)  # the user is on the page, so the phone has the link
+    return fresh
+
+
+@contextlib.contextmanager
+def hold_lock(state: Path, aid: str):
+    """Held for as long as a hook waits. The kernel drops it if the hook is killed."""
+    fd = os.open(state / "pending" / f"{aid}.wait", os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), SHARED_FILE_MODE)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_SH)
+        yield
+    finally:
+        os.close(fd)
+
+
+def someone_waits(state: Path, aid: str) -> bool:
+    try:
+        fd = os.open(state / "pending" / f"{aid}.wait", os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    except OSError:
+        return False
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return False
+    except OSError:
+        return True
+    finally:
+        os.close(fd)
+
+
+def lookup_request(state: Path, nonce: str, now: Optional[float] = None) -> tuple:
+    """Server side: (status, request) for a nonce.
+
+    Status is waiting, approved, expired, replaced, used or unknown. For
+    replaced, the request is the newer one. The request is None when it is used
+    or unknown, or when its file is not self-consistent.
+    """
     now = time.time() if now is None else now
     if not NONCE_RE.match(nonce or ""):
-        return None
+        return "unknown", None
+    if _exists(state / "used" / nonce):
+        return "used", None
     try:
         files = list((state / "pending").glob("*.json"))
     except OSError:
-        return None
+        return "unknown", None
     for path in files:
         entry = read_json(path)
-        if valid_request(entry) and entry["nonce"] == nonce and path.stem == entry["action_id"]:
-            if entry["expires_at"] <= now or _exists(state / "used" / nonce):
-                return None
-            return entry
-    return None
+        if not valid_request(entry) or path.stem != entry["action_id"]:
+            continue
+        if entry["nonce"] == nonce:
+            if entry["expires_at"] <= now:
+                return "expired", entry
+            return ("approved" if _exists(state / "assertions" / f"{nonce}.json") else "waiting"), entry
+        if isinstance(entry.get("renews"), list) and nonce in entry["renews"]:
+            return "replaced", entry
+    return "unknown", None
+
+
+def find_request(state: Path, nonce: str, now: Optional[float] = None) -> Optional[dict]:
+    """Server side: the unexpired, unused, self-consistent request with this nonce."""
+    status, entry = lookup_request(state, nonce, now)
+    return entry if status in ("waiting", "approved") else None
 
 
 def store_assertion(state: Path, entry: dict, assertion: dict, now: Optional[float] = None) -> None:
@@ -321,6 +432,39 @@ def consume(state: Path, tool_name: str, tool_input: object, passkey: Optional[P
     _unlink(state / "pending" / f"{aid}.json")
     log_event(state, "consumed", action_id=aid, nonce=nonce, tool_name=tool_name)
     return "approved"
+
+
+def wait_for_approval(state: Path, tool_name: str, tool_input: object, passkey: Passkey, entry: dict,
+                      clock=time.time, sleep=time.sleep, hold: float = HOLD_SECONDS) -> str:
+    """Keep the call on hold until it is approved or `hold` seconds pass. Same results as `consume`.
+
+    Every check goes through `consume`, so waiting changes nothing about what
+    an approval must prove or how often it can be used. A request that expires
+    stays expired; the wait goes on only so that "Send again" on the phone can
+    replace it with a new request for the same call.
+    """
+    aid = entry["action_id"]
+    deadline = clock() + hold
+    with hold_lock(state, aid):
+        while True:
+            now = clock()
+            status = consume(state, tool_name, tool_input, passkey, now) if now < entry["expires_at"] else "expired"
+            if status not in ("none", "expired"):
+                return status
+            if _exists(state / "used" / entry["nonce"]):
+                return "rejected: another identical call used this approval"
+            current = read_json(state / "pending" / f"{aid}.json")
+            if not valid_request(current, aid):
+                return "rejected: the pending request was removed"
+            if current["nonce"] != entry["nonce"]:  # a newer request for this same call
+                entry = current
+                continue
+            if status == "expired" and renewal_asked(state, entry["nonce"]):
+                entry = renew(state, entry, now)
+                continue
+            if now >= deadline:
+                return "expired"
+            sleep(POLL_SECONDS)
 
 
 def _unlink(path: Path) -> None:

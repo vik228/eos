@@ -28,7 +28,9 @@ and restored by --uninstall.
 On macOS it also runs the approval server, and the Cloudflare tunnel when
 `approval.tunnel` is set, as root-owned LaunchDaemons under a hidden service
 account (_eosguard), so an agent running as your user can neither edit nor stop
-them. The shared approval state moves to a root-owned system directory with a
+them. A small LaunchAgent (guard_resume.py, your user, root-owned files) reopens a
+closed agent session after its request is approved. The hook is also registered
+for Codex, Antigravity and opencode. The shared approval state moves to a root-owned system directory with a
 per-writer layout; see configs/agents/prod-guard/guard_service.py and
 docs/PROD_WRITE_GUARD.md.
 """
@@ -52,7 +54,7 @@ sys.dont_write_bytecode = True  # never leave root-owned caches in the checkout
 sys.path.insert(0, str(ENGINE_SRC))
 import guard_connectors as conn  # noqa: E402
 import guard_service as svc  # noqa: E402
-from guard_approval import SYSTEM_STATE_DIR  # noqa: E402
+from guard_approval import HOOK_TIMEOUT_SECONDS, SYSTEM_STATE_DIR  # noqa: E402
 from guard_config import load_config  # noqa: E402
 HOOK_SRC = ROOT / "configs" / "agents" / "claude" / "hooks" / "eos-prod-guard"
 SERVER_SRC = ROOT / "scripts" / "eos-prod-guard-server"
@@ -78,8 +80,9 @@ def hook_command(prefix: Path) -> str:
 def hook_entry(prefix: Path) -> dict:
     """The PreToolUse matcher group, shared by managed settings and the user-settings fallback."""
     return {"matcher": HOOK_MATCHER,
-            "hooks": [{"type": "command", "command": hook_command(prefix), "timeout": 15,
-                       "statusMessage": "Prod write guard"}]}
+            "hooks": [{"type": "command", "command": hook_command(prefix), "timeout": HOOK_TIMEOUT_SECONDS,
+                       "onFailure": "block",  # a hook that times out must not let the call through
+                       "statusMessage": "Prod write guard (if this waits, check your phone)"}]}
 
 
 def codex_entry(prefix):
@@ -106,6 +109,94 @@ def register_codex(args, prefix, remove=False):
         if owner:
             _mkdir_owned(path.parent, owner)
         register(path, codex_entry(prefix), remove=remove, owner=owner)
+
+
+def antigravity_entry(prefix: Path) -> dict:
+    """Antigravity lets a call through when a hook fails, so this wrapper always answers with a decision."""
+    hook = prefix / "eos-prod-guard"
+    deny = '{"decision":"deny","reason":"PROD WRITE GUARD: the guard did not answer; failing closed"}'
+    command = (f"out=$({hook} --harness antigravity 2>/dev/null) && [ -n \"$out\" ] "
+               f"&& printf '%s' \"$out\" || printf '%s' '{deny}'")
+    return {"PreToolUse": [{"matcher": "*", "hooks": [
+        {"type": "command", "command": command, "timeout": HOOK_TIMEOUT_SECONDS}]}]}
+
+
+def _write_user_file(path: Path, data: str, owner) -> None:
+    """Replace a file in the user's home atomically, keeping a backup of a different one."""
+    if path.is_symlink():
+        raise SystemExit(f"{path} is a symlink; not touching it")
+    if owner:
+        _mkdir_owned(path.parent, owner)
+    else:
+        path.parent.mkdir(parents=True, exist_ok=True)
+    if path.exists():
+        if path.read_text() == data:
+            return
+        backup = path.with_name(f"{path.name}.backup.{int(time.time())}")
+        shutil.copy2(path, backup)
+        if owner:
+            os.chown(backup, *owner)
+    tmp = path.with_name(f".{path.name}.eos-tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o644)
+    with os.fdopen(fd, "w") as handle:
+        handle.write(data)
+    if owner:
+        os.chown(tmp, *owner)
+    os.replace(tmp, path)
+
+
+def register_antigravity(home: Path, prefix: Path, remove=False, owner=None) -> str:
+    """Add or remove our own key in Antigravity's global hooks file; every other key stays."""
+    path = home / ".gemini" / "config" / "hooks.json"
+    if not path.parent.is_dir():
+        return "Antigravity: not found, skipped"
+    try:
+        data = json.loads(path.read_text()) if path.exists() else {}
+    except ValueError as exc:
+        raise SystemExit(f"invalid Antigravity hooks {path}: {exc}")
+    if not isinstance(data, dict):
+        raise SystemExit(f"invalid Antigravity hooks {path}: not an object")
+    data.pop("eos-prod-guard", None)
+    if not remove:
+        data["eos-prod-guard"] = antigravity_entry(prefix)
+    _write_user_file(path, json.dumps(data, indent=2, sort_keys=True) + "\n", owner)
+    return f"Antigravity: {'removed from' if remove else 'registered in'} {path}"
+
+
+def register_opencode(home: Path, prefix: Path, remove=False, owner=None) -> list:
+    """Put the plugin in every EOS opencode config folder and in the global one."""
+    done = []
+    source = (ENGINE_SRC / "opencode_plugin.js").read_text()
+    for folder, profile in ((".opencode-personal", "personal"), (".opencode", "default"),
+                            (".opencode-work", "work"), (".config/opencode", "")):
+        base = home / folder
+        path = base / "plugins" / "eos-prod-guard.js"
+        if not base.is_dir():
+            continue
+        if remove:
+            if path.is_file() and not path.is_symlink():
+                path.unlink()
+                done.append(f"opencode: removed {path}")
+            continue
+        text = source.replace("__HOOK__", str(prefix / "eos-prod-guard")).replace("__PROFILE__", profile)
+        _write_user_file(path, text, owner)
+        done.append(f"opencode: installed {path}")
+    return done or ["opencode: not found, skipped"]
+
+
+def register_others(prefix: Path, remove=False) -> None:
+    if "SUDO_UID" not in os.environ:
+        print("WARNING: not run through sudo from your user; opencode and Antigravity registrations left as they are")
+        return
+    owner = (int(os.environ["SUDO_UID"]), int(os.environ["SUDO_GID"]))
+    home = Path(pwd.getpwuid(owner[0]).pw_dir)
+    for name, step in (("Antigravity", register_antigravity), ("opencode", register_opencode)):
+        try:
+            done = step(home, prefix, remove, owner)
+        except (SystemExit, OSError, ValueError) as exc:  # must not leave the rest of the install half done
+            print(f"WARNING: {name} is NOT {'unregistered' if remove else 'guarded'}: {exc}")
+            continue
+        print("\n".join([done] if isinstance(done, str) else done))
 
 
 def default_managed_dir() -> Path:
@@ -345,8 +436,8 @@ def install_tunnel(cfg, creds: bytes, tid: str, binary: bytes, svc_gid: int) -> 
     os.rename(staged, target)
 
 
-def write_plist(label: str, data: bytes) -> Path:
-    path = svc.plist_path(label)
+def write_plist(label: str, data: bytes, folder: Path = svc.LAUNCH_DAEMONS) -> Path:
+    path = svc.plist_path(label, folder)
     tmp = path.with_name(f".{path.name}.tmp")
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o644)
     with os.fdopen(fd, "wb") as handle:
@@ -386,6 +477,28 @@ def load_daemons(prefix: Path, with_tunnel: bool) -> None:
         else:
             raise SystemExit(f"launchctl bootstrap {path} failed: {out.stderr.strip()}")
         print(f"loaded {label} from {path}")
+
+
+def stop_resume_agent(uid: int, remove: bool) -> None:
+    launchctl("bootout", f"gui/{uid}/{svc.RESUME_LABEL}")
+    path = svc.plist_path(svc.RESUME_LABEL, svc.LAUNCH_AGENTS)
+    if remove and path.exists():
+        path.unlink()
+        print(f"removed {path}")
+
+
+def load_resume_agent(prefix: Path, uid: int) -> None:
+    """The helper that reopens closed sessions: your user, but a root-owned plist and program."""
+    stop_resume_agent(uid, remove=False)
+    path = write_plist(svc.RESUME_LABEL, svc.resume_plist(prefix, ROOT, uid), svc.LAUNCH_AGENTS)
+    for attempt in range(5):  # a bootout can still be finishing
+        out = launchctl("bootstrap", f"gui/{uid}", str(path))
+        if out.returncode == 0:
+            print(f"loaded {svc.RESUME_LABEL} from {path}")
+            return
+        time.sleep(1)
+    print(f"WARNING: closed sessions will not reopen by themselves: launchctl bootstrap {path} failed: "
+          f"{out.stderr.strip()}")
 
 
 def daemon_report(port: int, agent_uid: int, svc_uid: int, with_tunnel: bool, wait: float = 15.0) -> list:
@@ -595,6 +708,9 @@ def install(args) -> int:
     else:
         print(f"Claude hook command:\n  {hook_command(prefix)}")
     register_codex(args, prefix)
+    register_others(prefix)
+    if DAEMONS and cfg.approval is not None:
+        load_resume_agent(prefix, uid)
     problems = install_services(cfg, prefix, uid, svc_uid, svc_gid, tunnel_inputs)
     if problems:
         print("DAEMON SELF-CHECK FAILED:\n  " + "\n  ".join(problems), file=sys.stderr)
@@ -609,6 +725,9 @@ def uninstall(args) -> int:
     if not (prefix / "manifest.json").is_file():
         raise SystemExit(f"{prefix} is not a prod guard install")
     register_codex(args, prefix, remove=True)
+    register_others(prefix, remove=True)
+    if DAEMONS and "SUDO_UID" in os.environ:
+        stop_resume_agent(int(os.environ["SUDO_UID"]), remove=True)
     if not args.no_managed_settings:
         # Unregister first: a managed entry without the install blocks every call.
         print(remove_managed(Path(args.managed_dir or default_managed_dir())))

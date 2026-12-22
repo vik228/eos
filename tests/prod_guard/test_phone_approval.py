@@ -83,11 +83,12 @@ class GateFlow(FlowCase):
     def test_default_ttl_bounds_the_same_call_replay_window(self):
         approval = {k: v for k, v in CONFIG["approval"].items() if k != "ttl_seconds"}
         self.cfg = parse_config(dict(CONFIG, approval=approval))
-        self.assertEqual(self.cfg.approval.ttl_seconds, 180)
+        self.assertEqual(self.cfg.approval.ttl_seconds, 900)
         first = self.gate()
-        self.assertEqual(first.expires_at, int(self.now) + 180)
+        life = first.expires_at - int(self.now)
+        self.assertEqual(life, 910, "15 minutes plus 10 seconds for the one line")
         self.approve_on_phone()
-        late = self.gate(now=self.now + 180)
+        late = self.gate(now=self.now + life)
         self.assertEqual(late.kind, "deny", "an approval is not usable at or after expiry")
         self.assertIn("expired", late.reason)
 

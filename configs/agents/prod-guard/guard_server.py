@@ -27,15 +27,18 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Optional
 
-from guard_approval import (SERVER_LOG, action_id, canonical_input, challenge_for, find_request, log_event, short_id,
-                            state_dir, store_assertion, stored_sign_count, write_private)
+from guard_approval import (SERVER_LOG, action_id, ask_renewal, canonical_input, challenge_for, find_request, log_event,
+                            lookup_request, someone_waits, state_dir, store_assertion, stored_sign_count, write_private)
 from guard_config import ENGINE_DIR, GuardConfig, config_path, is_installed, load_config, passkey_path
+from guard_page import end_state, page, request_page
 from guard_webauthn import (Passkey, WebAuthnError, b64url_decode, b64url_encode, parse_passkey,
                             verify_assertion, verify_registration)
 
 MAX_BODY = 65536
 REQUEST_RE = re.compile(r"^/r/([0-9a-f]{32})$")
 ASSERT_RE = re.compile(r"^/r/([0-9a-f]{32})/assertion$")
+STATUS_RE = re.compile(r"^/r/([0-9a-f]{32})/status$")
+RENEW_RE = re.compile(r"^/r/([0-9a-f]{32})/renew$")
 REGISTER_TIMEOUT = 600
 ASSERTION_FIELDS = ("credential_id", "client_data_json", "authenticator_data", "signature")
 CSP = ("default-src 'none'; script-src 'self'; connect-src 'self'; style-src 'unsafe-inline'; "
@@ -45,17 +48,70 @@ COMMON_JS = r"""
 const dec = s => Uint8Array.from(atob(s.replace(/-/g, '+').replace(/_/g, '/') + '='.repeat((4 - s.length % 4) % 4)), c => c.charCodeAt(0));
 const enc = b => btoa(String.fromCharCode(...new Uint8Array(b))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
 const box = document.getElementById('ceremony');
-const say = t => { document.getElementById('status').textContent = t; };
-async function post(body) {
-  const res = await fetch(location.pathname + (box.dataset.post || ''), {method: 'POST',
+const $ = id => document.getElementById(id);
+const say = (text, bad) => { $('status').textContent = text; $('status').classList.toggle('bad', !!bad); };
+async function post(path, body) {
+  const res = await fetch(location.pathname + path, {method: 'POST',
     headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body)});
   const out = await res.json();
-  say(out.ok ? out.message : 'Not accepted: ' + out.error);
-  if (out.ok) document.getElementById('go').disabled = true;
+  if (!out.ok) throw new Error(out.error);
+  return out;
 }
 """
 APPROVE_JS = COMMON_JS + r"""
-document.getElementById('go').addEventListener('click', async () => {
+const go = $('go'), again = $('again'), left = $('left');
+const pause = ms => new Promise(r => setTimeout(r, ms));
+const status = async () => {
+  try { return await (await fetch(location.pathname + '/status', {cache: 'no-store'})).json(); } catch (e) { return {}; }
+};
+let busy = false;
+// Say only what really happened: the agent's hook used the approval, or nobody was waiting for it.
+async function follow() {
+  busy = true;
+  $('approved').hidden = false;
+  const notes = {
+    started: 'The session was closed, so your Mac is reopening it to retry the command.',
+    open: 'The agent stopped waiting, so it was left alone. Ask it to retry the identical command.',
+    failed: 'The session could not be reopened. Ask the agent to retry the identical command.'};
+  for (let i = 0; ; i++) {
+    const now = await status();
+    if (now.state === 'used') { $('endtext').textContent = 'The agent is continuing. You can close this page.'; return; }
+    if (now.state && now.state !== 'approved') { location.reload(); return; }
+    if (now.resumed) $('endtext').textContent = notes[now.resumed];
+    else if (i > 9 && now.held === false) $('endtext').textContent = 'No agent is waiting. Ask it to retry the identical command before the time runs out.';
+    await pause(i < 30 ? 1000 : 5000);
+  }
+}
+if (left) {
+  const end = Date.now() + left.dataset.left * 1000;
+  const tick = () => {
+    const s = Math.max(0, Math.ceil((end - Date.now()) / 1000));
+    left.textContent = Math.floor(s / 60) + ':' + String(s % 60).padStart(2, '0');
+    $('pass').classList.toggle('low', s <= 60);
+    if (s === 0 && !busy) { busy = true; setTimeout(() => location.reload(), 1500); }
+  };
+  tick(); setInterval(tick, 500);
+}
+if ($('all')) $('all').addEventListener('click', () => {
+  document.querySelectorAll('.fold').forEach(d => { d.open = true; });
+  $('all').hidden = true;
+});
+if (again) again.addEventListener('click', async () => {
+  again.disabled = true;
+  say('Making a new request...');
+  try {
+    await post('/renew', {});
+    for (let i = 0; i < 15; i++) {
+      const now = await status();
+      if (now.state === 'replaced') { location.replace('/r/' + now.next); return; }
+      await pause(1000);
+    }
+    say('Your Mac did not answer. Check that it is awake, then try again.', true);
+  } catch (e) { say('Not sent: ' + e.message, true); }
+  again.disabled = false;
+});
+if (go) go.addEventListener('click', async () => {
+  go.disabled = true;
   say('Waiting for your passkey...');
   try {
     const cred = await navigator.credentials.get({publicKey: {
@@ -63,10 +119,19 @@ document.getElementById('go').addEventListener('click', async () => {
       allowCredentials: [{type: 'public-key', id: dec(box.dataset.credentialId)}],
       userVerification: 'required'}});
     const r = cred.response;
-    await post({credential_id: enc(cred.rawId), client_data_json: enc(r.clientDataJSON),
-                authenticator_data: enc(r.authenticatorData), signature: enc(r.signature)});
-  } catch (e) { say('Not approved: ' + e.message); }
+    await post('/assertion', {credential_id: enc(cred.rawId), client_data_json: enc(r.clientDataJSON),
+                              authenticator_data: enc(r.authenticatorData), signature: enc(r.signature)});
+  } catch (e) {
+    say(e.name === 'NotAllowedError' ? 'Passkey cancelled. Nothing was approved.' : 'Not approved: ' + e.message, true);
+    go.textContent = 'Try again';
+    go.disabled = false;
+    return;
+  }
+  for (const id of ['why', 'call', 'dock']) $(id).hidden = true;
+  scrollTo(0, 0);
+  follow();
 });
+if (!go && !again) follow();
 """
 REGISTER_JS = COMMON_JS + r"""
 document.getElementById('go').addEventListener('click', async () => {
@@ -78,20 +143,13 @@ document.getElementById('go').addEventListener('click', async () => {
       user: {id: dec(box.dataset.userId), name: 'eos-prod-guard', displayName: 'EOS prod guard'},
       pubKeyCredParams: [{type: 'public-key', alg: -7}],
       authenticatorSelection: {userVerification: 'required', residentKey: 'preferred'}}});
-    await post({credential_id: enc(cred.rawId), client_data_json: enc(cred.response.clientDataJSON),
-                attestation_object: enc(cred.response.attestationObject)});
-  } catch (e) { say('Not registered: ' + e.message); }
+    const out = await post('', {credential_id: enc(cred.rawId), client_data_json: enc(cred.response.clientDataJSON),
+                                attestation_object: enc(cred.response.attestationObject)});
+    say(out.message);
+    $('go').disabled = true;
+  } catch (e) { say('Not registered: ' + e.message, true); }
 });
 """
-
-
-def page(title: str, body: str) -> bytes:
-    return f"""<!doctype html><html><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1"><title>{html.escape(title)}</title>
-<style>body{{font:16px -apple-system,system-ui,sans-serif;margin:1.2em;max-width:46em}}
-pre{{white-space:pre-wrap;word-break:break-all;background:#f2f2f2;padding:.8em;border-radius:6px}}
-button{{font-size:1.1em;padding:.7em 1.4em}}.warn{{color:#a40000}}</style></head>
-<body><h1>{html.escape(title)}</h1>{body}</body></html>""".encode("utf-8")
 
 
 def describe_call(entry: dict) -> str:
@@ -143,8 +201,18 @@ class Handler(BaseHTTPRequestHandler):
     def send_json(self, code: int, data: dict) -> None:
         self.send(code, json.dumps(data).encode("utf-8"), "application/json")
 
-    def send_page(self, code: int, title: str, body: str) -> None:
-        self.send(code, page(title, body), "text/html; charset=utf-8")
+    def send_html(self, code: int, body: bytes) -> None:
+        self.send(code, body, "text/html; charset=utf-8")
+
+    def send_end(self, code: int, title: str, text: str) -> None:
+        self.send_html(code, page(title, end_state("dash", title, text)))
+
+    def send_redirect(self, path: str) -> None:
+        self.send_response(303)
+        self.send_header("Location", path)
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Length", "0")
+        self.end_headers()
 
     # ---- GET -----------------------------------------------------------------
     def do_GET(self):
@@ -160,32 +228,57 @@ class Handler(BaseHTTPRequestHandler):
         match = REQUEST_RE.match(path)
         if match and srv.registration is None:
             return self.approval_page(match.group(1))
-        self.send_page(404, "Not found", "<p>No such page.</p>")
+        match = STATUS_RE.match(path)
+        if match and srv.registration is None:
+            return self.request_status(match.group(1))
+        self.send_end(404, "Not found", "There is no such page.")
 
     def approval_page(self, nonce: str) -> None:
         srv: ApprovalServer = self.server
-        entry = find_request(srv.state, nonce)
+        status, entry = lookup_request(srv.state, nonce)
+        if status == "used":
+            return self.send_end(404, "Already used",
+                                 "This approval worked once. Ask the agent for a new link to run it again.")
         if entry is None or srv.passkey is None:
-            return self.send_page(404, "No pending request", "<p>This request does not exist, expired, or was used.</p>")
-        challenge = signed_challenge(entry)
-        left = max(0, int((entry["expires_at"] - time.time()) // 60))
-        body = f"""<p class="warn">Approve only if you expect this exact call. It runs once.</p>
-<p><b>Tool:</b> {html.escape(entry['tool_name'])}<br><b>Why it needs approval:</b> {html.escape(str(entry.get('reason', '')))}<br>
-<b>Request:</b> {short_id(entry['action_id'])} &middot; expires in about {left} min</p>
-<pre>{html.escape(describe_call(entry))}</pre>
-<div id="ceremony" data-post="/assertion" data-challenge="{b64url_encode(challenge)}"
+            return self.send_end(404, "No such request", "It is too old, or a newer request replaced it. "
+                                 "Open the newest link, or ask the agent to try again.")
+        if status == "replaced":
+            return self.send_redirect(f"/r/{entry['nonce']}")
+        ceremony = f"""<div id="ceremony" data-post="/assertion" data-challenge="{b64url_encode(signed_challenge(entry))}"
  data-rp-id="{html.escape(srv.passkey.rp_id)}" data-credential-id="{b64url_encode(srv.passkey.credential_id)}">
-<button id="go">Approve with passkey</button></div><p id="status"></p>
-<script src="/static/approve.js"></script>"""
-        self.send_page(200, "Approve prod write", body)
+<button id="go">Approve with passkey</button></div>"""
+        self.send_html(410 if status == "expired" else 200, request_page(entry, status, srv.cfg, ceremony))
+
+    def request_status(self, nonce: str) -> None:
+        """What the open page polls after an approval or after "Send again"."""
+        srv: ApprovalServer = self.server
+        status, entry = lookup_request(srv.state, nonce)
+        out = {"state": status}
+        if status == "replaced":
+            out["next"] = entry["nonce"]
+        elif status == "approved":
+            out["held"] = someone_waits(srv.state, entry["action_id"])
+            out["resumed"] = entry.get("resumed") if entry.get("resumed") in ("started", "open", "failed") else ""
+        self.send_json(200, out)
+
+    def renew(self, nonce: str) -> None:
+        """Ask for a new request in place of an expired one. It needs its own passkey approval."""
+        srv: ApprovalServer = self.server
+        status, entry = lookup_request(srv.state, nonce)
+        if status not in ("expired", "replaced"):
+            return self.send_json(409, {"ok": False, "error": f"this request is {status}, not expired"})
+        if status == "expired":
+            ask_renewal(srv.state, nonce)
+            log_event(srv.state, "renewal_asked", log=SERVER_LOG, nonce=nonce, action_id=entry["action_id"])
+        self.send_json(200, {"ok": True, "message": "Asked for a new request."})
 
     def registration_page(self, reg: dict) -> None:
-        body = f"""<p>Create the passkey on the phone you will approve with. Use the phone's own
-passkey store, with Face ID, Touch ID or a PIN.</p>
+        body = f"""<div class="end"><h2>Create your passkey</h2><p>Use the phone you will approve with, and its own
+passkey store with Face ID, Touch ID or a PIN.</p></div><footer><p id="status" role="status"></p>
 <div id="ceremony" data-challenge="{b64url_encode(reg['challenge'])}" data-rp-id="{html.escape(self.server.cfg.approval.rp_id)}"
- data-user-id="{b64url_encode(reg['user_id'])}"><button id="go">Create passkey</button></div><p id="status"></p>
+ data-user-id="{b64url_encode(reg['user_id'])}"><button id="go">Create passkey</button></div></footer>
 <script src="/static/register.js"></script>"""
-        self.send_page(200, "Register approval passkey", body)
+        self.send_html(200, page("Register approval passkey", body))
 
     # ---- POST ----------------------------------------------------------------
     def read_body(self) -> Optional[dict]:
@@ -220,6 +313,9 @@ passkey store, with Face ID, Touch ID or a PIN.</p>
         if match and reg is None:
             data = self.read_body()
             return None if data is None else self.accept_assertion(match.group(1), data)
+        match = RENEW_RE.match(path)
+        if match and reg is None:
+            return None if self.read_body() is None else self.renew(match.group(1))
         self.send_json(404, {"ok": False, "error": "not found"})
 
     def accept_assertion(self, nonce: str, data: dict) -> None:
@@ -235,7 +331,7 @@ passkey store, with Face ID, Touch ID or a PIN.</p>
             log_event(srv.state, "phone_rejected", log=SERVER_LOG, nonce=nonce, why=str(exc))
             return self.send_json(400, {"ok": False, "error": str(exc)})
         store_assertion(srv.state, entry, assertion)
-        self.send_json(200, {"ok": True, "message": "Approved once. Ask the agent to retry the identical command."})
+        self.send_json(200, {"ok": True, "message": "Approved once."})
 
     def register(self, reg: dict, data: dict) -> None:
         srv: ApprovalServer = self.server
