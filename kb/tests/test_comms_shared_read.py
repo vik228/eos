@@ -126,3 +126,11 @@ def test_utf8_content_round_trips(env, root):
     out = shared_profile("work", shared_root=root, environ=env)
     assert out["entries"][0]["pattern"] == "Prefer café notes and 日本語 examples."
     assert "日本語" in out["text"]
+
+
+def test_a_generated_router_in_a_category_is_skipped_without_a_warning(root, env):
+    _write(root, _entry("reasoning_style", "Goal first"))
+    (root / "reasoning_style" / "index.md").write_text(
+        "---\ntitle: Router\ntype: Router\ngenerated: true\n---\n# Router\n", encoding="utf-8")
+    result = shared_profile("work", shared_root=root, environ=env)
+    assert result["warnings"] == [] and "Goal first" in str(result)
