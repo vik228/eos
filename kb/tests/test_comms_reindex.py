@@ -141,3 +141,29 @@ def test_case_kind_for_picks_the_riskiest():
     assert case_kind_for(["explicit", "delegated"]) == "delegated"
     assert case_kind_for(["scope_clarified", "accepted_other_view", "explicit"]) == "accepted_other_view"
     assert case_kind_for(["reversed", "accepted_other_view"]) == "reversed"
+
+
+ROUTER = "---\ntitle: Cases\ntype: Router\ngenerated: true\n---\n# Cases\n\n- [a case](a-case.md)\n"
+
+
+def test_a_generated_router_in_the_cases_directory_is_not_a_case(kb, conn):
+    (kb / "projects/comms/cases/index.md").write_text(ROUTER, encoding="utf-8")
+    report = reindex(conn, kb, now=NOW)
+    assert (report.cases, report.errors) == (2, 0)
+    assert conn.execute("SELECT COUNT(*) FROM reindex_errors").fetchone()[0] == 0
+    assert conn.execute("SELECT COUNT(*) FROM case_index WHERE case_id = 'index'").fetchone()[0] == 0
+
+
+def test_a_malformed_real_case_is_still_reported_beside_a_router(kb, conn):
+    (kb / "projects/comms/cases/index.md").write_text(ROUTER, encoding="utf-8")
+    (kb / "projects/comms/cases/broken.md").write_text("---\ntitle: Broken\ntype: Note\n---\nno case sections\n",
+                                                       encoding="utf-8")
+    report = reindex(conn, kb, now=NOW)
+    assert report.errors == 1
+    assert conn.execute("SELECT path FROM reindex_errors").fetchone()[0] == "projects/comms/cases/broken.md"
+
+
+def test_a_non_generated_file_named_index_is_still_reported(kb, conn):
+    (kb / "projects/comms/cases/index.md").write_text("---\ntitle: X\ntype: Note\n---\nbody\n", encoding="utf-8")
+    report = reindex(conn, kb, now=NOW)
+    assert report.errors == 1

@@ -9,6 +9,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Mapping
 
+from ..indexer import is_generated_file
 from .shared_entry import SharedEntry, allow_list_for, parse_entry, require_allowed
 
 _MAX_ENTRY_BYTES = 64 * 1024
@@ -30,6 +31,8 @@ def _category_entries(root: Path, category: str, warnings: list[str]) -> list[Sh
         slug = path.stem
         if path.is_symlink() or not path.is_file() or not _inside(root, path):
             warnings.append(f"{category}/{slug}: skipped (symlink or outside the shared root)")
+            continue
+        if is_generated_file(path):  # a generated router is not an entry
             continue
         try:
             if path.stat().st_size > _MAX_ENTRY_BYTES:
