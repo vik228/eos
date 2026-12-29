@@ -136,33 +136,28 @@ def plugins_to_disable(config_dir: Path | None) -> list[str]:
 # Known write tools of the investigation servers, denied by name in the run's settings. The check after the
 # run only sees a write after it happened; this stops the known ones before. An unknown write tool is
 # still stopped by the PreToolUse hook (`eos_kb.comms.investigate_hook`), which allows reads only.
-INVESTIGATION_WRITE_TOOLS: dict[str, tuple[str, ...]] = {
-    "sample-logs": ("create_alert_rule", "update_alert_rule", "delete_alert_rule", "set_alert_rule_state",
-              "create_dashboard", "update_dashboard", "delete_dashboard", "suppress_insight",
-              "create_saved_view", "post", "claim", "task", "handoff", "done", "release", "answer"),
-    "sample-gateway": ("sample_upsert_provider", "sample_remove_provider", "sample_remove_provider_client",
-                     "sample_bind_provider_agent", "sample_unbind_provider_agent", "sample_disconnect_provider",
-                     "upsert_catalog", "sample_dry_run"),
-}
 INVESTIGATE_HOOK_MODULE = "eos_kb.comms.investigate_hook"
 
 
-def investigation_guard(servers: Sequence[str]) -> dict[str, object]:
+def investigation_guard(servers: Sequence[str], profile='work') -> dict[str, object]:
     """The `permissions` and `hooks` settings for a run that keeps these investigation servers."""
+    from .investigation_policy import policy
+    entries = policy(profile)[0]['servers']
     names = [normalize_server(s) for s in servers]
-    deny = [f"mcp__{n}__{tool}" for n in names for tool in INVESTIGATION_WRITE_TOOLS.get(n, ())]
+    writes = {normalize_server(s): e['write_tools'] for s, e in entries.items()}
+    deny = [f"mcp__{n}__{tool}" for n in names for tool in writes.get(n, ())]
     matcher = f"mcp__({'|'.join(names)})__.*" if len(names) > 1 else f"mcp__{names[0]}__.*"
     # abspath, not realpath: a venv python is a symlink and its site-packages are found through that path
     # Claude Code blocks a PreToolUse call only on exit 2; any other non-zero exit lets the call continue. The
     # shell turns a failed start (module missing, stale release, interpreter crash) into exit 2.
-    command = f"{shlex.quote(os.path.abspath(sys.executable))} -m {INVESTIGATE_HOOK_MODULE} || exit 2"
+    command = f"{shlex.quote(os.path.abspath(sys.executable))} -m {INVESTIGATE_HOOK_MODULE} {shlex.quote(profile)} || exit 2"
     hook = {"matcher": matcher, "hooks": [{"type": "command", "command": command, "timeout": 15}]}
     return {"permissions": {"deny": deny}, "hooks": {"PreToolUse": [hook]}}
 
 
 def launch_options(agent: str, keep: Sequence[str] | None, cache: Path,
                    *, wait_seconds: int, codex_home: Path | None = None, trim: bool = False,
-                   config_dir: Path | None = None, investigation_servers: Sequence[str] = ()) -> tuple[list[str], dict[str, str]]:
+                   config_dir: Path | None = None, investigation_servers: Sequence[str] = (), profile: str = "work") -> tuple[list[str], dict[str, str]]:
     """Extra command-line arguments and environment for one run of `agent`.
 
     `codex_home` is the CODEX_HOME the run uses (see `remote_agents._codex_home`); without it Codex
@@ -191,7 +186,7 @@ def launch_options(agent: str, keep: Sequence[str] | None, cache: Path,
         if plugins:
             settings["enabledPlugins"] = {name: False for name in plugins}
         if investigation_servers:
-            settings.update(investigation_guard(investigation_servers))
+            settings.update(investigation_guard(investigation_servers, profile))
     if settings:
         args += ["--settings", json.dumps(settings, separators=(",", ":"))]
     if trim:

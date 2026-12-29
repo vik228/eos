@@ -271,8 +271,13 @@ def plan(
     canonical = root.expanduser().resolve()
     entries = inventory(canonical)
     selected_mode = mode or ("work" if "/work/" in canonical.as_posix() else "personal")
-    selected_scope = scope or ("all" if selected_mode == "personal" else "high-value-nova")
+    selected_scope = scope or ("all" if selected_mode == "personal" else "high-value")
     scopes = _scope_config(scopes_path)
+    definitions = scopes.get(selected_mode, {})
+    # Accept existing command lines and installed scope files in either naming scheme.
+    alias = {"high-value-nova": "high-value", "high-value": "high-value-nova"}
+    if selected_scope not in definitions and alias.get(selected_scope) in definitions:
+        selected_scope = alias[selected_scope]
     selected = _selected_paths(entries, scope=selected_scope, mode=selected_mode, scopes=scopes)
     scope_definition = scopes[selected_mode][selected_scope]
     return {

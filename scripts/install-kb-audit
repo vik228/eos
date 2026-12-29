@@ -2,14 +2,26 @@
 set -euo pipefail
 
 ROOT="${EOS_ROOT:-$HOME/personal/eos}"
-template="$ROOT/configs/launchd/com.owner.eos-kb-audit.plist.in"
-destination="$HOME/Library/LaunchAgents/com.owner.eos-kb-audit.plist"
+template="$ROOT/configs/launchd/org.eos.kb-audit.plist.in"
+destination="$HOME/Library/LaunchAgents/org.eos.kb-audit.plist"
+legacy=""
+for candidate in "$HOME"/Library/LaunchAgents/com.*.eos-kb-audit.plist; do
+  if [[ -f "$candidate" ]]; then
+    [[ -z "$legacy" ]] || { echo "multiple legacy audit plists; resolve manually" >&2; exit 1; }
+    legacy="$candidate"
+  fi
+done
+[[ -z "$legacy" ]] || destination="$legacy"
 log_root="${EOS_KB_LOG_ROOT:-$HOME/Library/Logs/eos-kb}"
 runner="$ROOT/scripts/kb-audit-all"
 mkdir -p "$(dirname "$destination")" "$log_root"
 escaped_runner="${runner//&/\\&}"
 escaped_log="${log_root//&/\\&}"
 sed -e "s|__RUNNER__|$escaped_runner|g" -e "s|__LOG_ROOT__|$escaped_log|g" "$template" > "$destination.tmp"
+if [[ "$destination" == "$legacy" ]]; then
+  # Preserve an installed job's label so reinstalling cannot schedule a duplicate.
+  /usr/libexec/PlistBuddy -c "Set :Label $(/usr/libexec/PlistBuddy -c 'Print :Label' "$legacy")" "$destination.tmp"
+fi
 plutil -lint "$destination.tmp" >/dev/null
 mv "$destination.tmp" "$destination"
 if [[ "${EOS_SKIP_LAUNCHCTL:-0}" != "1" ]]; then

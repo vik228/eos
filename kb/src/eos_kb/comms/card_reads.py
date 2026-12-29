@@ -167,23 +167,25 @@ def _id_tokens(what: str) -> list[str]:
     return [t.lstrip("#").lower() for t in _ID_TOKEN.findall(what.replace("#", " ")) if t.strip("-_")]
 
 
-def _call_kinds(call: Any, servers: set[str]) -> tuple[set[str], str]:
+def _call_kinds(call: Any, servers: set[str], profile="work") -> tuple[set[str], str]:
     """(kinds a successful allowed read call can verify, its stringified args); empty set when it counts for none."""
-    from .investigate import GATEWAY_SERVER, sample_CALL_TOOL, check_call, investigation_server, ref_kind
+    from .investigate import check_call, investigation_server
+    from .investigation_policy import policy
 
     if getattr(call, "failed", False):
         return set(), ""
     name = str(getattr(call, "name", "") or "")
     args = getattr(call, "args", None)
     text = json.dumps(args, default=str, sort_keys=True).lower()
-    hit = investigation_server(name)
+    hit = investigation_server(name, profile)
     if hit is not None:
         server, tool = hit
-        if re.sub(r"[^A-Za-z0-9_-]", "_", server) not in servers or check_call(server, tool, args) is not None:
+        if re.sub(r"[^A-Za-z0-9_-]", "_", server) not in servers or check_call(server, tool, args, profile) is not None:
             return set(), ""
-        if server == GATEWAY_SERVER:
-            return ({"any", ref_kind(args.get("ref"))} if tool == sample_CALL_TOOL else {"any"}), text
-        return {"any", "logs"}, text
+        entry = policy(profile)[0]['servers'][server]
+        call = entry['call_tools'].get(tool)
+        kind = call['refs'][args['ref']] if call else entry['kind']
+        return {'any', kind}, text
     command = args.get("command") if isinstance(args, dict) else None
     if name == "Bash" and isinstance(command, str) and _GH_PR_READ.fullmatch(command):
         return {"any", "pr"}, text
@@ -191,16 +193,16 @@ def _call_kinds(call: Any, servers: set[str]) -> tuple[set[str], str]:
 
 
 def unverified_checks(conn: sqlite3.Connection, tool_calls: Sequence[Any], filters: Any,
-                      servers: Sequence[str], window: tuple[str, str]) -> list[tuple[int, list[str]]]:
+                      servers: Sequence[str], window: tuple[str, str], *, profile="work") -> list[tuple[int, list[str]]]:
     """(card id, `what` of each claimed check) for cards created in `window` whose `checks_json` has a `result`
     entry that no successful read call of the right kind backs. Each claimed check consumes one call of its kind
-    (schema change: sample_call with a schema-change ref; cdc: sample_call with a cdc ref; logs: a sample-logs read; pr:
+    (schema and cdc: exact policy refs; logs: a policy log read; pr:
     `gh pr view|checks`; other: any allowed read); an id-like token in `what` must appear in that call's args.
     The text is cut to 60 characters and replaced by `(filtered)` when the never-store terms hit it."""
     from .filter import term_hit
 
     wanted = {re.sub(r"[^A-Za-z0-9_-]", "_", s) for s in servers}
-    calls = [_call_kinds(c, wanted) for c in tool_calls]
+    calls = [_call_kinds(c, wanted, profile) for c in tool_calls]
     claims: list[tuple[int, str, str, list[str]]] = []
     for row in conn.execute("SELECT id, checks_json FROM cards WHERE created_at >= ? AND created_at <= ? "
                             "AND checks_json IS NOT NULL ORDER BY id", window).fetchall():

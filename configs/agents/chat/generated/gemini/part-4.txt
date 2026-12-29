@@ -1,0 +1,2 @@
+EOS chat rules (core, part 4 of 4). eos-core-sha: aaad93fdd113
+- Never add a default, filter, limit, or scope the user did not ask for without their explicit yes.

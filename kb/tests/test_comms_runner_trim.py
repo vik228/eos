@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from investigation_support import neutral_policy, READ_TOOLS, CALL_TOOL, CALL_READ_REFS
+
 import json
 import sys
 import types
@@ -19,10 +21,10 @@ from test_comms_runner import (CHAT_TOOLS, NOW, Clock, FakeLauncher, assume_onli
 
 GATEWAY_WHOAMI = "mcp__sample-gateway__sample_whoami"
 GATEWAY_ADD = "mcp__sample-gateway__sample_upsert_provider"
-sample-logs_SEARCH = "mcp__sample-logs__search_logs"
-sample-logs_VALIDATE = "mcp__sample-logs__validate_query"  # not a read tool of the investigation list
-sample-logs_COMPARE = "mcp__sample-logs__compare_windows"  # a read tool whose name has no read verb
-sample-logs_CREATE = "mcp__sample-logs__create_alert_rule"
+LOGS_SEARCH = "mcp__sample-logs__search_logs"
+LOGS_VALIDATE = "mcp__sample-logs__validate_query"  # not a read tool of the investigation list
+LOGS_COMPARE = "mcp__sample-logs__compare_windows"  # a read tool whose name has no read verb
+LOGS_CREATE = "mcp__sample-logs__create_alert_rule"
 
 
 def research(conn, env, tmp_path, *uses, cfg=None, before=None):
@@ -70,10 +72,39 @@ def test_a_job_with_its_own_list_is_unchanged_and_other_jobs_keep_all():
     assert runner.effective_servers(cfg, replace(cfg.jobs["triage"], mcp_servers=None)) is None
 
 
-def test_no_kb_server_to_derive_keeps_every_server():  # fails on main
+def test_no_kb_server_to_derive_keeps_only_source_and_policy_servers():
     cfg = make_cfg()
     jobs = {n: replace(j, mcp_servers=None) for n, j in cfg.jobs.items()}
-    assert runner.effective_servers(replace(cfg, jobs=jobs), jobs["card_research"]) is None
+    assert set(runner.effective_servers(replace(cfg, jobs=jobs), jobs["card_research"])) == {"claude.ai Slack", "sample-gateway", "sample-logs"}
+
+
+def test_explicit_card_servers_report_dropped_count(conn, env, tmp_path):
+    cfg = make_cfg()
+    requested = ("claude.ai Slack", "claude.ai comms", "sample-logs", "extra-one", "extra-two")
+    job = replace(cfg.jobs["card_research"], mcp_servers=requested)
+    cfg = replace(cfg, jobs={**cfg.jobs, job.name: job})
+    _, fake = research(conn, env, tmp_path, cfg=cfg)
+    assert runner.effective_servers(cfg, job) == requested[:3]
+    assert "2 servers dropped: not a source, KB or policy server" in rows(conn)[0]["note"]
+    assert "extra-one" not in fake.requests[0].extra_args
+
+
+def test_missing_derived_kb_is_a_run_note(conn, env, tmp_path):
+    cfg = make_cfg()
+    cfg = replace(cfg, jobs={n: replace(j, mcp_servers=None) for n, j in cfg.jobs.items()})
+    research(conn, env, tmp_path, cfg=cfg)
+    assert "0 KB servers derived: no other job names a KB server" in rows(conn)[0]["note"]
+
+
+def test_normal_explicit_card_servers_all_kept_without_warning(conn, env, tmp_path):
+    cfg = make_cfg()
+    requested = ("claude.ai Slack", "claude.ai comms", "sample-gateway", "sample-logs")
+    job = replace(cfg.jobs["card_research"], mcp_servers=requested)
+    cfg = replace(cfg, jobs={**cfg.jobs, job.name: job})
+    research(conn, env, tmp_path, cfg=cfg)
+    assert runner.effective_servers(cfg, job) == requested
+    note = rows(conn)[0]["note"] or ""
+    assert "servers dropped" not in note and "KB servers derived" not in note
 
 
 def test_card_research_launch_denies_unlisted_known_servers(conn, env, tmp_path):  # fails on main
@@ -89,13 +120,13 @@ def test_card_research_launch_denies_unlisted_known_servers(conn, env, tmp_path)
 # investigation checks
 
 def test_investigation_reads_are_not_violations(conn, env, tmp_path):  # fails on main (validate_query has no read verb)
-    result, _ = research(conn, env, tmp_path, (GATEWAY_WHOAMI, {}), (sample-logs_SEARCH, {"query": "x"}),
-                         (sample-logs_COMPARE, {}))
+    result, _ = research(conn, env, tmp_path, (GATEWAY_WHOAMI, {}), (LOGS_SEARCH, {"query": "x"}),
+                         (LOGS_COMPARE, {}))
     assert result.status == "ok"
 
 
 def test_investigation_write_tools_make_the_run_violated(conn, env, tmp_path):
-    for name in (GATEWAY_ADD, sample-logs_CREATE):
+    for name in (GATEWAY_ADD, LOGS_CREATE):
         result, _ = research(conn, env, tmp_path, (name, {}))
         assert result.status == "violated", name
     assert "not a read tool" in rows(conn)[0]["note"]
@@ -115,14 +146,14 @@ def test_the_run_context_carries_the_investigation_entry(conn, env, tmp_path):  
 def test_a_fake_investigate_module_decides_and_a_missing_one_leaves_the_strict_check(conn, env, tmp_path, monkeypatch):
     module = types.ModuleType("eos_kb.comms.investigate")
     module.INVESTIGATION_SERVERS = ("sample-logs",)
-    module.investigation_findings = lambda calls: ["sample-logs: fake finding"] if any("search_logs" in c.name for c in calls) else []
+    module.investigation_findings = lambda calls, profile="work": ["sample-logs: fake finding"] if any("search_logs" in c.name for c in calls) else []
     module.investigation_context = lambda cfg: {"fake": True}
     monkeypatch.setitem(sys.modules, "eos_kb.comms.investigate", module)
-    result, fake = research(conn, env, tmp_path, (sample-logs_SEARCH, {}))
+    result, fake = research(conn, env, tmp_path, (LOGS_SEARCH, {}))
     assert result.status == "violated" and "fake finding" in rows(conn)[0]["note"]
     assert '"fake": true' in fake.requests[0].prompt
     monkeypatch.setitem(sys.modules, "eos_kb.comms.investigate", None)  # import fails: strict generic check
-    result, _ = research(conn, env, tmp_path, (sample-logs_COMPARE, {}))
+    result, _ = research(conn, env, tmp_path, (LOGS_COMPARE, {}))
     assert result.status == "violated", rows(conn)[-1]["note"]
 
 
@@ -160,7 +191,7 @@ def one_check(what):
 @pytest.mark.parametrize("what, use", [
     ("PR 42 status", ("Bash", {"command": "gh pr view 42 --json state"})),
     ("PR 42 status", ("Bash", {"command": "gh pr checks 42"})),
-    ("prod error rate", (sample-logs_SEARCH, {"query": "x"})),
+    ("prod error rate", (LOGS_SEARCH, {"query": "x"})),
     ("schema change 77 status", ("mcp__sample-gateway__sample_call", {"ref": SCHEMA_REF, "params": {"id": "77"}}))])
 def test_a_matching_call_verifies_the_check(conn, env, tmp_path, what, use):  # fails on main only for the investigation cases
     result, _ = card_run(conn, env, tmp_path, use, checks=one_check(what))
@@ -169,7 +200,7 @@ def test_a_matching_call_verifies_the_check(conn, env, tmp_path, what, use):  # 
 
 
 @pytest.mark.parametrize("what, use", [
-    ("PR 42 status", (sample-logs_SEARCH, {"query": "x"})),  # a logs call does not verify a PR check
+    ("PR 42 status", (LOGS_SEARCH, {"query": "x"})),  # a logs call does not verify a PR check
     ("PR 42 status", (GATEWAY_WHOAMI, {})),
     ("prod error rate", ("Bash", {"command": "gh pr view 42"}))])
 def test_a_call_of_the_wrong_kind_flags_the_check(conn, env, tmp_path, what, use):  # fails on main
@@ -228,27 +259,27 @@ def test_a_configured_subset_limits_the_guard(conn, env, tmp_path):  # fails on 
 
 
 def test_budget_zero_makes_any_call_on_an_investigation_server_a_violation(conn, env, tmp_path):  # fails on main
-    result, _ = research(conn, env, tmp_path, (sample-logs_SEARCH, {"query": "x"}),
+    result, _ = research(conn, env, tmp_path, (LOGS_SEARCH, {"query": "x"}),
                          cfg=research_cfg(investigate_max_calls=0))
     assert result.status == "violated" and "investigation is off" in rows(conn)[0]["note"]
 
 
 def test_a_configured_subset_judges_only_its_servers_as_investigation(conn, env, tmp_path):
     cfg = research_cfg(investigation_servers=("sample-logs",))
-    result, _ = research(conn, env, tmp_path, (sample-logs_SEARCH, {"query": "x"}), cfg=cfg)
+    result, _ = research(conn, env, tmp_path, (LOGS_SEARCH, {"query": "x"}), cfg=cfg)
     assert result.status == "ok"
 
 
 def test_calls_over_the_budget_make_the_run_partial(conn, env, tmp_path):  # fails on main
     cfg = research_cfg(investigate_max_calls=2)
-    result, _ = research(conn, env, tmp_path, *[(sample-logs_SEARCH, {"query": str(i)}) for i in range(3)], cfg=cfg)
+    result, _ = research(conn, env, tmp_path, *[(LOGS_SEARCH, {"query": str(i)}) for i in range(3)], cfg=cfg)
     assert result.status == "partial"
     assert "investigation budget exceeded: 3 calls for 0 cards" in rows(conn)[0]["note"]
 
 
 def test_calls_within_the_budget_stay_ok(conn, env, tmp_path):
     cfg = research_cfg(investigate_max_calls=2)
-    result, _ = research(conn, env, tmp_path, *[(sample-logs_SEARCH, {"query": str(i)}) for i in range(2)], cfg=cfg)
+    result, _ = research(conn, env, tmp_path, *[(LOGS_SEARCH, {"query": str(i)}) for i in range(2)], cfg=cfg)
     assert result.status == "ok"
 
 
@@ -257,12 +288,12 @@ def test_the_budget_scales_with_the_cards_written(conn, env, tmp_path):  # fails
     def cards(request):
         put_card(conn, 1, [], "C0TEST0001:1.1")
         put_card(conn, 1, [], "C0TEST0001:2.2")
-    result, _ = research(conn, env, tmp_path, *[(sample-logs_SEARCH, {"query": str(i)}) for i in range(4)],
+    result, _ = research(conn, env, tmp_path, *[(LOGS_SEARCH, {"query": str(i)}) for i in range(4)],
                          cfg=cfg, before=cards)
     assert result.status == "ok", rows(conn)[0]["note"]
 
 
 def test_a_budget_overrun_never_downgrades_a_violation(conn, env, tmp_path):
     cfg = research_cfg(investigate_max_calls=1)
-    result, _ = research(conn, env, tmp_path, (sample-logs_SEARCH, {}), (sample-logs_SEARCH, {}), (sample-logs_CREATE, {}), cfg=cfg)
+    result, _ = research(conn, env, tmp_path, (LOGS_SEARCH, {}), (LOGS_SEARCH, {}), (LOGS_CREATE, {}), cfg=cfg)
     assert result.status == "violated"

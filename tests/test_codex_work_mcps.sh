@@ -21,7 +21,7 @@ cat >"$source_json" <<'JSON'
         "--from",
         "postgres-mcp",
         "postgres-mcp",
-        "postgresql://sample:sample@127.0.0.1:5432/sample_agent",
+        "postgresql://example:example@127.0.0.1:5432/example_agent",
         "--access-mode",
         "unrestricted"
       ]
@@ -54,7 +54,7 @@ grep -q '# BEGIN EOS WORK MCP SERVERS' "$codex_config"
 grep -q '# END EOS WORK MCP SERVERS' "$codex_config"
 grep -q '\[mcp_servers."postgres-local"\]' "$codex_config"
 grep -q 'command = "uv"' "$codex_config"
-grep -q 'args = \["tool", "run", "--python", "3.12", "--from", "postgres-mcp", "postgres-mcp", "postgresql://sample:sample@127.0.0.1:5432/sample_agent", "--access-mode", "unrestricted"\]' "$codex_config"
+grep -q 'args = \["tool", "run", "--python", "3.12", "--from", "postgres-mcp", "postgres-mcp", "postgresql://example:example@127.0.0.1:5432/example_agent", "--access-mode", "unrestricted"\]' "$codex_config"
 grep -q '\[mcp_servers."VisionAgent"\]' "$codex_config"
 grep -q '\[mcp_servers."VisionAgent".env\]' "$codex_config"
 grep -q '"OUTPUT_DIRECTORY" = "./output"' "$codex_config"

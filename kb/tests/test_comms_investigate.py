@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from investigation_support import neutral_policy, READ_TOOLS, CALL_TOOL, CALL_READ_REFS
+
 from types import SimpleNamespace
 
 import pytest
@@ -19,8 +21,8 @@ def tc(name, args=None, failed=False):
     return SimpleNamespace(name=name, args=args or {}, failed=failed)
 
 
-@pytest.mark.parametrize("server,tool", [(s, t) for s, ts in inv.READ_TOOLS.items() for t in ts
-                                         if t != inv.sample_CALL_TOOL])
+@pytest.mark.parametrize("server,tool", [(s, t) for s, ts in READ_TOOLS.items() for t in ts
+                                         if t != CALL_TOOL])
 def test_every_read_tool_passes(server, tool):
     assert inv.investigation_findings([tc(f"mcp__{server}__{tool}")]) == []
     assert inv.investigation_findings([tc(f"mcp__{server.replace('-', '_')}__{tool}")]) == []
@@ -45,7 +47,7 @@ def test_other_servers_are_ignored():
     assert inv.investigation_findings([tc("mcp__slack__slack_send_message"), tc("Bash"), tc("mcp__x__")]) == []
 
 
-@pytest.mark.parametrize("ref", [*inv.sample_CALL_READ_REFS, "@sample_data.schema_change.get",
+@pytest.mark.parametrize("ref", [*CALL_READ_REFS, "@sample_data.schema_change.get",
                                  "@sample_data.pipeline_admin.cdc-source-status"])
 def test_sample_call_read_refs_pass(ref):
     assert inv.investigation_findings([tc("mcp__sample-gateway__sample_call", {"ref": ref, "params": {"id": "1"}})]) == []
@@ -58,7 +60,7 @@ CDC_TOOL_REFS = [f"@sample_data.tool.sample_cdc_{n}" for n in (
 
 @pytest.mark.parametrize("ref", CDC_TOOL_REFS)
 def test_cdc_tool_read_refs_are_allowed_and_classified_cdc(ref):
-    assert inv.ref_kind(ref) == "cdc" and ref in inv.sample_CALL_READ_REFS
+    assert inv.ref_kind(ref) == "cdc" and ref in CALL_READ_REFS
     assert inv.investigation_findings([tc("mcp__sample-gateway__sample_call", {"ref": ref, "params": {}})]) == []
 
 
@@ -105,7 +107,7 @@ def test_configparse(parse):
     assert ok.investigate_max_calls == 0 and ok.investigation_servers == ("sample-logs",)
     assert parse({"investigate_max_calls": 20}).card.investigate_max_calls == 20
     for bad in ({"investigate_max_calls": 21}, {"investigate_max_calls": -1}, {"investigate_max_calls": True},
-                {"investigation_servers": ["slack"]}, {"investigation_servers": "sample-logs"},
+                {"investigation_servers": "sample-logs"},
                 {"investigation_servers": ["sample-logs", "sample-logs"]}):
         with pytest.raises(CommsConfigError):
             parse(bad)
@@ -115,7 +117,7 @@ def test_investigation_context(parse):
     cfg = parse({})
     ctx = inv.investigation_context(cfg)
     assert ctx["budget_calls_per_card"] == 4 and set(ctx["servers"]) == {"sample-gateway", "sample-logs"}
-    assert "@sample_data.pipeline_admin.cdc-source-status" in ctx["servers"]["sample-gateway"]["sample_call_refs"]
+    assert "@sample_data.pipeline_admin.cdc-source-status" in ctx["servers"]["sample-gateway"]["call_tools"]["sample_call"]["refs"]
     assert "search_logs" in ctx["servers"]["sample-logs"]["tools"] and set(ctx["ask_types"]) >= {"schema_change", "pr"}
     off = inv.investigation_context(parse({"investigate_max_calls": 0}))
     assert off["budget_calls_per_card"] == 0 and off["servers"] == {}

@@ -102,7 +102,7 @@ def _bundle(tmp_path: Path) -> tuple[Path, list[dict[str, object]]]:
         body="The scheduler dispatch contract uses the async mode as its default.",
         resource="kb:bench/alpha-14",
         tags=["scheduler", "dispatch"],
-        eos={"project": "sample", "claims": [{"id": "scheduler.mode", "value": "async"}]},
+        eos={"project": "example", "claims": [{"id": "scheduler.mode", "value": "async"}]},
     )
     _write(
         root,
@@ -111,7 +111,7 @@ def _bundle(tmp_path: Path) -> tuple[Path, list[dict[str, object]]]:
         body="The legacy scheduler dispatch used a synchronous mode.",
         resource="kb:bench/alpha-14-conflict",
         tags=["legacy"],
-        eos={"project": "sample", "claims": [{"id": "scheduler.mode", "value": "sync"}]},
+        eos={"project": "example", "claims": [{"id": "scheduler.mode", "value": "sync"}]},
     )
     _write(
         root,

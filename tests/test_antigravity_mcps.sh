@@ -22,7 +22,7 @@ cat >"$source_json" <<'JSON'
         "--from",
         "postgres-mcp",
         "postgres-mcp",
-        "postgresql://sample:sample@127.0.0.1:5432/sample_agent",
+        "postgresql://example:example@127.0.0.1:5432/example_agent",
         "--access-mode",
         "unrestricted"
       ]

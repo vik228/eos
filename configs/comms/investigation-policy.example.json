@@ -1,0 +1,52 @@
+{
+  "work": {
+    "servers": {
+      "sample-gateway": {
+        "tools": [
+          "sample_search_resources",
+          "sample_describe_resource",
+          "sample_call"
+        ],
+        "write_tools": [
+          "sample_upsert_provider",
+          "sample_remove_provider",
+          "sample_remove_provider_client"
+        ],
+        "kind": "any",
+        "call_tools": {
+          "sample_call": {
+            "arg_keys": [
+              "params",
+              "ref"
+            ],
+            "refs": {
+              "@sample_data.schema_change.list": "schema",
+              "@sample_data.schema_change.get": "schema",
+              "@sample_data.tool.sample_cdc_get_source_status": "cdc"
+            }
+          }
+        }
+      },
+      "sample-logs": {
+        "tools": [
+          "search_logs",
+          "get_alerts_overview",
+          "list_alerts"
+        ],
+        "write_tools": [
+          "create_alert_rule",
+          "update_alert_rule",
+          "delete_alert_rule"
+        ],
+        "kind": "logs",
+        "call_tools": {}
+      }
+    },
+    "ask_types": {
+      "schema_change": "sample-gateway sample_call: @sample_data.schema_change.get or .list (status, ops summary, failure reason)",
+      "prod_issue": "sample-logs: get_alerts_overview, then search_logs in a narrow window",
+      "connection": "sample-gateway sample_call: a cdc read ref such as @sample_data.tool.sample_cdc_get_source_status",
+      "pr": "gh pr view and gh pr checks (read-only, as in Live state check)"
+    }
+  }
+}

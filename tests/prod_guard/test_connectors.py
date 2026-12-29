@@ -10,7 +10,7 @@ import guard_connectors as conn
 
 APPROVAL_ID = "fd471f00-d7ea-45ef-b17b-638e1cb9ebbf"
 KB_ID = "67d61944-c318-43d4-a198-86720d060351"
-HOME = "/Users/me"
+HOME = "/Users/you"
 CREDS = f"{HOME}/.cloudflared/{APPROVAL_ID}.json"
 FILES = {
     f"{HOME}/.cloudflared/config.yml": f"tunnel: {KB_ID}\ncredentials-file: {HOME}/.cloudflared/{KB_ID}.json\n",

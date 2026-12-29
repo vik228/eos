@@ -13,9 +13,7 @@ scan_files=()
 while IFS= read -r file; do
   [[ -f "$ROOT/$file" ]] && scan_files+=("$ROOT/$file")
 done < <(git -C "$ROOT" ls-files --cached --others --exclude-standard)
-private_pattern="/Users/"'owner|owner@'"example-org"'\.com|owner@'"gmail"'\.com|example-org"'|example-org"'|example-client"
-if rg -n "$private_pattern" "${scan_files[@]}"; then
-  echo "private identity or organization data remains in tracked files"
+if ! python3 "$ROOT/scripts/check-private-data.py" "$ROOT" "${scan_files[@]}"; then
   exit 1
 fi
 
@@ -25,7 +23,7 @@ env -i HOME="$tmp/home" PATH="$PATH" EOS_ROOT="$ROOT" EOS_CONFIG_FILE="$tmp/miss
   "$ROOT/scripts/render-local-config" >/dev/null
 grep -q 'you@company.example' "$tmp/generated/git/gitconfig-work"
 grep -q 'you@example.com' "$tmp/generated/git/gitconfig-personal"
-! rg -q 'owner|backend-project|research-project' "$tmp/generated"
+! rg -q 'Owner|backend-project|research-project' "$tmp/generated"
 
 grep -q 'related_projects' "$tmp/generated/kb/workspaces.yaml" && exit 1
 

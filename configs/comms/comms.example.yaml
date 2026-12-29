@@ -48,7 +48,7 @@ card:                              # optional; the card job reads whole threads,
   # read_max_messages: 200         # messages read per thread
   # refresh_max_per_run: 5         # stale open cards (old format, or thread moved on) rewritten per run, 0-50 (optional)
   # investigate_max_calls: 4       # read-only investigation calls per card, 0-20 (0 = no investigation)
-  # investigation_servers: ["sample-gateway", "sample-logs"]  # known investigation servers the card job may use
+  # investigation_servers: ["sample-gateway", "sample-logs"]  # subset of the installed policy
 
 lanes:
   urgent_judge: agent

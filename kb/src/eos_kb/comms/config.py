@@ -13,7 +13,7 @@ from eos_kb.paths import eos_root
 from eos_kb.remote_agents import ALLOWED_AGENTS_BY_PROFILE
 
 from .errors import CommsConfigError
-from .investigate import INVESTIGATION_SERVERS
+from .investigation_policy import policy
 
 KNOWN_JOBS = ("sync", "light_check", "triage", "card_research", "batch_notify", "case_extract",
               "watch_refresh", "sitting_prep", "text_expiry", "store_check", "usage_snapshot", "usage_report")
@@ -161,7 +161,7 @@ class CardConfig:
     read_max_messages: int = 200  # messages read per thread
     refresh_max_per_run: int = 5  # stale open cards a card run rewrites (0 = none)
     investigate_max_calls: int = 4  # read-only investigation calls per card (0 = no investigation)
-    investigation_servers: tuple[str, ...] = INVESTIGATION_SERVERS  # MCP servers the investigation may use
+    investigation_servers: tuple[str, ...] = field(default_factory=lambda: tuple(policy()[0]['servers']))
 
 
 @dataclass(frozen=True)
@@ -532,10 +532,6 @@ def _check_caps(harness: HarnessConfig, jobs: dict[str, JobConfig]) -> None:
 
 def _investigation_servers(value: object) -> tuple[str, ...]:
     items = _string_list(value, "card.investigation_servers")
-    for i, item in enumerate(items):
-        if item not in INVESTIGATION_SERVERS:
-            raise _fail(f"card.investigation_servers[{i}]",
-                        f"must be one of: {', '.join(INVESTIGATION_SERVERS)}")
     if len(set(items)) != len(items):
         raise _fail("card.investigation_servers", "has a duplicate server")
     return items
@@ -583,7 +579,7 @@ def parse_config(data: object, *, profile: str | None = None) -> CommsConfig:
             _bounded_int(card.get("read_max_messages", 200), "card.read_max_messages", 1, 1000),
             _bounded_int(card.get("refresh_max_per_run", 5), "card.refresh_max_per_run", 0, 50),
             _bounded_int(card.get("investigate_max_calls", 4), "card.investigate_max_calls", 0, 20),
-            _investigation_servers(card.get("investigation_servers", list(INVESTIGATION_SERVERS)))),
+            _investigation_servers(card.get("investigation_servers", list(policy(name)[0]['servers'])))),
     )
 
 

@@ -22,7 +22,7 @@ The work is one program with four sequential, independently verifiable phases:
 4. Dry-run migration, explicit manifest approval, rollout, and adherence tests.
 
 Do not apply a migration to either live KB until `kb migrate plan` has produced
-an unchanged manifest hash and owner has explicitly approved that manifest.
+an unchanged manifest hash and Owner has explicitly approved that manifest.
 Implementation and fixture migrations do not require this live-data gate.
 
 Every public `kb` command has four checked-in golden CLI cases: success,
@@ -654,7 +654,7 @@ Manifest entries must include source path/hash, target path, inferred type,
 planned metadata, permissions, and action. Inference may use path and title only
 and must not synthesize descriptions or claims.
 
-Define ordered work scopes by path glob. `high-value-nova` contains the work root
+Define ordered work scopes by path glob. `high-value-example` contains the work root
 routers, `areas/coding-guidelines.md`, `areas/owner-agent-profile.md`, `patterns/**`,
 and non-log/non-archive `projects/backend-project/**`. `remaining` is the explicit
 set difference between the complete inventory and every prior scope. Personal
@@ -853,7 +853,7 @@ personal exact routes, and verify legacy `00-index.md` compatibility. Roll back
 immediately on any structural or content mismatch.
 
 ```bash
-kb migrate apply --kb ~/personal/knowledge --manifest /tmp/personal-kb-migration.json --manifest-hash "$PERSONAL_HASH" --approved-by owner --approval-session "$PERSONAL_APPROVAL_SESSION" --receipt-out /tmp/personal-kb-migration.receipt.json
+kb migrate apply --kb ~/personal/knowledge --manifest /tmp/personal-kb-migration.json --manifest-hash "$PERSONAL_HASH" --approved-by Owner --approval-session "$PERSONAL_APPROVAL_SESSION" --receipt-out /tmp/personal-kb-migration.receipt.json
 kb validate --strict --kb ~/personal/knowledge
 ```
 
@@ -868,26 +868,26 @@ kb migrate rollback --kb ~/personal/knowledge --manifest /tmp/personal-kb-migrat
 Run after personal validation:
 
 ```bash
-kb migrate plan --kb ~/work/knowledge --scope high-value-nova --output /tmp/work-kb-sample-migration.json
-sample_HASH="$(kb migrate verify-plan /tmp/work-kb-sample-migration.json --print-hash)"
+kb migrate plan --kb ~/work/knowledge --scope high-value-example --output /tmp/work-kb-example-migration.json
+DEMO_HASH="$(kb migrate verify-plan /tmp/work-kb-example-migration.json --print-hash)"
 ```
 
 Stop and obtain explicit approval for this exact manifest hash.
 
 - [ ] **Step 5: Apply and validate the high-value work project batch**
 
-Apply only the approved `high-value-nova` manifest, then strict-validate,
+Apply only the approved `high-value-example` manifest, then strict-validate,
 re-index, and audit the work KB. This establishes the baseline for the next plan.
 
 ```bash
-kb migrate apply --kb ~/work/knowledge --manifest /tmp/work-kb-sample-migration.json --manifest-hash "$sample_HASH" --approved-by owner --approval-session "$sample_APPROVAL_SESSION" --receipt-out /tmp/work-kb-sample-migration.receipt.json
+kb migrate apply --kb ~/work/knowledge --manifest /tmp/work-kb-example-migration.json --manifest-hash "$DEMO_HASH" --approved-by Owner --approval-session "$DEMO_APPROVAL_SESSION" --receipt-out /tmp/work-kb-example-migration.receipt.json
 kb validate --strict --kb ~/work/knowledge
 ```
 
 On interruption or validation failure:
 
 ```bash
-kb migrate rollback --kb ~/work/knowledge --manifest /tmp/work-kb-sample-migration.json --manifest-hash "$sample_HASH" --receipt /tmp/work-kb-sample-migration.receipt.json
+kb migrate rollback --kb ~/work/knowledge --manifest /tmp/work-kb-example-migration.json --manifest-hash "$DEMO_HASH" --receipt /tmp/work-kb-example-migration.receipt.json
 ```
 
 - [ ] **Step 6: Plan and approve the remaining work batch from the new baseline**
@@ -908,7 +908,7 @@ audit. Do not delete or split legacy content without a separately approved
 proposal.
 
 ```bash
-kb migrate apply --kb ~/work/knowledge --manifest /tmp/work-kb-remaining-migration.json --manifest-hash "$REMAINING_HASH" --approved-by owner --approval-session "$REMAINING_APPROVAL_SESSION" --receipt-out /tmp/work-kb-remaining-migration.receipt.json
+kb migrate apply --kb ~/work/knowledge --manifest /tmp/work-kb-remaining-migration.json --manifest-hash "$REMAINING_HASH" --approved-by Owner --approval-session "$REMAINING_APPROVAL_SESSION" --receipt-out /tmp/work-kb-remaining-migration.receipt.json
 kb validate --strict --kb ~/work/knowledge
 ```
 

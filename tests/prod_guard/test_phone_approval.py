@@ -288,7 +288,7 @@ class Notifier(unittest.TestCase):
         self.assertEqual(json.loads(seen[1].data)["text"][:17], "Prod write guard:")
 
     def test_bad_approval_settings_fail_closed(self):
-        for approval in ({"rp_id": "1.2.3.4", "origin": "https://1.2.3.4"},
+        for approval in ({"rp_id": "192.0.2.4", "origin": "https://192.0.2.4"},
                          {"rp_id": "a.test", "origin": "http://a.test"},
                          {"rp_id": "a.test", "origin": "https://evil.test"},
                          {"rp_id": "a.test", "origin": "https://a.test/path"},

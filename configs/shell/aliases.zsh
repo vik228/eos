@@ -10,6 +10,6 @@ alias gpl='git pull'
 alias v='nvim'
 alias c='clear'
 
-alias example_staging='ssh -i ~/.keys/example-staging.pem ubuntu@server.example'
-alias example_prod='ssh -i ~/.keys/server-key.pem ubuntu@server.example'
-alias example_sip_prod='ssh -i ~/.keys/server-key.pem ubuntu@server.example'
+
+# Optional machine-owned aliases, kept outside version control.
+[[ ! -f "${EOS_ROOT}/configs/shell/aliases.local.zsh" ]] || source "${EOS_ROOT}/configs/shell/aliases.local.zsh"

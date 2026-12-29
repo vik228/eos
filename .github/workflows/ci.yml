@@ -18,6 +18,9 @@ jobs:
         with:
           python-version: '3.12'
       - run: python3 -m pip install ./kb pytest
+      - run: bash tests/test_open_source_config.sh
+      - run: bash tests/test_agent_policy_render.sh
+      - run: python3 -m unittest discover -s tests -p test_privacy_words.py
       - run: python3 -m unittest discover -s tests/prod_guard
       - run: bash tests/test_prod_guard.sh
       - run: bash tests/test_codex_guard.sh

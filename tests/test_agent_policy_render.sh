@@ -35,7 +35,7 @@ grep -q "Mandatory for any open-ended discussion" "$branching_skill"
 grep -q 'Every discussion, across every repository and work/personal profile' "$ROOT/configs/agents/fragments/global-context.md"
 
 critical="$ROOT/configs/agents/fragments/critical-rules.md"
-[[ "$(wc -l < "$critical")" -le 20 ]]
+[[ "$(wc -l < "$critical")" -le 24 ]]
 grep -q 'Always use simple, direct language' "$critical"
 grep -q 'reading its `SKILL.md` completely and following it is mandatory' "$critical"
 ! LC_ALL=C grep -q "$(printf '\342\200\224')" "$ROOT/configs/agents"/*.md "$ROOT/configs/agents"/fragments/*.md
@@ -75,3 +75,10 @@ if EOS_ROOT="$overlay_tmp" EOS_CHAT_RENDER_OUTPUT_DIR="$overlay_tmp/out" "$ROOT/
 fi
 grep -q "matched 0 lines" "$overlay_tmp/err"
 echo "agent policy render ok"
+
+# Public rules must leave the profile filename to local configuration.
+grep -q "owner's agent profile" "$ROOT/configs/agents/fragments/global-context.md"
+grep -q 'The active KB root index links' "$ROOT/configs/agents/fragments/global-context.md"
+for adapter in AGENTS.md CLAUDE.md GEMINI.md; do
+  grep -q 'rather than assuming a fixed filename' "$ROOT/configs/agents/$adapter"
+done

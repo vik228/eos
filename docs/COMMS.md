@@ -195,13 +195,11 @@ write tool (`comms_thread_upsert`, `comms_triage_put`, `comms_card_put`,
 - Migration 9 adds `cards.checks_json`. `comms_card_put` takes an optional `checks` list (at most 6) of
   `{what, result}` or `{what, not_checked}`, one line each, filtered like the other card fields. The body gets
   `Checked: <what> - <result>` or `Not checked: <what> (<reason>)` lines when absent.
-- Investigation (`comms/investigate.py`): the card job may do read-only checks per ask type (schema change set
-  and CDC through `sample-gateway` `sample_call` read refs, prod issues through `sample-logs` read tools, PRs through
-  `gh`). Config `card.investigate_max_calls` (default 4, 0-20, 0 = off) and `card.investigation_servers`
-  (default `["sample-gateway", "sample-logs"]`; only known servers). The allow-lists are code constants. The run context
-  key `investigation` holds `budget_calls_per_card`, `servers` and `ask_types`.
-  `investigation_findings(tool_calls)` returns one note per call on an investigation server to a tool that is not
-  a read tool, or a `sample_call` whose ref (final segment) is not a read ref. Notes name tools and refs only.
+- Investigation (`comms/investigate.py`) uses the root-owned policy in `/etc/eos/investigation-policy.json`.
+  Config `card.investigate_max_calls` controls the budget; `card.investigation_servers` selects policy servers.
+  Missing or invalid policy disables investigation and records a one-line run note.
+  The run context lists exact read tools, call refs, argument keys and ask-type check text.
+  Unlisted tools, extra call arguments and refs that do not match exactly are denied.
   An unreachable server is recorded as a `not_checked` entry, never retried elsewhere.
 - After a `card_research` run, `card_reads.unread_card_reads(conn, run_id,
   tool_calls)` compares each card's `reads` with the run's successful
@@ -263,13 +261,19 @@ write tool (`comms_thread_upsert`, `comms_triage_put`, `comms_card_put`,
 
 ### Investigation access
 
-The card job checks state through read-only tools only: `sample-gateway` (schema
-change sets, CDC and connection status through allow-listed `sample_call` refs),
-`sample-logs` (logs and alerts) and read-only `gh`. When a server is not reachable in
+The card job checks state through policy-listed read tools and read-only `gh`. When a server is not reachable in
 the job's environment, the card says "Not checked: <what> (<server> not
 reachable)". A call to a write tool or a write ref on these servers makes the run
 `violated`. A card that claims a check with no matching successful call in the run
 is flagged "Not verified".
+
+Policy format: `configs/comms/investigation-policy.example.json`; top-level keys are profiles.
+The owner installs the private file (use group `root` on Linux):
+```sh
+sudo install -d -o root -g wheel -m 755 /etc/eos
+sudo install -o root -g wheel -m 644 <private-file> /etc/eos/investigation-policy.json
+```
+Remove the installed file to uninstall. File and parents must be root-owned, without group/other writes or symlinks; macOS `/etc` uses its real parent path.
 
 ### Backfill
 
