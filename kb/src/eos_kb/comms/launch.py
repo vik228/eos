@@ -27,6 +27,7 @@ class LaunchRequest:
     # Called once the agent process has started, with its run id and output log path, so the ledger row
     # can name the log before the run ends. A runner that dies mid-run leaves that trail for recovery.
     on_started: Callable[[str, Path | None], None] | None = field(default=None, compare=False)
+    cwd: str | None = None
 
 
 @dataclass(frozen=True)
@@ -58,7 +59,7 @@ def make_default_launcher(environ: Mapping[str, str] | None = None) -> Launcher:
         meta = agents.start_remote_agent(
             request.profile, name=request.name, prompt=request.prompt, agent=request.agent,
             model=request.model, force_new=True, skip_git_repo_check=(request.agent == "codex"),
-            extra_args=request.extra_args, extra_env=request.extra_env, job=request.job,
+            extra_args=request.extra_args, extra_env=request.extra_env, job=request.job, cwd=request.cwd,
         )
         run_id = str(meta["run_id"])
         run_dir = agents._runs_root(request.profile) / run_id

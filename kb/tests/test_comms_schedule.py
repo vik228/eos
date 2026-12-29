@@ -57,6 +57,31 @@ def test_interval_and_fixed_schedules():
     assert times("weekly fri 16:30", ()) == [(16, 30, 4)]
 
 
+def test_optional_usage_jobs_render_with_existing_templates(tmp_path):
+    from dataclasses import replace
+
+    c, e = cfg(), env(tmp_path)
+    jobs = {
+        "usage_snapshot": JobConfig("usage_snapshot", "daily 23:55", "code"),
+        "usage_report": JobConfig("usage_report", "weekly fri 09:00", "agent", size="small",
+                                  skill="comms-usage-report", post="self_channel_only", fallback=False),
+    }
+    c = replace(c, jobs=jobs)
+    scheduled, skipped = schedule._scheduled_jobs(c)
+    assert {j.name for j in scheduled} == set(jobs) and not skipped
+    for name, expected, systemd in [
+        ("usage_snapshot", {"Hour": 18, "Minute": 25}, "OnCalendar=*-*-* 23:55:00 Asia/Kolkata"),
+        ("usage_report", {"Weekday": 5, "Hour": 3, "Minute": 30}, "OnCalendar=Fri *-*-* 09:00:00 Asia/Kolkata"),
+    ]:
+        job = jobs[name]
+        resolved = schedule.resolve_schedule(job, c.delivery.batch_times)
+        plist = plistlib.loads(schedule.render_plist(c, job, resolved, e, UTC).encode())
+        assert plist["StartCalendarInterval"] == [expected]
+        assert plist["ProgramArguments"][-1] == name
+        service, timer = schedule.render_systemd(c, job, resolved, e)
+        assert systemd in timer and f'"{name}"' in service
+
+
 def test_timezone_conversion_to_local_zone():
     entry = schedule.CalendarTime(10, 0)
     assert schedule.to_local(entry, "Asia/Kolkata", UTC) == schedule.CalendarTime(4, 30)
@@ -240,3 +265,36 @@ def test_pre_batch_jobs_with_custom_schedules_stay_separate(tmp_path):
     c = replace(c, jobs={**c.jobs, "triage": replace(c.jobs["triage"], schedule="hourly")})
     names = sorted(p.name for p in schedule.install(c, "darwin", env(tmp_path), UTC).written)
     assert "com.eos.comms.work.pre_batch.plist" not in names and "com.eos.comms.work.triage.plist" in names
+
+
+@pytest.mark.parametrize(("text", "expected"), [
+    ("every 15m 09:10-10:00", [(9, 10, None), (9, 25, None), (9, 40, None), (9, 55, None)]),
+    ("every 30m 23:00-24:00", [(23, 0, None), (23, 30, None)]),
+])
+def test_window_is_calendar_times_in_the_delivery_zone(text, expected, tmp_path):
+    from dataclasses import replace
+    from eos_kb.comms.config import _check_schedule
+
+    assert _check_schedule(text, "schedule") == text
+    item = job(text)
+    resolved = schedule.resolve_schedule(item, ())
+    assert times(text) == expected and resolved.interval_seconds is None
+    c = replace(cfg(), delivery=replace(cfg().delivery, timezone="Asia/Kolkata"))
+    plist = plistlib.loads(schedule.render_plist(c, item, resolved, env(tmp_path), UTC).encode())
+    local = [schedule.to_local(t, c.delivery.timezone, UTC) for t in resolved.calendar]
+    assert [(t["Hour"], t["Minute"]) for t in plist["StartCalendarInterval"]] == [
+        (t.hour, t.minute) for t in local]
+    _, timer = schedule.render_systemd(c, item, resolved, env(tmp_path))
+    assert timer.count("OnCalendar=") == len(expected)
+    assert "Asia/Kolkata" in timer and "OnUnitActiveSec" not in timer
+
+
+@pytest.mark.parametrize("text", ["every 7m 09:00-10:00", "every 0m 09:00-10:00",
+    "every 90m 09:00-10:00", "every 15m 24:00-24:00", "every 15m 09:00-24:01",
+    "every 15m 10:00-09:00", "every 15m 09:60-10:00", "every 15m 09:00-09:00"])
+def test_invalid_window_is_rejected_by_config(text):
+    from eos_kb.comms.config import _check_schedule
+    from eos_kb.comms.errors import CommsConfigError
+
+    with pytest.raises(CommsConfigError):
+        _check_schedule(text, "jobs.light_check.schedule")
