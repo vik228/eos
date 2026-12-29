@@ -14,6 +14,23 @@ from pathlib import Path
 FAMILIES = ("haiku", "sonnet", "opus", "fable", "luna", "terra", "sol", "astra")
 
 
+def harnesses(spec):
+    """The model lists of a task type, without its "setup" and "calls"."""
+    return {h: es for h, es in spec.items() if h not in ("setup", "calls")}
+
+
+def _extras_ok(spec):
+    setup = spec.get("setup", {})
+    lists, switches = ("tools", "mcp"), ("no_mcp", "no_edit")
+    return (
+        isinstance(spec.get("calls", 0), int)
+        and set(setup) <= {*lists, *switches}
+        and all(isinstance(setup.get(k, []), list) for k in lists)
+        and all(isinstance(v, str) for k in lists for v in setup.get(k, []))
+        and all(isinstance(setup.get(k, False), bool) for k in switches)
+    )
+
+
 class Refusal(Exception):
     """A valid policy says no. The message tells the caller how to retry."""
 
@@ -54,8 +71,13 @@ def load(root):
             and isinstance(policy["rollover_tokens"], int)
             and all(isinstance(policy[k], list) for k in ("blocked", "blocked_subagent"))
             and all(isinstance(v, str) for v in policy["jobs"].values())
+            and all(isinstance(policy.get(k, 0), int) for k in ("handoff_tokens", "max_parts"))
+            and all(_extras_ok(t) for t in policy["types"].values())
             and all(
-                e and isinstance(e, str) for t in policy["types"].values() for es in t.values() for e in es
+                e and isinstance(e, str)
+                for t in policy["types"].values()
+                for es in harnesses(t).values()
+                for e in es
             )
         )
         if not ok:
@@ -86,7 +108,8 @@ def pick(policy, harness, model, task_type):
     spec = types.get(task_type)
     shown = {task_type: spec} if spec and model else types
     listing = "; ".join(
-        f"{name}: " + ", ".join(f"{h} {e}" for h, es in t.items() for e in es) for name, t in shown.items()
+        f"{name}: " + ", ".join(f"{h} {e}" for h, es in harnesses(t).items() for e in es)
+        for name, t in shown.items()
     )
     if spec is None:
         raise Refusal(f"Launch policy: set task_type to one of these. {listing}")

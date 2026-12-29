@@ -1,18 +1,22 @@
 {
-  "$comment": "Copy to .agent-launch-policy.local.json (ignored by Git). See docs/LAUNCH_POLICY.md. mode: off, report or enforce. Each model entry is 'model [effort]'; the first one of a harness is its default.",
+  "$comment": "Copy to .agent-launch-policy.local.json (ignored by Git). See docs/LAUNCH_POLICY.md. mode: off, report or enforce. Each model entry is 'model [effort]'; the first one of a harness is its default. Optional per type: calls, and setup (tools, no_mcp or mcp server names, no_edit).",
   "mode": "enforce",
   "rollover_tokens": 100000,
+  "handoff_tokens": 150000,
+  "max_parts": 5,
   "blocked": ["astra"],
   "blocked_subagent": ["fable"],
   "types": {
-    "scheduled": {"claude": ["haiku", "sonnet"]},
-    "mechanical": {"claude": ["haiku"], "codex": ["gpt-6.1-terra low", "gpt-6-luna"]},
-    "read": {"claude": ["sonnet", "haiku"], "codex": ["gpt-6.1-terra medium"]},
-    "code": {"claude": ["sonnet", "opus"], "codex": ["gpt-6.1-sol medium"]},
-    "small-fix": {"codex": ["gpt-6.1-terra medium"], "claude": ["sonnet"]},
-    "review": {"claude": ["opus high", "sonnet"]},
-    "design": {"claude": ["opus"]},
-    "second-check": {"codex": ["gpt-6.1-sol high"]}
+    "scheduled": {"claude": ["haiku", "sonnet"], "calls": 30},
+    "mechanical": {"claude": ["haiku"], "codex": ["gpt-6.1-terra low", "gpt-6-luna"], "calls": 60,
+      "setup": {"no_mcp": true, "tools": ["Read", "Edit", "Write", "Grep", "Glob", "Bash"]}},
+    "read": {"claude": ["sonnet", "haiku"], "codex": ["gpt-6.1-terra medium"], "calls": 60,
+      "setup": {"no_mcp": true, "tools": ["Read", "Edit", "Write", "Grep", "Glob", "Bash"]}},
+    "code": {"claude": ["sonnet", "opus"], "codex": ["gpt-6.1-sol medium"], "calls": 200},
+    "small-fix": {"codex": ["gpt-6.1-terra medium"], "claude": ["sonnet"], "calls": 60},
+    "review": {"claude": ["opus high", "sonnet"], "calls": 80, "setup": {"no_edit": true}},
+    "design": {"claude": ["opus"], "calls": 80, "setup": {"no_edit": true}},
+    "second-check": {"codex": ["gpt-6.1-sol high"], "calls": 80, "setup": {"no_mcp": true}}
   },
   "jobs": {"*": "scheduled"}
 }
