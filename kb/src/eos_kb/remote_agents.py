@@ -1247,10 +1247,13 @@ def _start_next_part(
 
 
 def _continue_after_stop(run_dir: Path, meta: dict[str, Any]) -> None:
-    """After a stop at handoff_tokens, start the next part so that nobody has to come back."""
-    if meta.get("status") != "completed" or not (run_dir / "limit-stop").is_file():
+    """After a stop or a handoff at a context limit, start the next part so that nobody has to come back."""
+    if meta.get("status") != "completed" or meta.get("job"):
         return
-    if str((_read_handoff(run_dir) or {}).get("state") or "").lower() == "completed":
+    state = str((_read_handoff(run_dir) or {}).get("state") or "").lower()
+    stopped = (run_dir / "limit-stop").is_file() and state != "completed"
+    # After the notice alone, only the agent's own "continue" says that work is left.
+    if not stopped and not ((run_dir / "limit-notice").is_file() and state == "continue"):
         return
     policy = _launch_policy()
     if not policy or policy["mode"] != "enforce":
@@ -1268,7 +1271,7 @@ def _continue_after_stop(run_dir: Path, meta: dict[str, Any]) -> None:
             run_dir,
             meta,
             prompt,
-            "stopped at handoff_tokens",
+            "context limit",
             model=meta.get("model"),
             inherited=True,
         )

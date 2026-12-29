@@ -98,13 +98,11 @@ def check(data, harness, policy, run_dir):
     handoff = str(run_dir / "handoff.json")
     record = {"harness": harness, "type": meta.get("task_type"), "run_id": run_dir.name}
     if hard > 0 and used >= hard:
-        if _writes_handoff(data, handoff):
-            return "", ""
-        # The runner starts the next part when it finds "limit-stop".
+        # The runner starts the next part when it finds "limit-stop", also if the handoff is the first call.
         if _first_time(run_dir / ("limit-stop" if enforce else "limit-stop.report")):
             decision = "refuse" if enforce else "would_refuse"
             launch_policy.log(check="handoff", decision=decision, reason=f"context {used} tokens", **record)
-        if not enforce:
+        if not enforce or _writes_handoff(data, handoff):
             return "", ""
         return (
             f"context is {used} tokens (limit {hard}). No more tool calls, except writing the handoff. "
@@ -117,6 +115,7 @@ def check(data, harness, policy, run_dir):
         if enforce:
             return "", (
                 f"Launch policy: context is {used} tokens (limit {soft}). Finish the current step, then "
-                f"write {handoff} with {HANDOFF_KEYS} and end your turn."
+                f'write {handoff} with {HANDOFF_KEYS} and end your turn. Set "state" to "continue" if work is '
+                "left: the next part then starts by itself."
             )
     return "", ""

@@ -34,15 +34,15 @@ A task type may have a `setup`. `agent_start`, follow-ups and new parts use it i
 
 The runner marks its agent with `EOS_AGENT_RUN_DIR`. Your own terminal has no mark and is never limited. In mode `report`, and for scheduled jobs, the limits are only logged.
 
-- At `rollover_tokens` of context: one notice to finish the step and write the handoff.
+- At `rollover_tokens` of context: one notice to finish the step and write the handoff. If the agent then ends with `"state": "continue"`, the next part starts by itself.
 - At `handoff_tokens`: every tool call is refused, except writing the handoff file. When the run ends and the handoff does not say `completed` or `needs_input`, the next part starts by itself. After `max_parts` parts (default 5) the run asks for input.
 - `calls` of a type: tool calls over all parts. Passing it is only logged.
 
-The part that was stopped gets status `continued` and `next_run_id`.
+Codex writes its token count after the tool call, so there both limits act one call later. The part that was stopped gets status `continued` and `next_run_id`.
 
 ## Report
 
-`scripts/eos-launch-report snapshot` adds one line of numbers for today to `~/.local/state/eos/usage-daily.jsonl`. `scripts/eos-launch-report week --baseline <summary.md>` prints the last 7 days. It reads local logs, calls no model and sends nothing. The Claude weekly percent is not in the logs, so only the Codex one is shown.
+`scripts/eos-launch-report snapshot` adds one line of numbers for today to `~/.local/state/eos/usage-daily.jsonl`. `scripts/eos-launch-report week --baseline <summary.md>` prints the last 7 days. It reads local logs, calls no model and sends nothing. The Codex weekly percent comes from the logs. The Claude one is added by `snapshot` from `claude -p /usage` when that prints it, and is left out otherwise.
 
 Decisions are logged to `~/.local/state/eos/launch-policy.jsonl` (time, check, harness, type, model, decision, reason, run id). Prompt and command text are not logged.
 

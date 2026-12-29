@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Agent usage in numbers, from local logs. No model, no network, nothing is sent.
+"""Agent usage in numbers, from local logs. No model, nothing is sent.
+Only `claude -p /usage` of `snapshot` goes online, to read the weekly limit of your own account.
 
 eos-launch-report snapshot [--day YYYY-MM-DD]   add or replace the line of one day (default: today, UTC)
 eos-launch-report week [--baseline FILE]        print the last 7 days
@@ -13,6 +14,7 @@ import datetime as dt
 import json
 import os
 import re
+import subprocess
 import sys
 from pathlib import Path
 
@@ -97,6 +99,20 @@ def codex_calls(home, since, until):
     return calls, weekly[1]
 
 
+def claude_weekly(config):
+    """Weekly percent as `claude -p /usage` prints it, None when it cannot be read."""
+    cmd = [os.environ.get("CLAUDE_BIN") or "claude", "-p", "/usage"]
+    env = {**os.environ, "CLAUDE_CONFIG_DIR": str(config)}
+    try:
+        out = subprocess.run(
+            cmd, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60, check=True
+        ).stdout
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+    found = re.search(r"Current week \(all models\)\D{0,80}?(\d+(?:\.\d+)?)% used", out)
+    return float(found[1]) if found else None
+
+
 def agent_runs(root, since, until):
     runs = []
     for path in root.glob("*/meta.json"):
@@ -154,6 +170,9 @@ def totals(args, since, until):
 def snapshot(args):
     day = args.day or dt.datetime.now(dt.timezone.utc).date().isoformat()
     numbers = totals(args, day, day)[0]
+    weekly = None if args.day else claude_weekly(args.claude_dir)  # it only knows the current week
+    if weekly is not None:
+        numbers["claude weekly percent"] = weekly
     args.out.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     lines = {r["day"]: r for r in rows(args.out)} if args.out.is_file() else {}
     lines[day] = {"day": day, **numbers}
