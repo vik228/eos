@@ -18,9 +18,7 @@ fi
 
 fail=0
 
-private_pattern="/Users/"'vikaspandey|vikas\.pandey@'"gocomet"'\.com|vik\.iiitmg@'"gmail"'\.com|Go'"Comet"'|Go'"Nimbus"'|Uni'"lever"
-if rg -n "$private_pattern" "${scan_files[@]}"; then
-  echo "eos-comms-guard: private identity or organization data" >&2
+if ! python3 "$ROOT/scripts/check-private-data.py" "$ROOT" "${scan_files[@]}"; then
   fail=1
 fi
 

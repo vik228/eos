@@ -13,9 +13,7 @@ scan_files=()
 while IFS= read -r file; do
   [[ -f "$ROOT/$file" ]] && scan_files+=("$ROOT/$file")
 done < <(git -C "$ROOT" ls-files --cached --others --exclude-standard)
-private_pattern="/Users/"'vikaspandey|vikas\.pandey@'"gocomet"'\.com|vik\.iiitmg@'"gmail"'\.com|Go'"Comet"'|Go'"Nimbus"'|Uni'"lever"
-if rg -n "$private_pattern" "${scan_files[@]}"; then
-  echo "private identity or organization data remains in tracked files"
+if ! python3 "$ROOT/scripts/check-private-data.py" "$ROOT" "${scan_files[@]}"; then
   exit 1
 fi
 
