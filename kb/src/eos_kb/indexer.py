@@ -208,7 +208,7 @@ def _discover(root: Path) -> tuple[list[Concept], list[IndexError]]:
         try:
             concept = parse_concept(path, root=root)
         except SchemaValidationError as exc:
-            if _is_generated(path):
+            if is_generated_file(path):
                 continue
             errors.append(IndexError("invalid_concept", relative, str(exc)))
             continue
@@ -338,7 +338,8 @@ def _analyze_graph(
     return GraphAnalysis(tuple(errors), tuple(links), tuple(supersession))
 
 
-def _is_generated(path: Path) -> bool:
+def is_generated_file(path: Path) -> bool:
+    """True for a generated router (`generated: true` in the frontmatter); never raises."""
     try:
         return parse_concept(path, root=path.parent).generated
     except Exception:
@@ -421,7 +422,7 @@ def _routers(
     for directory in _directories(root):
         router = (directory / "index.md").as_posix()
         existing_router = root / router
-        if existing_router.exists() and not _is_generated(existing_router):
+        if existing_router.exists() and not is_generated_file(existing_router):
             continue
         directory_path = root if directory == Path(".") else root / directory
         child_dirs = sorted(
@@ -953,7 +954,7 @@ def index_bundle(
         destinations.extend(
             root / relative
             for relative in router_contents
-            if not (root / relative).exists() or _is_generated(root / relative)
+            if not (root / relative).exists() or is_generated_file(root / relative)
         )
         replacements = begin_transaction(
             destinations,
@@ -1081,7 +1082,7 @@ def validate_bundle(
 
     for relative, data in router_contents.items():
         path = root / relative
-        if path.exists() and _is_generated(path):
+        if path.exists() and is_generated_file(path):
             if path.read_bytes() != data:
                 errors.append(
                     IndexError(
