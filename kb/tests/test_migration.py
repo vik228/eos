@@ -326,3 +326,12 @@ def test_apply_rejects_inactive_session_and_wrong_approver(tmp_path: Path) -> No
             receipt_out=tmp_path / "wrong-actor.json",
         )
     assert wrong_actor.value.code == "migration.approval_missing"
+
+
+def test_generic_scope_and_installed_alias(tmp_path: Path) -> None:
+    root = tmp_path / 'work' / 'knowledge'
+    root.mkdir(parents=True)
+    _legacy(root)
+    generic = plan(root, mode='work', scope='high-value')
+    assert plan(root, mode='work')['entries'] == generic['entries']
+    assert plan(root, mode='work', scope='high-value-nova')['entries'] == generic['entries']
