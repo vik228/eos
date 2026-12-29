@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import datetime as dt
+import fnmatch
 import json
 import os
 import re
@@ -17,6 +18,8 @@ import time
 import uuid
 from pathlib import Path
 from typing import Any, Mapping, Sequence
+
+from eos_kb import launch_policy
 
 ALLOWED_AGENTS_BY_PROFILE: dict[str, frozenset[str]] = {
     "work": frozenset({"claude", "codex"}),
@@ -57,6 +60,83 @@ def _normalize_model(model: str | None) -> str | None:
 
 def _eos_root() -> Path:
     return Path(os.environ.get("EOS_ROOT", str(Path.home() / "personal/eos"))).expanduser().resolve()
+
+
+def _launch_policy() -> dict[str, Any] | None:
+    policy, warning = launch_policy.load(_eos_root())
+    if warning:
+        print(warning, file=sys.stderr)
+    return policy
+
+
+def _apply_launch_policy(
+    agent: str, model: str | None, task_type: str | None, *, run_id: str, job: str | None, inherited: bool
+) -> tuple[str | None, list[str], str | None]:
+    """Model, effort arguments and task type for one launch.
+
+    Jobs and inherited models never fail for being off the list: nobody is there to retry. Only a
+    blocked model is replaced by the default of the type, or refused when there is none.
+    """
+    policy = _launch_policy() if agent in MODEL_AGENTS else None
+    if policy is None:
+        return model, [], task_type
+    if job:
+        task_type = next((t for p, t in policy["jobs"].items() if fnmatch.fnmatch(job, p)), task_type)
+    record = {"check": "agent_start", "harness": agent, "type": task_type, "run_id": run_id}
+    chosen, effort, decision, reason = model, None, "allow", ""
+    try:
+        chosen, effort = launch_policy.pick(policy, agent, model, task_type)
+    except launch_policy.Refusal as refusal:
+        decision, reason = "refuse", str(refusal)
+        if job or inherited:
+            if not launch_policy.blocked(policy, model):
+                decision = "would_refuse"
+            elif task_type in policy["types"]:
+                try:
+                    chosen, effort = launch_policy.pick(policy, agent, None, task_type)
+                    decision = "replaced"
+                except launch_policy.Refusal:
+                    pass
+    if policy["mode"] == "report":
+        decision, chosen, effort = ("would_refuse" if reason else "allow"), model, None
+    launch_policy.log(**record, model=chosen or model, decision=decision, reason=reason.split(". ")[0][:160])
+    if decision == "refuse":
+        raise RemoteAgentError(reason)
+    args: list[str] = []
+    if effort:
+        args = ["--effort", effort] if agent == "claude" else ["-c", f'model_reasoning_effort="{effort}"']
+    return chosen, args, task_type
+
+
+def _last_context_tokens(profile: str, meta: dict[str, Any]) -> int:
+    """Input tokens of the last model call in the session log, 0 when it cannot be read."""
+    sid = str(meta.get("session_id") or "")
+    codex = meta.get("agent") == "codex"
+    if not sid:
+        return 0
+    if codex:
+        path = _resolve_codex_rollout(_codex_home(profile).resolve(), sid, None)
+    else:
+        path = _claude_transcript_path(profile, sid)
+    if path is None:
+        return 0
+    try:
+        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return 0
+    for raw in reversed(lines):
+        try:
+            event = json.loads(raw)
+            if codex:
+                if event["payload"]["type"] == "token_count":
+                    return int(event["payload"]["info"]["last_token_usage"]["input_tokens"])
+            elif event["type"] == "assistant" and not event.get("isSidechain"):
+                usage = event["message"]["usage"]
+                keys = ("input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens")
+                return sum(int(usage.get(k) or 0) for k in keys)
+        except (ValueError, KeyError, TypeError, AttributeError):
+            continue
+    return 0
 
 
 def _profile_workspace_root(profile: str) -> Path:
@@ -625,6 +705,14 @@ def _needs_rollover(profile: str, meta: dict[str, Any]) -> tuple[bool, str]:
         size = transcript.stat().st_size
         if size >= max_bytes:
             return True, f"transcript size {size // 1024} KB (limit {max_bytes // 1024} KB)"
+    policy = _launch_policy()
+    limit = policy["rollover_tokens"] if policy else 0
+    used = _last_context_tokens(profile, meta) if limit > 0 else 0
+    if limit > 0 and used >= limit:
+        reason = f"context {used} tokens (limit {limit})"
+        if policy and policy["mode"] == "enforce":
+            return True, reason
+        launch_policy.log(check="rollover", run_id=meta.get("run_id"), decision="would_rollover", reason=reason)
     return False, ""
 
 
@@ -902,6 +990,9 @@ def start_remote_agent(
     skip_git_repo_check: bool = False,
     extra_args: Sequence[str] = (),
     extra_env: Mapping[str, str] | None = None,
+    task_type: str | None = None,
+    job: str | None = None,
+    inherited: bool = False,
 ) -> dict[str, Any]:
     agent_clean = (agent or "claude").strip().lower()
     _ensure_agent_allowed(profile, agent_clean)
@@ -929,6 +1020,9 @@ def start_remote_agent(
     session_id = str(uuid.uuid4())
     ts = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%d-%H%M%S")
     run_id = f"{ts}-{_slugify(name_clean)}-{session_id[:6]}"
+    model_clean, policy_args, task_type = _apply_launch_policy(
+        agent_clean, model_clean, task_type, run_id=run_id, job=job, inherited=inherited
+    )
     run_dir = _runs_root(profile) / run_id
     run_dir.mkdir(parents=True, exist_ok=True)
 
@@ -948,7 +1042,7 @@ def start_remote_agent(
             cwd=resolved_cwd,
             model=model_clean,
             skip_git_repo_check=skip_git_repo_check,
-            extra_args=extra_args,
+            extra_args=[*extra_args, *policy_args],
             added_env=extra_env,
         )
 
@@ -977,6 +1071,7 @@ def start_remote_agent(
         "cwd": str(resolved_cwd),
         "prompt": prompt_clean,
         "model": model_clean if agent_clean in MODEL_AGENTS else None,
+        "task_type": task_type,
         "skip_git_repo_check": bool(skip_git_repo_check),
         "status": "running",
         "pid": None,
@@ -1131,10 +1226,22 @@ def followup_remote_agent(
             command_override=command_override,
             model=effective_model,
             skip_git_repo_check=skip_git,
+            task_type=meta.get("task_type"),
+            inherited=not model_clean,
         )
         new_meta["rolled_over_from"] = resolved_id
         new_meta["rollover_reason"] = rollover_reason
         return new_meta
+
+    task_type = meta.get("task_type")
+    effective_model, policy_args, _ = _apply_launch_policy(
+        agent,
+        effective_model,
+        task_type,
+        run_id=resolved_id,
+        job=None,
+        inherited=not model_clean or not task_type,
+    )
 
     handoff_path = run_dir / "handoff.json"
     if handoff_path.is_file():
@@ -1155,6 +1262,7 @@ def followup_remote_agent(
             cwd=run_cwd,
             model=effective_model,
             skip_git_repo_check=skip_git,
+            extra_args=policy_args,
         )
 
     exit_file = run_dir / "exit_code"

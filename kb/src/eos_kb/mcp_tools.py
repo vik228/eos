@@ -492,6 +492,7 @@ def tool_agent_start(
     force_new: bool = False,
     wait_seconds: int = 20,
     model: str | None = None,
+    task_type: str | None = None,
 ) -> dict[str, Any]:
     try:
         meta = start_remote_agent(
@@ -505,6 +506,7 @@ def tool_agent_start(
             session=session,
             force_new=force_new,
             model=model,
+            task_type=task_type,
         )
         snapshot = wait_remote_agent(profile, run_id=meta["run_id"], wait_seconds=wait_seconds)
     except RemoteAgentError as exc:
@@ -846,6 +848,13 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                         "Ignored for gemini and opencode."
                     ),
                 },
+                "task_type": {
+                    "type": "string",
+                    "description": (
+                        "Kind of task for the launch policy, e.g. code, review, read. Needed for a new session "
+                        "when a policy is installed; the refusal lists the types and allowed models."
+                    ),
+                },
                 "tmux_profile": {"type": "string", "description": "Optional EOS tmux workspace profile name (defaults to 'backend' for work, 'research' for personal)."},
                 "wait_seconds": {"type": "integer", "description": "Seconds to wait for immediate response/updates (0-45, default 20).", "default": 20},
             },
@@ -1066,6 +1075,7 @@ def dispatch_tool(
             force_new=bool(args.get("force_new", False)),
             wait_seconds=int(args.get("wait_seconds", 20)),
             model=args.get("model"),
+            task_type=args.get("task_type"),
         )
     if name == "agent_list":
         return tool_agent_list(kb_root, profile, limit=int(args.get("limit", 10)))
