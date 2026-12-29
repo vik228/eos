@@ -101,11 +101,11 @@ def test_context_carries_first_read_days_workspace_url_and_required_tools(conn, 
 
 def test_claude_gets_startup_wait_and_denies_every_known_server_it_does_not_keep(tmp_path):
     cache = tmp_path / "servers.json"
-    harness.remember_servers(cache, [SLACK, COMMS, "claude.ai Gmail", "ctrlb"])
+    harness.remember_servers(cache, [SLACK, COMMS, "claude.ai Gmail", "sample-logs"])
     args, env_vars = harness.launch_options("claude", (SLACK, COMMS), cache, wait_seconds=60)
     assert env_vars == {"CLAUDE_CODE_MCP_STARTUP_WAIT_MS": "60000", "MCP_TIMEOUT": "60000"}
     assert args[0] == "--settings"
-    assert json.loads(args[1]) == {"deniedMcpServers": [{"serverName": "claude.ai Gmail"}, {"serverName": "ctrlb"}]}
+    assert json.loads(args[1]) == {"deniedMcpServers": [{"serverName": "claude.ai Gmail"}, {"serverName": "sample-logs"}]}
 
 
 def test_claude_without_a_server_list_or_cache_denies_nothing(tmp_path):
@@ -115,7 +115,7 @@ def test_claude_without_a_server_list_or_cache_denies_nothing(tmp_path):
 
 def test_codex_gets_no_claude_options(tmp_path):
     cache = tmp_path / "servers.json"
-    harness.remember_servers(cache, [SLACK, "ctrlb"])
+    harness.remember_servers(cache, [SLACK, "sample-logs"])
     assert harness.launch_options("codex", (SLACK,), cache, wait_seconds=60) == ([], {})
 
 
@@ -128,7 +128,7 @@ def test_runner_passes_options_and_learns_servers_from_the_init_line(conn, env, 
     runner.run_job("work", "sync", cfg=cfg_with(), conn=conn, now=NOW + timedelta(hours=1), launcher=fake,
                    clock=Clock(), environ=env, online=lambda: True)
     denied = json.loads(fake.requests[1].extra_args[1])["deniedMcpServers"]
-    assert denied == [{"serverName": "claude.ai Gmail"}, {"serverName": "ctrlb"}]
+    assert denied == [{"serverName": "claude.ai Gmail"}, {"serverName": "sample-logs"}]
 
 
 # source_unavailable
