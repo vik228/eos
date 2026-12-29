@@ -96,7 +96,7 @@ def world(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
         monkeypatch.setenv(key, value)
     personal_kb, work_kb, shared = tmp_path / "personal-kb", tmp_path / "work-kb", tmp_path / "shared"
     _seed_kb(personal_kb, project="eos", marker=PERSONAL_MARKER)
-    _seed_kb(work_kb, project="nova", marker=WORK_MARKER)
+    _seed_kb(work_kb, project="example", marker=WORK_MARKER)
     _seed_comms("personal", ["reasoning_style"], PERSONAL_MARKER, env)
     _seed_comms("work", ["communication_style", "reasoning_style"], WORK_MARKER, env)
     entry = SharedEntry(category="reasoning_style", slug="goal-first", title="Goal first",
@@ -211,7 +211,7 @@ def test_other_profiles_content_never_appears_in_any_read_tool(world, profile, o
     assert own_seen, "sanity: the profile's own marker should be readable by its own tools"
     assert other not in _call(world, profile, "shared_profile", {})
     assert other not in _call(world, profile, "shared_profile", {"category": "reasoning_style"})
-    for rel in ("projects/eos/architecture.md", "projects/nova/architecture.md"):
+    for rel in ("projects/eos/architecture.md", "projects/example/architecture.md"):
         assert other not in _call(world, profile, "kb_read", {"path": rel})
 
 

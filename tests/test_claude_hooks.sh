@@ -37,14 +37,14 @@ printf '%s\n' '# Pending' '' '- [ ] Review me.' >"$tmp/kb-root/projects/eos/_pen
 session_start="$(event SessionStart '{"hook_event_name":"SessionStart"}')"
 grep -q 'pending personal KB proposal' <<<"$session_start"
 grep -q 'Every discussion uses the global interaction contract' <<<"$session_start"
-mkdir -p "$tmp/work-kb/projects/nova"
-printf '%s\n' '# Pending' '' '- [ ] Work only.' >"$tmp/work-kb/projects/nova/_pending-kb-updates.md"
+mkdir -p "$tmp/work-kb/projects/example"
+printf '%s\n' '# Pending' '' '- [ ] Work only.' >"$tmp/work-kb/projects/example/_pending-kb-updates.md"
 work_start="$(printf '%s' '{"hook_event_name":"SessionStart"}' | \
   EOS_KB_BIN="$tmp/kb" HOOK_TEST_LOG="$log" EOS_KB_ROOT="$tmp/work-kb" \
   EOS_WORK_KNOWLEDGE_ROOT="$tmp/work-kb" EOS_PERSONAL_KNOWLEDGE_DIR="$tmp/kb-root" \
   EOS_AGENT_PROFILE=work EOS_AGENT_SESSION_ID=s1 "$HOOK" SessionStart)"
 grep -q 'pending work KB proposal' <<<"$work_start"
-grep -q 'projects/nova/_pending-kb-updates.md' <<<"$work_start"
+grep -q 'projects/example/_pending-kb-updates.md' <<<"$work_start"
 ! grep -q 'projects/eos/_pending-kb-updates.md' <<<"$work_start"
 event UserPromptSubmit '{"hook_event_name":"UserPromptSubmit","prompt":"fix this regression"}' | grep -q 'kb bug start'
 event UserPromptSubmit '{"hook_event_name":"UserPromptSubmit","prompt":"lets discuss evaluation strategy"}' | grep -q 'Branching discussion detected'

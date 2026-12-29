@@ -215,7 +215,7 @@ def test_wait_and_incremental_cursor(tmp_path: Path) -> None:
 
 
 def test_default_cwd_name_resolution_and_auto_rollover(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    backend_dir = tmp_path / "work" / "nova-agent"
+    backend_dir = tmp_path / "work" / "example-agent"
     backend_dir.mkdir(parents=True, exist_ok=True)
     monkeypatch.setenv("EOS_BACKEND_DIR", str(backend_dir))
     monkeypatch.setenv("EOS_REMOTE_AGENT_MAX_TURNS", "2")
@@ -849,14 +849,14 @@ def test_mark_codex_session_resumable_in_picker(tmp_path: Path, monkeypatch: pyt
     other_sid = "01a24954-0000-0000-0000-000000000000"
     rollout_file = _seed_codex_state(codex_home, sid, extra_sid=other_sid)
 
-    _mark_codex_session_resumable_in_picker("work", sid, name="Nova Verify")
+    _mark_codex_session_resumable_in_picker("work", sid, name="Example Verify")
     # Calling twice must be idempotent (no duplicate session_index entry).
-    _mark_codex_session_resumable_in_picker("work", sid, name="Nova Verify")
+    _mark_codex_session_resumable_in_picker("work", sid, name="Example Verify")
 
     with sqlite3.connect(str(codex_home / "state_5.sqlite")) as conn:
         target = conn.execute("SELECT source, originator, name FROM threads WHERE id = ?", (sid,)).fetchone()
         unrelated = conn.execute("SELECT source, originator, name FROM threads WHERE id = ?", (other_sid,)).fetchone()
-    assert target == ("cli", "codex-tui", "Nova Verify")
+    assert target == ("cli", "codex-tui", "Example Verify")
     assert unrelated == ("exec", "codex_exec", None)
 
     rollout_lines = rollout_file.read_text(encoding="utf-8").splitlines()
@@ -872,7 +872,7 @@ def test_mark_codex_session_resumable_in_picker(tmp_path: Path, monkeypatch: pyt
         if line.strip()
     ]
     assert len(index_lines) == 1
-    assert index_lines[0]["id"] == sid and index_lines[0]["thread_name"] == "Nova Verify"
+    assert index_lines[0]["id"] == sid and index_lines[0]["thread_name"] == "Example Verify"
 
 
 def test_codex_exec_run_promotes_session_for_resume_picker(tmp_path: Path, fake_codex_root: Path) -> None:

@@ -295,13 +295,13 @@ research project links in both live root routers. Create four proposals with `kb
 
 - [ ] **Step 4: Stop for exact proposal review**
 
-Show Vikas each captured proposal ID, target, and exact content diff. Stop and
+Show Owner each captured proposal ID, target, and exact content diff. Stop and
 obtain explicit acceptance for those exact proposals. Design or plan approval is
 not proposal approval, and must not be recorded as one.
 
 - [ ] **Step 5: Record exact decisions and promote accepted proposals**
 
-After Vikas explicitly accepts the proposal set, record each decision with
+After Owner explicitly accepts the proposal set, record each decision with
 `kb review`, then promote only accepted proposal IDs through `kb promote`. Do not
 direct-edit live KB files or synthesize an approval actor.
 

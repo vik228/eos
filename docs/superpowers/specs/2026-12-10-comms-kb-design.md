@@ -220,7 +220,7 @@ eos-comms uninstall
 ```
 
 - **Schedule install.** Follow `scripts/install-kb-audit` and
-  `configs/launchd/com.vikas.eos-kb-audit.plist.in`: render a template per job, lint it, load it.
+  `configs/launchd/com.owner.eos-kb-audit.plist.in`: render a template per job, lint it, load it.
   Add a systemd user-timer template for Linux. Symbolic schedules (`before_batch`, `batch_times`)
   resolve from `delivery.batch_times`; `before_batch` means 20 minutes earlier.
 - **Agent jobs.** Reuse the command builder in `kb/src/eos_kb/remote_agents.py:179`

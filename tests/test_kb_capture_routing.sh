@@ -41,7 +41,7 @@ work_only="$(EOS_CAPTURE_PROFILE=work EOS_CAPTURE_KB_ROOT="$kb" "$reminder" --te
 
 installed_work_kb="$tmp/installed-work-kb"
 EOS_WORK_KNOWLEDGE_DIR="$installed_work_kb" "$ROOT/scripts/install-work-knowledge-indexes" >/dev/null
-[[ -L "$installed_work_kb/bin/nova-kb-capture.sh" ]]
-[[ "$(readlink "$installed_work_kb/bin/nova-kb-capture.sh")" == "$capture" ]]
+[[ -L "$installed_work_kb/bin/eos-kb-capture.sh" ]]
+[[ "$(readlink "$installed_work_kb/bin/eos-kb-capture.sh")" == "$capture" ]]
 
 echo "KB capture routing ok"

@@ -155,8 +155,8 @@ class Account(unittest.TestCase):
         run, calls = self.fake({"root": 0, "_oahd": 441, "me": 504}, {"wheel": 0, "_oahd": 441})
         self.assertEqual(svc.ensure_account(run), (499, 499))
         made = [c[3:] for c in calls if "-create" in c]
-        self.assertIn(["/Users/_eosguard", "IsHidden", "1"], made)
-        self.assertIn(["/Users/_eosguard", "UserShell", "/usr/bin/false"], made)
+        self.assertIn([f"/Users/{svc.SERVICE_ACCOUNT}", "IsHidden", "1"], made)
+        self.assertIn([f"/Users/{svc.SERVICE_ACCOUNT}", "UserShell", "/usr/bin/false"], made)
 
     def test_existing_account_is_reused(self):
         run, calls = self.fake({"_eosguard": 450}, {"_eosguard": 450})

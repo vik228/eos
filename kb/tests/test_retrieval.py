@@ -62,36 +62,36 @@ def retrieval_bundle(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     root = tmp_path / "knowledge"
     _write(
         root,
-        "projects/nova/error.md",
+        "projects/example/error.md",
         title="Booking Family Status",
-        body="# Overview\nThe exact error ERR_FAMILY_SPLIT occurs in `resolve_family()` when NOVA-123 is retried.\n\n## Usage\nUse --include-draft with path domains/identity.py.\n\n## Unresolved Questions\nWhich retry owner closes the incident?",
+        body="# Overview\nThe exact error ERR_FAMILY_SPLIT occurs in `resolve_family()` when DEMO-123 is retried.\n\n## Usage\nUse --include-draft with path domains/identity.py.\n\n## Unresolved Questions\nWhich retry owner closes the incident?",
         tags=["booking", "family"],
         sources=["runbook://booking-family"],
         status="stable",
         verified=[{"check": "pytest", "result": "passed"}],
-        eos={"project": "backend-project", "components": ["identity"], "symptoms": ["family-split"], "source_paths": ["domains/identity.py"], "source_revision": "abc123", "supersedes": ["kb:test/projects/nova/old.md"], "claims": [{"id": "family.mode", "value": "current"}]},
+        eos={"project": "backend-project", "components": ["identity"], "symptoms": ["family-split"], "source_paths": ["domains/identity.py"], "source_revision": "abc123", "supersedes": ["kb:test/projects/example/old.md"], "claims": [{"id": "family.mode", "value": "current"}]},
     )
     _write(
         root,
-        "projects/nova/linked.md",
+        "projects/example/linked.md",
         title="Family Retry Runbook",
         body="# Runbook\nA resilient retry procedure repairs the family resolver after the error.\n[status](error.md)",
         tags=["retry"],
         eos={"project": "backend-project", "components": ["identity"], "symptoms": ["retry-loop"]},
     )
-    _write(root, "projects/nova/draft.md", title="Draft Identity Note", body="# Draft\nexperimental", status="draft")
-    _write(root, "projects/nova/log.md", type="Session Log", title="Session", body="# Log\nsecret")
-    _write(root, "projects/nova/proposal.md", type="Knowledge Proposal", title="Proposal", body="# Proposal\nproposal")
-    _write(root, "projects/nova/old.md", title="Old Family", body="# Old\nlegacy", status="deprecated", eos={"claims": [{"id": "family.mode", "value": "legacy"}]})
+    _write(root, "projects/example/draft.md", title="Draft Identity Note", body="# Draft\nexperimental", status="draft")
+    _write(root, "projects/example/log.md", type="Session Log", title="Session", body="# Log\nsecret")
+    _write(root, "projects/example/proposal.md", type="Knowledge Proposal", title="Proposal", body="# Proposal\nproposal")
+    _write(root, "projects/example/old.md", title="Old Family", body="# Old\nlegacy", status="deprecated", eos={"claims": [{"id": "family.mode", "value": "legacy"}]})
     index_bundle(root)
     return root
 
 
-@pytest.mark.parametrize("term", ["ERR_FAMILY_SPLIT", "resolve_family", "domains/identity.py", "NOVA-123", "--include-draft", "Booking Family Status", "family", "identity", "family-split", "kb:test/projects/nova/error.md"])
+@pytest.mark.parametrize("term", ["ERR_FAMILY_SPLIT", "resolve_family", "domains/identity.py", "DEMO-123", "--include-draft", "Booking Family Status", "family", "identity", "family-split", "kb:test/projects/example/error.md"])
 def test_search_matches_exact_metadata_terms(retrieval_bundle: Path, term: str) -> None:
     results = search(retrieval_bundle, term)
     assert results
-    assert results[0].resource == "kb:test/projects/nova/error.md"
+    assert results[0].resource == "kb:test/projects/example/error.md"
     assert results[0].reasons
 
 
@@ -195,10 +195,10 @@ def test_deterministic_ties_use_canonical_resource(retrieval_bundle: Path) -> No
 
 
 def test_show_resolves_resource_path_and_exact_section(retrieval_bundle: Path) -> None:
-    card = show(retrieval_bundle, "projects/nova/error.md", section="Usage")
+    card = show(retrieval_bundle, "projects/example/error.md", section="Usage")
     assert card.excerpt == "## Usage\nUse --include-draft with path domains/identity.py."
-    resource = show(retrieval_bundle, "kb:test/projects/nova/error.md")
-    assert resource.relative_file == "projects/nova/error.md"
+    resource = show(retrieval_bundle, "kb:test/projects/example/error.md")
+    assert resource.relative_file == "projects/example/error.md"
 
 
 def test_show_rejects_indexed_path_outside_kb(
@@ -222,9 +222,9 @@ def test_show_rejects_indexed_path_outside_kb(
 
 
 def test_related_is_one_hop_forward_and_reverse_and_reports_ambiguous(retrieval_bundle: Path) -> None:
-    assert [card.relative_file for card in related(retrieval_bundle, "projects/nova/error.md")] == ["projects/nova/linked.md"]
+    assert [card.relative_file for card in related(retrieval_bundle, "projects/example/error.md")] == ["projects/example/linked.md"]
     with pytest.raises(ValueError, match="ambiguous"):
-        related(retrieval_bundle, "nova")
+        related(retrieval_bundle, "example")
 
 
 def test_context_reserves_warnings_and_omits_incomplete_next_card(retrieval_bundle: Path) -> None:
@@ -269,10 +269,10 @@ def test_context_cards_include_selected_content_and_indexed_metadata(retrieval_b
     assert card.sources == ("runbook://booking-family",)
     assert card.source_paths == ("domains/identity.py",)
     assert card.source_revision == "abc123"
-    assert "kb:test/projects/nova/old.md" in card.supersession_refs
-    assert "kb:test/projects/nova/old.md" in card.contradiction_refs
+    assert "kb:test/projects/example/old.md" in card.supersession_refs
+    assert "kb:test/projects/example/old.md" in card.contradiction_refs
     assert "retry owner" in card.unresolved_questions
-    assert "contradiction: kb:test/projects/nova/old.md" in result.warnings
+    assert "contradiction: kb:test/projects/example/old.md" in result.warnings
 
 
 def test_context_omits_next_populated_card_without_truncating(retrieval_bundle: Path) -> None:

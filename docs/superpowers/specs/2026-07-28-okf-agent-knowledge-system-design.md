@@ -193,7 +193,7 @@ eos:
   source_paths:
     - domains/execution/identity.py
   source_revision: 09536c6
-  owner: team:nova
+  owner: team:example
   supersedes:
     - incidents/legacy-family-rollup.md
   claims:
@@ -222,7 +222,7 @@ coverage rules:
 ```yaml
 coverage:
   - paths: ["domains/execution/**/*.py"]
-    concepts: ["kb:nova/architecture/execution"]
+    concepts: ["kb:example/architecture/execution"]
     ignore: ["**/__pycache__/**"]
 ```
 

@@ -63,7 +63,7 @@ def _make_client(
     personal_kb = tmp_path / "personal-kb"
     work_kb = tmp_path / "work-kb"
     _seed_kb(personal_kb, project="eos", title="EOS Architecture", body="EOS uses SQLite FTS5 and Cloudflare tunnels.")
-    _seed_kb(work_kb, project="nova", title="Nova Agent Runtime", body="Nova runs isolated enterprise workflows.")
+    _seed_kb(work_kb, project="example", title="Example Agent Runtime", body="Example runs isolated enterprise workflows.")
 
     async def fake_google_exchange(code: str, redirect_uri: str) -> dict[str, Any]:
         assert code == "fake-google-code"
@@ -167,7 +167,7 @@ def test_unauthenticated_returns_401_with_resource_metadata(tmp_path: Path) -> N
 
 
 def test_unauthorized_google_email_rejected(tmp_path: Path) -> None:
-    client, _, _ = _make_client(tmp_path, google_email="intruder@gmail.com")
+    client, _, _ = _make_client(tmp_path, google_email="intruder@company.example")
     _, challenge = _pkce_pair()
     client_id = client.post(
         "/oauth/register",
@@ -365,7 +365,7 @@ def test_personal_bridge_endpoint_auth_and_dispatch(tmp_path: Path) -> None:
     personal_kb = tmp_path / "personal-kb-2"
     work_kb = tmp_path / "work-kb-2"
     _seed_kb(personal_kb, project="eos", title="EOS Bridge", body="Bridge test.")
-    _seed_kb(work_kb, project="nova", title="Nova", body="Work secret.")
+    _seed_kb(work_kb, project="example", title="Example", body="Work secret.")
     cfg = McpServerConfig(
         base_url="https://kb.example.com",
         kb_roots={"personal": personal_kb, "work": work_kb},

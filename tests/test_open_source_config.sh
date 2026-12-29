@@ -23,7 +23,7 @@ env -i HOME="$tmp/home" PATH="$PATH" EOS_ROOT="$ROOT" EOS_CONFIG_FILE="$tmp/miss
   "$ROOT/scripts/render-local-config" >/dev/null
 grep -q 'you@company.example' "$tmp/generated/git/gitconfig-work"
 grep -q 'you@example.com' "$tmp/generated/git/gitconfig-personal"
-! rg -q 'Vikas|backend-project|research-project' "$tmp/generated"
+! rg -q 'Owner|backend-project|research-project' "$tmp/generated"
 
 grep -q 'related_projects' "$tmp/generated/kb/workspaces.yaml" && exit 1
 

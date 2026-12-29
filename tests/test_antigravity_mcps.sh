@@ -22,7 +22,7 @@ cat >"$source_json" <<'JSON'
         "--from",
         "postgres-mcp",
         "postgres-mcp",
-        "postgresql://nova:nova@127.0.0.1:5432/nova_agent",
+        "postgresql://example:example@127.0.0.1:5432/example_agent",
         "--access-mode",
         "unrestricted"
       ]
