@@ -24,5 +24,4 @@ non-example email addresses. Matches are reported without their text.
 - The core rules SHA changed. Re-paste saved chat instructions after reviewing
   local rule edits against the files listed in the PR.
 
-Investigation policy changes are on hold. No private investigation config keys
-are introduced by this change.
+Investigation policy is administrator-owned; see `COMMS.md` for its format and installation.

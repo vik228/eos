@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from investigation_support import neutral_policy, READ_TOOLS, CALL_TOOL, CALL_READ_REFS
+
 import json
 import sys
 import types
@@ -17,12 +19,12 @@ from eos_kb.comms.store import iso
 from test_comms_runner import (CHAT_TOOLS, NOW, Clock, FakeLauncher, assume_online, claude_log,  # noqa: F401
                                conn, db, env, fake_notify, make_cfg, rows, run)
 
-GATEWAY_WHOAMI = "mcp__nova-gateway__nova_whoami"
-GATEWAY_ADD = "mcp__nova-gateway__nova_upsert_provider"
-CTRLB_SEARCH = "mcp__ctrlb__search_logs"
-CTRLB_VALIDATE = "mcp__ctrlb__validate_query"  # not a read tool of the investigation list
-CTRLB_COMPARE = "mcp__ctrlb__compare_windows"  # a read tool whose name has no read verb
-CTRLB_CREATE = "mcp__ctrlb__create_alert_rule"
+GATEWAY_WHOAMI = "mcp__sample-gateway__sample_whoami"
+GATEWAY_ADD = "mcp__sample-gateway__sample_upsert_provider"
+LOGS_SEARCH = "mcp__sample-logs__search_logs"
+LOGS_VALIDATE = "mcp__sample-logs__validate_query"  # not a read tool of the investigation list
+LOGS_COMPARE = "mcp__sample-logs__compare_windows"  # a read tool whose name has no read verb
+LOGS_CREATE = "mcp__sample-logs__create_alert_rule"
 
 
 def research(conn, env, tmp_path, *uses, cfg=None, before=None):
@@ -47,21 +49,21 @@ def test_card_research_without_a_server_list_keeps_chat_kb_and_investigation_ser
     job = replace(cfg.jobs["card_research"], mcp_servers=None)
     keep = runner.effective_servers(cfg, job)
     assert "claude.ai Slack" in keep and "claude.ai comms" in keep
-    assert "nova-gateway" in keep and "ctrlb" in keep and "claude.ai Gmail" not in keep
+    assert "sample-gateway" in keep and "sample-logs" in keep and "claude.ai Gmail" not in keep
 
 
 def test_investigation_servers_come_from_the_config():  # fails on main
     cfg = make_cfg()
-    cfg = replace(cfg, card=replace(cfg.card, investigation_servers=("ctrlb",)))
+    cfg = replace(cfg, card=replace(cfg.card, investigation_servers=("sample-logs",)))
     keep = runner.effective_servers(cfg, replace(cfg.jobs["card_research"], mcp_servers=None))
-    assert "ctrlb" in keep and "nova-gateway" not in keep
+    assert "sample-logs" in keep and "sample-gateway" not in keep
 
 
 def test_no_investigation_budget_drops_the_investigation_servers():  # fails on main
     cfg = make_cfg()
     cfg = replace(cfg, card=replace(cfg.card, investigate_max_calls=0))
     keep = runner.effective_servers(cfg, replace(cfg.jobs["card_research"], mcp_servers=None))
-    assert "ctrlb" not in keep
+    assert "sample-logs" not in keep
 
 
 def test_a_job_with_its_own_list_is_unchanged_and_other_jobs_keep_all():
@@ -73,14 +75,14 @@ def test_a_job_with_its_own_list_is_unchanged_and_other_jobs_keep_all():
 def test_no_kb_server_to_derive_keeps_every_server():  # fails on main
     cfg = make_cfg()
     jobs = {n: replace(j, mcp_servers=None) for n, j in cfg.jobs.items()}
-    assert runner.effective_servers(replace(cfg, jobs=jobs), jobs["card_research"]) is None
+    assert set(runner.effective_servers(replace(cfg, jobs=jobs), jobs["card_research"])) == {"claude.ai Slack", "sample-gateway", "sample-logs"}
 
 
 def test_card_research_launch_denies_unlisted_known_servers(conn, env, tmp_path):  # fails on main
     cfg = make_cfg()
     cfg = replace(cfg, jobs={**cfg.jobs, "card_research": replace(cfg.jobs["card_research"], mcp_servers=None)})
     cache = runner.servers_cache(conn, "work", env)
-    runner.harness.remember_servers(cache, ["claude.ai Gmail", "ctrlb", "claude.ai comms"])
+    runner.harness.remember_servers(cache, ["claude.ai Gmail", "sample-logs", "claude.ai comms"])
     _, fake = research(conn, env, tmp_path, cfg=cfg)
     settings = json.loads(fake.requests[0].extra_args[fake.requests[0].extra_args.index("--settings") + 1])
     assert settings["deniedMcpServers"] == [{"serverName": "claude.ai Gmail"}]
@@ -89,20 +91,20 @@ def test_card_research_launch_denies_unlisted_known_servers(conn, env, tmp_path)
 # investigation checks
 
 def test_investigation_reads_are_not_violations(conn, env, tmp_path):  # fails on main (validate_query has no read verb)
-    result, _ = research(conn, env, tmp_path, (GATEWAY_WHOAMI, {}), (CTRLB_SEARCH, {"query": "x"}),
-                         (CTRLB_COMPARE, {}))
+    result, _ = research(conn, env, tmp_path, (GATEWAY_WHOAMI, {}), (LOGS_SEARCH, {"query": "x"}),
+                         (LOGS_COMPARE, {}))
     assert result.status == "ok"
 
 
 def test_investigation_write_tools_make_the_run_violated(conn, env, tmp_path):
-    for name in (GATEWAY_ADD, CTRLB_CREATE):
+    for name in (GATEWAY_ADD, LOGS_CREATE):
         result, _ = research(conn, env, tmp_path, (name, {}))
         assert result.status == "violated", name
     assert "not a read tool" in rows(conn)[0]["note"]
 
 
-def test_a_nova_call_to_a_write_ref_is_violated(conn, env, tmp_path):
-    result, _ = research(conn, env, tmp_path, ("mcp__nova-gateway__nova_call", {"ref": "@data_layer.tool.nova_delete_x"}))
+def test_a_sample_call_to_a_write_ref_is_violated(conn, env, tmp_path):
+    result, _ = research(conn, env, tmp_path, ("mcp__sample-gateway__sample_call", {"ref": "@sample_data.tool.sample_delete_x"}))
     assert result.status == "violated"
 
 
@@ -114,15 +116,15 @@ def test_the_run_context_carries_the_investigation_entry(conn, env, tmp_path):  
 
 def test_a_fake_investigate_module_decides_and_a_missing_one_leaves_the_strict_check(conn, env, tmp_path, monkeypatch):
     module = types.ModuleType("eos_kb.comms.investigate")
-    module.INVESTIGATION_SERVERS = ("ctrlb",)
-    module.investigation_findings = lambda calls: ["ctrlb: fake finding"] if any("search_logs" in c.name for c in calls) else []
+    module.INVESTIGATION_SERVERS = ("sample-logs",)
+    module.investigation_findings = lambda calls, profile="work": ["sample-logs: fake finding"] if any("search_logs" in c.name for c in calls) else []
     module.investigation_context = lambda cfg: {"fake": True}
     monkeypatch.setitem(sys.modules, "eos_kb.comms.investigate", module)
-    result, fake = research(conn, env, tmp_path, (CTRLB_SEARCH, {}))
+    result, fake = research(conn, env, tmp_path, (LOGS_SEARCH, {}))
     assert result.status == "violated" and "fake finding" in rows(conn)[0]["note"]
     assert '"fake": true' in fake.requests[0].prompt
     monkeypatch.setitem(sys.modules, "eos_kb.comms.investigate", None)  # import fails: strict generic check
-    result, _ = research(conn, env, tmp_path, (CTRLB_COMPARE, {}))
+    result, _ = research(conn, env, tmp_path, (LOGS_COMPARE, {}))
     assert result.status == "violated", rows(conn)[-1]["note"]
 
 
@@ -150,7 +152,7 @@ def test_a_claimed_check_without_a_tool_call_flags_the_card_and_makes_the_run_pa
     assert "alert state" not in card["remark"]  # a not_checked entry claims nothing
 
 
-SCHEMA_REF = "@data_layer.tool.nova_get_schema_change"
+SCHEMA_REF = "@sample_data.tool.sample_get_schema_change"
 
 
 def one_check(what):
@@ -160,8 +162,8 @@ def one_check(what):
 @pytest.mark.parametrize("what, use", [
     ("PR 42 status", ("Bash", {"command": "gh pr view 42 --json state"})),
     ("PR 42 status", ("Bash", {"command": "gh pr checks 42"})),
-    ("prod error rate", (CTRLB_SEARCH, {"query": "x"})),
-    ("schema change 77 status", ("mcp__nova-gateway__nova_call", {"ref": SCHEMA_REF, "params": {"id": "77"}}))])
+    ("prod error rate", (LOGS_SEARCH, {"query": "x"})),
+    ("schema change 77 status", ("mcp__sample-gateway__sample_call", {"ref": SCHEMA_REF, "params": {"id": "77"}}))])
 def test_a_matching_call_verifies_the_check(conn, env, tmp_path, what, use):  # fails on main only for the investigation cases
     result, _ = card_run(conn, env, tmp_path, use, checks=one_check(what))
     assert result.status == "ok", rows(conn)[0]["note"]
@@ -169,7 +171,7 @@ def test_a_matching_call_verifies_the_check(conn, env, tmp_path, what, use):  # 
 
 
 @pytest.mark.parametrize("what, use", [
-    ("PR 42 status", (CTRLB_SEARCH, {"query": "x"})),  # a logs call does not verify a PR check
+    ("PR 42 status", (LOGS_SEARCH, {"query": "x"})),  # a logs call does not verify a PR check
     ("PR 42 status", (GATEWAY_WHOAMI, {})),
     ("prod error rate", ("Bash", {"command": "gh pr view 42"}))])
 def test_a_call_of_the_wrong_kind_flags_the_check(conn, env, tmp_path, what, use):  # fails on main
@@ -206,9 +208,9 @@ def research_cfg(**card):
 def test_card_research_settings_carry_the_investigation_guard(conn, env, tmp_path):  # fails on main
     _, fake = research(conn, env, tmp_path, cfg=research_cfg())
     settings = settings_of(fake.requests[0])
-    assert "mcp__ctrlb__create_alert_rule" in settings["permissions"]["deny"]
-    assert "mcp__nova-gateway__nova_upsert_provider" in settings["permissions"]["deny"]
-    assert settings["hooks"]["PreToolUse"][0]["matcher"] == "mcp__(nova-gateway|ctrlb)__.*"
+    assert "mcp__sample-logs__create_alert_rule" in settings["permissions"]["deny"]
+    assert "mcp__sample-gateway__sample_upsert_provider" in settings["permissions"]["deny"]
+    assert settings["hooks"]["PreToolUse"][0]["matcher"] == "mcp__(sample-gateway|sample-logs)__.*"
     assert fake.requests[0].extra_args.count("--settings") == 1
 
 
@@ -221,34 +223,34 @@ def test_other_jobs_and_an_off_budget_get_no_guard(conn, env, tmp_path):  # fail
 
 
 def test_a_configured_subset_limits_the_guard(conn, env, tmp_path):  # fails on main
-    _, fake = research(conn, env, tmp_path, cfg=research_cfg(investigation_servers=("ctrlb",)))
+    _, fake = research(conn, env, tmp_path, cfg=research_cfg(investigation_servers=("sample-logs",)))
     settings = settings_of(fake.requests[0])
-    assert settings["hooks"]["PreToolUse"][0]["matcher"] == "mcp__ctrlb__.*"
-    assert all(d.startswith("mcp__ctrlb__") for d in settings["permissions"]["deny"])
+    assert settings["hooks"]["PreToolUse"][0]["matcher"] == "mcp__sample-logs__.*"
+    assert all(d.startswith("mcp__sample-logs__") for d in settings["permissions"]["deny"])
 
 
 def test_budget_zero_makes_any_call_on_an_investigation_server_a_violation(conn, env, tmp_path):  # fails on main
-    result, _ = research(conn, env, tmp_path, (CTRLB_SEARCH, {"query": "x"}),
+    result, _ = research(conn, env, tmp_path, (LOGS_SEARCH, {"query": "x"}),
                          cfg=research_cfg(investigate_max_calls=0))
     assert result.status == "violated" and "investigation is off" in rows(conn)[0]["note"]
 
 
 def test_a_configured_subset_judges_only_its_servers_as_investigation(conn, env, tmp_path):
-    cfg = research_cfg(investigation_servers=("ctrlb",))
-    result, _ = research(conn, env, tmp_path, (CTRLB_SEARCH, {"query": "x"}), cfg=cfg)
+    cfg = research_cfg(investigation_servers=("sample-logs",))
+    result, _ = research(conn, env, tmp_path, (LOGS_SEARCH, {"query": "x"}), cfg=cfg)
     assert result.status == "ok"
 
 
 def test_calls_over_the_budget_make_the_run_partial(conn, env, tmp_path):  # fails on main
     cfg = research_cfg(investigate_max_calls=2)
-    result, _ = research(conn, env, tmp_path, *[(CTRLB_SEARCH, {"query": str(i)}) for i in range(3)], cfg=cfg)
+    result, _ = research(conn, env, tmp_path, *[(LOGS_SEARCH, {"query": str(i)}) for i in range(3)], cfg=cfg)
     assert result.status == "partial"
     assert "investigation budget exceeded: 3 calls for 0 cards" in rows(conn)[0]["note"]
 
 
 def test_calls_within_the_budget_stay_ok(conn, env, tmp_path):
     cfg = research_cfg(investigate_max_calls=2)
-    result, _ = research(conn, env, tmp_path, *[(CTRLB_SEARCH, {"query": str(i)}) for i in range(2)], cfg=cfg)
+    result, _ = research(conn, env, tmp_path, *[(LOGS_SEARCH, {"query": str(i)}) for i in range(2)], cfg=cfg)
     assert result.status == "ok"
 
 
@@ -257,12 +259,12 @@ def test_the_budget_scales_with_the_cards_written(conn, env, tmp_path):  # fails
     def cards(request):
         put_card(conn, 1, [], "C0TEST0001:1.1")
         put_card(conn, 1, [], "C0TEST0001:2.2")
-    result, _ = research(conn, env, tmp_path, *[(CTRLB_SEARCH, {"query": str(i)}) for i in range(4)],
+    result, _ = research(conn, env, tmp_path, *[(LOGS_SEARCH, {"query": str(i)}) for i in range(4)],
                          cfg=cfg, before=cards)
     assert result.status == "ok", rows(conn)[0]["note"]
 
 
 def test_a_budget_overrun_never_downgrades_a_violation(conn, env, tmp_path):
     cfg = research_cfg(investigate_max_calls=1)
-    result, _ = research(conn, env, tmp_path, (CTRLB_SEARCH, {}), (CTRLB_SEARCH, {}), (CTRLB_CREATE, {}), cfg=cfg)
+    result, _ = research(conn, env, tmp_path, (LOGS_SEARCH, {}), (LOGS_SEARCH, {}), (LOGS_CREATE, {}), cfg=cfg)
     assert result.status == "violated"

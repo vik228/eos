@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from investigation_support import neutral_policy, READ_TOOLS, CALL_TOOL, CALL_READ_REFS
+
 import json
 from pathlib import Path
 
@@ -14,7 +16,7 @@ SLACK, COMMS = "claude.ai Slack", "claude.ai comms"
 
 def argv(tmp_path, keep=(SLACK, COMMS), **kw):
     cache = tmp_path / "servers.json"
-    harness.remember_servers(cache, [SLACK, COMMS, "claude.ai Gmail", "ctrlb"])
+    harness.remember_servers(cache, [SLACK, COMMS, "claude.ai Gmail", "sample-logs"])
     return harness.launch_options("claude", keep, cache, wait_seconds=60, **kw)[0]
 
 
@@ -46,7 +48,7 @@ def test_plugins_are_disabled_in_the_single_settings_argument(tmp_path):  # fail
     assert args.count("--settings") == 1
     settings = json.loads(args[args.index("--settings") + 1])
     assert settings["enabledPlugins"] == {"data@m": False}
-    assert settings["deniedMcpServers"] == [{"serverName": "claude.ai Gmail"}, {"serverName": "ctrlb"}]
+    assert settings["deniedMcpServers"] == [{"serverName": "claude.ai Gmail"}, {"serverName": "sample-logs"}]
 
 
 def test_trim_without_a_server_list_has_no_denied_servers_but_still_trims(tmp_path):  # fails on main
@@ -71,21 +73,21 @@ def test_investigation_guard_goes_into_the_one_settings_argument(tmp_path):  # f
     config = tmp_path / "cfg"
     config.mkdir()
     (config / "settings.json").write_text(json.dumps({"enabledPlugins": {"data@m": True}}))
-    args = argv(tmp_path, keep=(SLACK, COMMS, "ctrlb"), trim=True, config_dir=config,
-                investigation_servers=("nova-gateway", "ctrlb"))
+    args = argv(tmp_path, keep=(SLACK, COMMS, "sample-logs"), trim=True, config_dir=config,
+                investigation_servers=("sample-gateway", "sample-logs"))
     assert args.count("--settings") == 1 and args.index("--settings") < args.index("--disallowedTools")
     settings = json.loads(args[args.index("--settings") + 1])
     assert settings["enabledPlugins"] == {"data@m": False}
     assert settings["deniedMcpServers"] == [{"serverName": "claude.ai Gmail"}]
     deny = settings["permissions"]["deny"]
-    assert "mcp__ctrlb__create_alert_rule" in deny and "mcp__nova-gateway__nova_dry_run" in deny
-    assert "mcp__ctrlb__preview_alert_rule" not in deny and "mcp__ctrlb__validate_dashboard" not in deny
-    assert "mcp__ctrlb__search_logs" not in deny and "mcp__nova-gateway__nova_call" not in deny
+    assert "mcp__sample-logs__create_alert_rule" in deny and "mcp__sample-gateway__sample_dry_run" in deny
+    assert "mcp__sample-logs__preview_alert_rule" not in deny and "mcp__sample-logs__validate_dashboard" not in deny
+    assert "mcp__sample-logs__search_logs" not in deny and "mcp__sample-gateway__sample_call" not in deny
     (entry,) = settings["hooks"]["PreToolUse"]
-    assert entry["matcher"] == "mcp__(nova-gateway|ctrlb)__.*"
+    assert entry["matcher"] == "mcp__(sample-gateway|sample-logs)__.*"
     (hook,) = entry["hooks"]
     assert hook["type"] == "command"
-    assert hook["command"] == f"{shlex.quote(os.path.abspath(sys.executable))} -m eos_kb.comms.investigate_hook || exit 2"
+    assert hook["command"] == f"{shlex.quote(os.path.abspath(sys.executable))} -m eos_kb.comms.investigate_hook work || exit 2"
     assert "onFailure" not in hook and set(hook) == {"type", "command", "timeout"}
     assert len(args[args.index("--disallowedTools") + 1]) <= 200
 
@@ -93,11 +95,11 @@ def test_investigation_guard_goes_into_the_one_settings_argument(tmp_path):  # f
 def test_the_hook_matcher_is_a_regex_that_covers_every_tool_of_the_servers(tmp_path):  # fails on main
     import re
 
-    args = argv(tmp_path, trim=True, investigation_servers=("nova-gateway", "ctrlb"))
+    args = argv(tmp_path, trim=True, investigation_servers=("sample-gateway", "sample-logs"))
     matcher = json.loads(args[args.index("--settings") + 1])["hooks"]["PreToolUse"][0]["matcher"]
-    for name in ("mcp__ctrlb__x", "mcp__nova-gateway__brand_new_write"):
+    for name in ("mcp__sample-logs__x", "mcp__sample-gateway__brand_new_write"):
         assert re.fullmatch(matcher, name)
-    for name in ("mcp__claude_ai_Slack__x", "Bash", "mcp__ctrlbx__a"):
+    for name in ("mcp__claude_ai_Slack__x", "Bash", "mcp__sample-logsx__a"):
         assert not re.fullmatch(matcher, name)
 
 
@@ -108,14 +110,14 @@ def test_no_guard_without_investigation_servers_or_trim(tmp_path):  # passes on 
 
 
 def test_guard_works_with_no_server_list(tmp_path):  # fails on main
-    args = argv(tmp_path, keep=None, trim=True, investigation_servers=("ctrlb",))
+    args = argv(tmp_path, keep=None, trim=True, investigation_servers=("sample-logs",))
     settings = json.loads(args[args.index("--settings") + 1])
     assert set(settings) == {"permissions", "hooks"}
 
 
 def test_codex_gets_no_guard(tmp_path):  # passes on main
     assert harness.launch_options("codex", (SLACK,), tmp_path / "s.json", wait_seconds=60, trim=True,
-                                  investigation_servers=("ctrlb",)) == ([], {})
+                                  investigation_servers=("sample-logs",)) == ([], {})
 
 
 # token report
@@ -181,7 +183,7 @@ def _hook_command(python):
     import shlex
     import sys
 
-    command = harness.investigation_guard(("nova-gateway",))["hooks"]["PreToolUse"][0]["hooks"][0]["command"]
+    command = harness.investigation_guard(("sample-gateway",))["hooks"]["PreToolUse"][0]["hooks"][0]["command"]
     return command.replace(shlex.quote(os.path.abspath(sys.executable)), shlex.quote(python), 1)
 
 
@@ -199,8 +201,8 @@ def _run_command(command, tool, tool_input, env=None):
 def test_hook_command_blocks_a_write_ref():
     import sys
 
-    done = _run_command(_hook_command(sys.executable), "mcp__nova-gateway__nova_call",
-                        {"ref": "@data_layer.tool.nova_approve_schema_change#/nova_get_schema_change"})
+    done = _run_command(_hook_command(sys.executable), "mcp__sample-gateway__sample_call",
+                        {"ref": "@sample_data.tool.sample_approve_schema_change#/sample_get_schema_change"})
     assert done.returncode == 0 and json.loads(done.stdout)["hookSpecificOutput"]["permissionDecision"] == "deny"
 
 
@@ -208,18 +210,18 @@ def test_hook_command_allows_a_read_and_ignores_other_tools():
     import sys
 
     command = _hook_command(sys.executable)
-    read = _run_command(command, "mcp__nova-gateway__nova_call", {"ref": "@data_layer.schema_change.get", "params": {}})
+    read = _run_command(command, "mcp__sample-gateway__sample_call", {"ref": "@sample_data.schema_change.get", "params": {}})
     assert read.returncode == 0 and "deny" not in read.stdout
     other = _run_command(command, "Bash", {"command": "ls"})
     assert other.returncode == 0 and other.stdout == "" and other.stderr == ""
 
 
 def test_hook_command_exits_2_when_the_module_cannot_be_imported():
-    done = _run_command(_hook_command("/usr/bin/python3"), "mcp__nova-gateway__nova_call", {"ref": "@evil.write"},
+    done = _run_command(_hook_command("/usr/bin/python3"), "mcp__sample-gateway__sample_call", {"ref": "@evil.write"},
                         env={"PATH": "/usr/bin:/bin"})
     assert done.returncode == 2 and "deny" not in done.stdout
 
 
 def test_hook_command_exits_2_when_the_interpreter_is_missing():
-    done = _run_command(_hook_command("/nonexistent/python"), "mcp__nova-gateway__nova_call", {"ref": "@x"})
+    done = _run_command(_hook_command("/nonexistent/python"), "mcp__sample-gateway__sample_call", {"ref": "@x"})
     assert done.returncode == 2

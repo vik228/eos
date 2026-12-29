@@ -417,7 +417,6 @@ def _describe(exc: BaseException, cfg: CommsConfig | None = None) -> str:
     return f"{name}: {detail}" if detail else name
 
 
-DEFAULT_INVESTIGATION_SERVERS = ("nova-gateway", "ctrlb")
 
 
 def _investigate() -> Any:
@@ -429,7 +428,9 @@ def _investigate() -> Any:
 
 
 def _investigation_servers(cfg: CommsConfig) -> tuple[str, ...]:
-    return tuple(getattr(cfg.card, "investigation_servers", DEFAULT_INVESTIGATION_SERVERS))
+    from .investigation_policy import policy
+    allowed = policy(cfg.profile)[0]['servers']
+    return tuple(s for s in cfg.card.investigation_servers if s in allowed)
 
 
 def effective_servers(cfg: CommsConfig, job: JobConfig) -> tuple[str, ...] | None:
@@ -439,13 +440,14 @@ def effective_servers(cfg: CommsConfig, job: JobConfig) -> tuple[str, ...] | Non
     When no other job names a KB server there is nothing to derive it from, so every server is kept: a card
     run that cannot reach the KB is worse than one with extra connectors.
     """
-    if job.mcp_servers is not None or job.name != "card_research":
+    if job.name != "card_research":
         return job.mcp_servers
     sources = tuple(src.server for src in cfg.sources.values() if src.server)
     kb = [n for other in cfg.jobs.values() if other.name != job.name for n in other.mcp_servers or ()
           if n not in sources]
-    if not kb:
-        return None
+    if job.mcp_servers is not None:
+        allowed = set(sources) | set(kb) | set(_investigation_servers(cfg))
+        return tuple(s for s in job.mcp_servers if s in allowed)
     keep: list[str] = []
     investigating = getattr(cfg.card, "investigate_max_calls", 1) > 0
     for name in (*sources, *kb, *(_investigation_servers(cfg) if investigating else ())):
@@ -473,7 +475,7 @@ def _card_post_violations(cfg: CommsConfig, job: JobConfig, calls: Any) -> tuple
     """For card_research: the calls the generic post check still judges, and the investigation findings.
 
     A call on an investigation server is judged by `investigate` alone (its read tools are reads whatever
-    their names, a write tool or a non-read `nova_call` ref is a finding). Without that module nothing is
+    their names, a write tool or an unlisted call ref is a finding). Without that module nothing is
     taken out and the generic check stays strict.
     """
     inv = _investigate() if job.name == "card_research" else None
@@ -482,7 +484,7 @@ def _card_post_violations(cfg: CommsConfig, job: JobConfig, calls: Any) -> tuple
     servers = {normalize_server(s) for s in _investigation_servers(cfg)}
     on = lambda c: bool((p := split_mcp_name(c.name)) and normalize_server(p[0]) in servers)  # noqa: E731
     rest = [c for c in calls if not on(c)]
-    findings = list(inv.investigation_findings(calls))
+    findings = list(inv.investigation_findings(calls, cfg.profile))
     if getattr(cfg.card, "investigate_max_calls", 1) == 0:  # investigation is off: any call on these servers is out
         findings = [f"{split_mcp_name(c.name)[0]}: called {split_mcp_name(c.name)[1]}, investigation is off"  # type: ignore[index]
                      for c in calls if on(c)]
@@ -580,7 +582,7 @@ def _unread_card_notes(conn: sqlite3.Connection, cfg: CommsConfig, run_id: int, 
                   for card_id, threads in findings]
     checks = getattr(card_reads, "unverified_checks", None)
     if checks is not None:
-        unverified = checks(conn, log.tool_calls, cfg.filters, _investigation_servers(cfg), window)
+        unverified = checks(conn, log.tool_calls, cfg.filters, _investigation_servers(cfg), window, profile=cfg.profile)
         card_reads.flag_unverified_checks(conn, unverified, run_id)
         notes += [f"card {card_id} flagged: check not verified ({len(whats)})" for card_id, whats in unverified]
     resolves = getattr(card_reads, "unread_resolves", None)
@@ -614,7 +616,7 @@ def _attempt(conn: sqlite3.Connection, cfg: CommsConfig, job: JobConfig, profile
                                        wait_seconds=cfg.harness.mcp_startup_wait_seconds,
                                        codex_home=codex_home, trim=True,
                                        config_dir=_claude_config_dir(profile, environ),
-                                       investigation_servers=kept_investigation_servers(cfg, job))
+                                       investigation_servers=kept_investigation_servers(cfg, job), profile=cfg.profile)
     if pick.agent == "codex" and keep is not None and codex_home is not None:
         pre_notes += tuple(f"codex server left enabled (name not settable): {name[:60]}"
                            for name in harness.codex_unsettable(keep, codex_home))
@@ -785,6 +787,11 @@ def _run_agent(conn: sqlite3.Connection, cfg: CommsConfig, job: JobConfig, profi
     if job.name in REINDEX_BEFORE:
         failure, _summary = refresh_case_index(conn, profile, environ, now)
         pre_notes = (failure,) if failure else ()
+    if job.name == 'card_research':
+        from .investigation_policy import policy
+        reason = policy(cfg.profile)[1]
+        if reason:
+            pre_notes += (reason,)
     first = _attempt(conn, cfg, job, profile, pick, 1, now, run, clock, skill, extras, cache, pre_notes,
                      environ)
     result = RunResult(job.name, first.status, run_ids=[first.run_id])
@@ -881,7 +888,7 @@ def _plan(conn: sqlite3.Connection, cfg: CommsConfig, job: JobConfig, profile: s
                                        wait_seconds=cfg.harness.mcp_startup_wait_seconds,
                                        codex_home=_codex_home(pick.agent, profile), trim=True,
                                        config_dir=_claude_config_dir(profile, environ),
-                                       investigation_servers=kept_investigation_servers(cfg, job))
+                                       investigation_servers=kept_investigation_servers(cfg, job), profile=cfg.profile)
     command, _, _ = _build_agent_command(profile=profile, agent=pick.agent, name=f"comms-{job.name}",
                                          session_id="dry-run", prompt=short, model=pick.model,
                                          skip_git_repo_check=(pick.agent == "codex"), extra_args=args)
