@@ -46,6 +46,12 @@ Codex writes its token count after the tool call, so there both limits act one c
 
 `scripts/eos-launch-report snapshot` adds one line of numbers for today to `~/.local/state/eos/usage-daily.jsonl`. `scripts/eos-launch-report week --baseline <summary.md>` prints the last 7 days. It reads local logs, calls no model and sends nothing. The Codex weekly percent comes from the logs. The Claude one is added by `snapshot` from `claude -p /usage` when that prints it, and is left out otherwise.
 
+Optional comms jobs `usage_snapshot` (code, daily) and `usage_report` (one small agent,
+Friday 09:00 in the delivery time zone) use the existing scheduler and install command.
+Both are off until named in the comms config. See the commented example for the job
+keys and optional `baseline` file. The script prepares the report; the agent only posts
+it unchanged to the self channel, with the same post guard as `batch_notify`.
+
 Decisions are logged to `~/.local/state/eos/launch-policy.jsonl` (time, check, harness, type, model, decision, reason, run id). Prompt and command text are not logged.
 
 Not covered: your own terminal, the Claude `Workflow` tool, launches inside scripts that the agent only calls by name, and the KB capture hooks.

@@ -57,6 +57,31 @@ def test_interval_and_fixed_schedules():
     assert times("weekly fri 16:30", ()) == [(16, 30, 4)]
 
 
+def test_optional_usage_jobs_render_with_existing_templates(tmp_path):
+    from dataclasses import replace
+
+    c, e = cfg(), env(tmp_path)
+    jobs = {
+        "usage_snapshot": JobConfig("usage_snapshot", "daily 23:55", "code"),
+        "usage_report": JobConfig("usage_report", "weekly fri 09:00", "agent", size="small",
+                                  skill="comms-usage-report", post="self_channel_only", fallback=False),
+    }
+    c = replace(c, jobs=jobs)
+    scheduled, skipped = schedule._scheduled_jobs(c)
+    assert {j.name for j in scheduled} == set(jobs) and not skipped
+    for name, expected, systemd in [
+        ("usage_snapshot", {"Hour": 18, "Minute": 25}, "OnCalendar=*-*-* 23:55:00 Asia/Kolkata"),
+        ("usage_report", {"Weekday": 5, "Hour": 3, "Minute": 30}, "OnCalendar=Fri *-*-* 09:00:00 Asia/Kolkata"),
+    ]:
+        job = jobs[name]
+        resolved = schedule.resolve_schedule(job, c.delivery.batch_times)
+        plist = plistlib.loads(schedule.render_plist(c, job, resolved, e, UTC).encode())
+        assert plist["StartCalendarInterval"] == [expected]
+        assert plist["ProgramArguments"][-1] == name
+        service, timer = schedule.render_systemd(c, job, resolved, e)
+        assert systemd in timer and f'"{name}"' in service
+
+
 def test_timezone_conversion_to_local_zone():
     entry = schedule.CalendarTime(10, 0)
     assert schedule.to_local(entry, "Asia/Kolkata", UTC) == schedule.CalendarTime(4, 30)
