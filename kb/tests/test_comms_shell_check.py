@@ -7,7 +7,7 @@ import pytest
 from eos_kb.comms.agent_log import ToolCall, find_post_violations
 
 SELF = "self-dm"
-LINK = "https://example.slack.com/archives/C0TEST0001/p1796917468668409"
+LINK = "https://example.slack.com/archives/C0TEST0001/p1700000000000001"
 JSON = '{"id":"C0TEST0001:1.2","permalink":"' + LINK + '"}'
 
 

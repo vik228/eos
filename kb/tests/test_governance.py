@@ -73,7 +73,7 @@ def test_capture_review_and_promote_are_hash_bound(
     assert proposal.base_target_hash is None
     assert proposal.proposed_result_hash.startswith("sha256:")
     assert proposal.proposal_hash.startswith("sha256:")
-    reviewed = review_proposal(root, proposal.proposal_id, actor="Vikas", session_id="parent", decision="accepted")
+    reviewed = review_proposal(root, proposal.proposal_id, actor="Owner", session_id="parent", decision="accepted")
     assert reviewed.proposal_hash == proposal.proposal_hash
     source_root = tmp_path / "source"
     source_root.mkdir()
@@ -120,7 +120,7 @@ def test_direct_change_approval_is_bound_to_exact_current_hash(tmp_path: Path) -
     before_review = validate_bundle(root, strict=True)
     assert "unreviewed_direct_change" in {error.code for error in before_review.errors}
 
-    approval = review_direct_change(root, "concept.md", actor="Vikas", session_id="parent")
+    approval = review_direct_change(root, "concept.md", actor="Owner", session_id="parent")
     assert approval["base_target_hash"] == approval["proposed_result_hash"]
     after_review = validate_bundle(root, strict=True)
     assert "unreviewed_direct_change" not in {error.code for error in after_review.errors}
@@ -154,7 +154,7 @@ def test_promotion_failure_restores_source_proposal_and_derived_state(
         "---\ntype: Decision\ntitle: Service\nresource: kb:demo/service\n---\nUpdated\n",
     )
     proposal = capture_proposal(root, target="projects/demo/service.md", proposal_file=proposal_file, session_id="parent")
-    review_proposal(root, proposal.proposal_id, actor="Vikas", session_id="parent", decision="accepted")
+    review_proposal(root, proposal.proposal_id, actor="Owner", session_id="parent", decision="accepted")
     state = state_directory(root)
     proposal_path = root / ".eos" / "proposals" / f"{proposal.proposal_id}.json"
     before = {
@@ -187,7 +187,7 @@ def test_changed_proposal_is_rejected_at_review(tmp_path: Path) -> None:
     payload["summary"] = "tampered"
     stored.write_text(json.dumps(payload, sort_keys=True))
     with pytest.raises(GovernanceError, match="proposal_hash_mismatch"):
-        review_proposal(root, proposal.proposal_id, actor="Vikas", session_id="parent", decision="accepted")
+        review_proposal(root, proposal.proposal_id, actor="Owner", session_id="parent", decision="accepted")
 
 
 def test_child_session_cannot_promote(tmp_path: Path) -> None:
@@ -197,7 +197,7 @@ def test_child_session_cannot_promote(tmp_path: Path) -> None:
     proposal_file = tmp_path / "proposal.yaml"
     _proposal_input(proposal_file, "new\n")
     proposal = capture_proposal(root, target="concept.md", proposal_file=proposal_file, session_id="child")
-    review_proposal(root, proposal.proposal_id, actor="Vikas", session_id="child", decision="accepted")
+    review_proposal(root, proposal.proposal_id, actor="Owner", session_id="child", decision="accepted")
     with pytest.raises(GovernanceError) as raised:
         promote_proposal(root, proposal.proposal_id, session_id="child")
     assert raised.value.code == "governance.child_session_forbidden"
@@ -271,7 +271,7 @@ def test_promote_refuses_new_doc_without_freshness(tmp_path: Path) -> None:
     result = "---\ntype: Decision\ntitle: Service\nresource: kb:demo/service\n---\n# Service\nCurrent behavior.\n"
     _proposal_input(proposal_file, result)
     proposal = capture_proposal(root, target="projects/demo/service.md", proposal_file=proposal_file, session_id="parent")
-    review_proposal(root, proposal.proposal_id, actor="Vikas", session_id="parent", decision="accepted")
+    review_proposal(root, proposal.proposal_id, actor="Owner", session_id="parent", decision="accepted")
     source_root = tmp_path / "source"
     source_root.mkdir()
     with pytest.raises(GovernanceError) as raised:
@@ -299,7 +299,7 @@ def test_promote_writes_hash_bound_review_event(tmp_path: Path) -> None:
     )
     _proposal_input(proposal_file, result)
     proposal = capture_proposal(root, target="projects/demo/service.md", proposal_file=proposal_file, session_id="parent")
-    review_proposal(root, proposal.proposal_id, actor="Vikas", session_id="parent", decision="accepted")
+    review_proposal(root, proposal.proposal_id, actor="Owner", session_id="parent", decision="accepted")
     source_root = tmp_path / "source"
     source_root.mkdir()
     promoted = promote_proposal(root, proposal.proposal_id, session_id="parent", source_root=source_root)
@@ -327,7 +327,7 @@ def test_direct_change_approval_writes_no_review_event(tmp_path: Path) -> None:
     text = "---\ntype: Decision\ntitle: Concept\nresource: kb:concept\nfreshness: tracked\nreview_every: 30d\n---\nOriginal\n"
     target.write_text(text, encoding="utf-8")
     index_bundle(root)
-    review_direct_change(root, "concept.md", actor="Vikas", session_id="parent")
+    review_direct_change(root, "concept.md", actor="Owner", session_id="parent")
     # Self-approval records the acceptance but writes no review event, so it
     # must not move expiry. The ledger file exists (empty) from activation.
     assert (root / ".eos" / "reviews.jsonl").read_text(encoding="utf-8") == ""
@@ -359,13 +359,13 @@ def test_direct_change_approval_does_not_reset_expiry(tmp_path: Path) -> None:
     )
     _proposal_input(proposal_file, result)
     proposal = capture_proposal(root, target="projects/demo/service.md", proposal_file=proposal_file, session_id="parent")
-    review_proposal(root, proposal.proposal_id, actor="Vikas", session_id="parent", decision="accepted")
+    review_proposal(root, proposal.proposal_id, actor="Owner", session_id="parent", decision="accepted")
     promote_proposal(root, proposal.proposal_id, session_id="parent", source_root=source_root)
 
     expired_at = datetime.now(timezone.utc) + timedelta(days=40)
     assert audit_freshness(root, source_root, now=expired_at).time[0].state == "stale"
     # Approving the stale content directly changes nothing about expiry.
-    review_direct_change(root, "projects/demo/service.md", actor="Vikas", session_id="parent")
+    review_direct_change(root, "projects/demo/service.md", actor="Owner", session_id="parent")
     reread = audit_freshness(root, source_root, now=expired_at)
     assert reread.time[0].state == "stale"
 
@@ -383,7 +383,7 @@ def test_promote_normalizes_absolute_and_dot_targets(tmp_path: Path) -> None:
     _proposal_input(proposal_file, result)
     absolute = (root / "projects" / "demo" / "service.md").as_posix()
     proposal = capture_proposal(root, target=absolute, proposal_file=proposal_file, session_id="parent")
-    review_proposal(root, proposal.proposal_id, actor="Vikas", session_id="parent", decision="accepted")
+    review_proposal(root, proposal.proposal_id, actor="Owner", session_id="parent", decision="accepted")
     source_root = tmp_path / "source"
     source_root.mkdir()
     assert promote_proposal(root, proposal.proposal_id, session_id="parent", source_root=source_root).state is ProposalState.PROMOTED
@@ -393,7 +393,7 @@ def test_promote_normalizes_absolute_and_dot_targets(tmp_path: Path) -> None:
     proposal_file2 = tmp_path / "proposal2.yaml"
     _proposal_input(proposal_file2, result.replace("Current behavior.", "Second behavior."))
     dotted = capture_proposal(root, target="./projects/demo/service.md", proposal_file=proposal_file2, session_id="parent")
-    review_proposal(root, dotted.proposal_id, actor="Vikas", session_id="parent", decision="accepted")
+    review_proposal(root, dotted.proposal_id, actor="Owner", session_id="parent", decision="accepted")
     assert promote_proposal(root, dotted.proposal_id, session_id="parent", source_root=source_root).state is ProposalState.PROMOTED
     lines = (root / ".eos" / "reviews.jsonl").read_text(encoding="utf-8").splitlines()
     assert json_module.loads(lines[-1])["target"] == "projects/demo/service.md"
@@ -406,7 +406,7 @@ def test_direct_change_normalizes_dot_target(tmp_path: Path) -> None:
     target = root / "concept.md"
     target.write_text("---\ntype: Decision\ntitle: Concept\nresource: kb:concept\n---\nOriginal\n", encoding="utf-8")
     index_bundle(root)
-    record = review_direct_change(root, "./concept.md", actor="Vikas", session_id="parent")
+    record = review_direct_change(root, "./concept.md", actor="Owner", session_id="parent")
     assert record["proposal_id"] == "direct-change:concept.md"
 
 
@@ -421,7 +421,7 @@ def test_promote_existing_untagged_doc_needs_no_contract(tmp_path: Path) -> None
     result = "---\ntype: Decision\ntitle: Service\nresource: kb:demo/service\n---\nUpdated\n"
     _proposal_input(proposal_file, result)
     proposal = capture_proposal(root, target="projects/demo/service.md", proposal_file=proposal_file, session_id="parent")
-    review_proposal(root, proposal.proposal_id, actor="Vikas", session_id="parent", decision="accepted")
+    review_proposal(root, proposal.proposal_id, actor="Owner", session_id="parent", decision="accepted")
     source_root = tmp_path / "source"
     source_root.mkdir()
     assert promote_proposal(root, proposal.proposal_id, session_id="parent", source_root=source_root).state is ProposalState.PROMOTED
@@ -435,7 +435,7 @@ def test_promote_without_gate_fails_closed(tmp_path: Path) -> None:
     result = "---\ntype: Decision\ntitle: Service\nresource: kb:demo/service\nfreshness: historical\n---\n# Service\nCurrent behavior.\n"
     _proposal_input(proposal_file, result)
     proposal = capture_proposal(root, target="projects/demo/service.md", proposal_file=proposal_file, session_id="parent")
-    review_proposal(root, proposal.proposal_id, actor="Vikas", session_id="parent", decision="accepted")
+    review_proposal(root, proposal.proposal_id, actor="Owner", session_id="parent", decision="accepted")
     source_root = tmp_path / "source"
     source_root.mkdir()
     with pytest.raises(GovernanceError) as raised:
@@ -453,7 +453,7 @@ def test_promote_with_corrupt_gate_fails_closed(tmp_path: Path) -> None:
     result = "---\ntype: Decision\ntitle: Service\nresource: kb:demo/service\nfreshness: historical\n---\n# Service\nCurrent behavior.\n"
     _proposal_input(proposal_file, result)
     proposal = capture_proposal(root, target="projects/demo/service.md", proposal_file=proposal_file, session_id="parent")
-    review_proposal(root, proposal.proposal_id, actor="Vikas", session_id="parent", decision="accepted")
+    review_proposal(root, proposal.proposal_id, actor="Owner", session_id="parent", decision="accepted")
     source_root = tmp_path / "source"
     source_root.mkdir()
     with pytest.raises(GovernanceError) as raised:
@@ -489,7 +489,7 @@ def test_promote_refuses_untagged_new_doc_elsewhere_in_bundle(tmp_path: Path) ->
     )
     _proposal_input(proposal_file, result)
     proposal = capture_proposal(root, target="projects/demo/router.md", proposal_file=proposal_file, session_id="parent")
-    review_proposal(root, proposal.proposal_id, actor="Vikas", session_id="parent", decision="accepted")
+    review_proposal(root, proposal.proposal_id, actor="Owner", session_id="parent", decision="accepted")
     source_root = tmp_path / "source"
     source_root.mkdir()
     with pytest.raises(GovernanceError) as raised:

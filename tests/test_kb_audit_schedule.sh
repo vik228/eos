@@ -15,7 +15,7 @@ SH
 chmod +x "$tmp/bin/kb"
 export HOME="$tmp/home" EOS_ROOT="$tmp/home/personal/eos" EOS_KB_COMMAND="$tmp/bin/kb" EOS_TEST_LOG="$tmp/audits.log" EOS_SKIP_LAUNCHCTL=1
 "$ROOT/scripts/install-kb-audit"
-plist="$HOME/Library/LaunchAgents/com.vikas.eos-kb-audit.plist"
+plist="$HOME/Library/LaunchAgents/org.eos.kb-audit.plist"
 plutil -lint "$plist" >/dev/null
 grep -q '<integer>21600</integer>' "$plist"
 "$ROOT/scripts/kb-audit-all"

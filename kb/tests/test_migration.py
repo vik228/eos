@@ -46,7 +46,7 @@ def _approval(root: Path, manifest: dict[str, object], *, session_root: Path | N
     record = record_migration_approval(
         root,
         manifest_hash=manifest_hash(manifest),
-        approved_by="Vikas",
+        approved_by="Owner",
         session_id=session["session_id"],
     )
     assert record["event"] == "migration_approval"
@@ -98,7 +98,7 @@ def test_migration_enriches_partial_legacy_frontmatter_without_rewriting_it(tmp_
         root,
         manifest,
         expected_hash=manifest_hash(manifest),
-        approved_by="Vikas",
+        approved_by="Owner",
         approval_session=_approval(root, manifest),
         receipt_out=receipt,
     )
@@ -139,7 +139,7 @@ def test_apply_and_rollback_preserve_bytes_permissions_and_unknown_files(tmp_pat
         root,
         manifest,
         expected_hash=digest,
-        approved_by="Vikas",
+        approved_by="Owner",
         approval_session=session_id,
         receipt_out=receipt,
     )
@@ -165,7 +165,7 @@ def test_interrupted_apply_restores_old_live_state(tmp_path: Path) -> None:
             root,
             manifest,
             expected_hash=manifest_hash(manifest),
-            approved_by="Vikas",
+            approved_by="Owner",
             approval_session=session_id,
             receipt_out=receipt,
             simulate_failure_after=1,
@@ -194,7 +194,7 @@ def test_inventory_and_round_trip_preserve_symlink_type_and_target(tmp_path: Pat
         root,
         manifest,
         expected_hash=digest,
-        approved_by="Vikas",
+        approved_by="Owner",
         approval_session=session_id,
         receipt_out=receipt,
     )
@@ -227,7 +227,7 @@ def test_apply_requires_valid_same_kb_session_and_exact_approval(
         record_migration_approval(
             root,
             manifest_hash=approval_hash,
-            approved_by="Vikas",
+            approved_by="Owner",
             session_id=session["session_id"],
         )
     receipt = tmp_path / "receipt.json"
@@ -237,7 +237,7 @@ def test_apply_requires_valid_same_kb_session_and_exact_approval(
             root,
             manifest,
             expected_hash=manifest_hash(manifest),
-            approved_by="Vikas",
+            approved_by="Owner",
             approval_session=approval_session,
             receipt_out=receipt,
         )
@@ -254,7 +254,7 @@ def test_apply_rejects_approval_from_another_kb(tmp_path: Path) -> None:
     record_migration_approval(
         other_root,
         manifest_hash=manifest_hash(manifest),
-        approved_by="Vikas",
+        approved_by="Owner",
         session_id=session["session_id"],
     )
 
@@ -263,7 +263,7 @@ def test_apply_rejects_approval_from_another_kb(tmp_path: Path) -> None:
             source_root,
             manifest,
             expected_hash=manifest_hash(manifest),
-            approved_by="Vikas",
+            approved_by="Owner",
             approval_session=session["session_id"],
             receipt_out=tmp_path / "receipt.json",
         )
@@ -284,7 +284,7 @@ def test_apply_rejects_file_replaced_by_symlink_even_when_bytes_match(tmp_path: 
             root,
             manifest,
             expected_hash=manifest_hash(manifest),
-            approved_by="Vikas",
+            approved_by="Owner",
             approval_session=session_id,
             receipt_out=tmp_path / "receipt.json",
         )
@@ -299,7 +299,7 @@ def test_apply_rejects_inactive_session_and_wrong_approver(tmp_path: Path) -> No
     record_migration_approval(
         root,
         manifest_hash=manifest_hash(manifest),
-        approved_by="Vikas",
+        approved_by="Owner",
         session_id=session["session_id"],
     )
     end_session(root, session["session_id"], exit_code=0)
@@ -309,7 +309,7 @@ def test_apply_rejects_inactive_session_and_wrong_approver(tmp_path: Path) -> No
             root,
             manifest,
             expected_hash=manifest_hash(manifest),
-            approved_by="Vikas",
+            approved_by="Owner",
             approval_session=session["session_id"],
             receipt_out=tmp_path / "inactive.json",
         )

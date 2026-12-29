@@ -91,7 +91,7 @@ Create a proposal rather than editing stable knowledge silently:
 
 ```bash
 kb propose --target projects/example/concept.md --proposal-file proposal.yaml --session "$SESSION_ID"
-kb review <proposal-id> --actor Vikas --session "$SESSION_ID" --decision accepted
+kb review <proposal-id> --actor Owner --session "$SESSION_ID" --decision accepted
 kb promote <proposal-id> --session "$SESSION_ID"
 ```
 
@@ -242,8 +242,8 @@ session for the same KB:
 ```bash
 kb session start --kb "$KB_ROOT" --cwd "$KB_ROOT" --agent operator --profile migration --json
 kb migrate verify-plan migration.json --print-hash
-kb migrate approve --kb "$KB_ROOT" --manifest migration.json --manifest-hash "$HASH" --approved-by Vikas --approval-session "$SESSION_ID"
-kb migrate apply --kb "$KB_ROOT" --manifest migration.json --manifest-hash "$HASH" --approved-by Vikas --approval-session "$SESSION_ID" --receipt-out receipt.json
+kb migrate approve --kb "$KB_ROOT" --manifest migration.json --manifest-hash "$HASH" --approved-by Owner --approval-session "$SESSION_ID"
+kb migrate apply --kb "$KB_ROOT" --manifest migration.json --manifest-hash "$HASH" --approved-by Owner --approval-session "$SESSION_ID" --receipt-out receipt.json
 ```
 
 Any source, scope, symlink target, approver, session, or manifest hash change

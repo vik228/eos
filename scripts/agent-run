@@ -18,7 +18,7 @@
 #       --dir /path/to/scratch                  # OR: plain dir for non-code briefs
 #       [--no-commit]                             # report-only: no commits or branches
 #       [--agent opencode --profile personal]     # antigravity and opencode run personal-only
-#       [--db nova_agent_xyz] [--subject "refactor: NOVA-26 ..."] [--effort medium]
+#       [--db example_agent_xyz] [--subject "refactor: TASK-26 ..."] [--effort medium]
 #       [--review <git range>] [--extra "more instructions"] [--tag c7f]
 #   agent-run status <run-id> | log <run-id> [-f] | wait <run-id> | stop <run-id> | list
 #
