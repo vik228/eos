@@ -1,0 +1,178 @@
+#!/usr/bin/env python3
+"""PreToolUse hook for Claude Code and Codex: an agent must name an allowed model when it starts another.
+
+Usage: eos-launch-hook claude|codex. Any fault of its own allows the call. See docs/LAUNCH_POLICY.md.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+import shlex
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "kb/src"))
+
+# Built-in Claude agent types that run on their own fixed model.
+OWN_MODEL_TYPES = {"statusline-setup"}
+WRAPPERS = set("env nohup time timeout nice exec command xargs caffeinate stdbuf sudo setsid".split())
+WRAPPERS |= set("then do else if while until ! {".split())
+CODEX_VALUE_FLAGS = set(
+    "-m --model -c --config -p --profile -C --cd -s --sandbox -a --ask-for-approval".split()
+)
+NO_WORK = {"-h", "--help", "-v", "-V", "--version"}
+
+
+def flag(args, *names):
+    for i, arg in enumerate(args):
+        for name in names:
+            if arg == name and i + 1 < len(args):
+                return args[i + 1]
+            if arg.startswith(name + "=") or (len(name) == 2 and arg.startswith(name) and len(arg) > 2):
+                return arg[len(name) :].lstrip("=")
+    return None
+
+
+def launches(command, depth=0):
+    """(harness, model or None) for every agent launch in a shell command."""
+    text = command.replace("\\\n", " ")
+    # Heredoc bodies and comments are data, not commands.
+    text = re.sub(r"<<-?[ \t]*(['\"]?)(\w+)\1([^\n]*)\n.*?^[ \t]*\2[ \t]*$", r"\3", text, flags=re.S | re.M)
+    text = re.sub(r"(?m)^\s*#.*$", "", text)
+    lexer = shlex.shlex(text, posix=True, punctuation_chars=";&|()<>\n")
+    lexer.whitespace, lexer.whitespace_split, lexer.commenters = " \t\r", True, ""
+    segments = [[]]
+    for token in lexer:
+        if set(token) <= set(";&|()\n"):
+            segments.append([])
+        else:
+            segments[-1].append(token)
+    found = []
+    for words in segments:
+        wrapped = False
+        while words and (
+            words[0] in WRAPPERS
+            or re.match(r"[A-Za-z_]\w*=", words[0])
+            or (wrapped and re.match(r"-|\d+[smhd]?$", words[0]))
+        ):
+            wrapped = wrapped or words[0] in WRAPPERS
+            words = words[1:]
+        if not words:
+            continue
+        name, args = words[0].rsplit("/", 1)[-1], words[1:]
+        if name in ("bash", "sh", "zsh"):
+            script = next((args[i + 1] for i, a in enumerate(args[:-1]) if re.match(r"-\w*c$", a)), None)
+            if script and depth < 3:
+                found += launches(script, depth + 1)
+        elif NO_WORK & set(args):
+            continue
+        elif re.fullmatch(r"claude(-work|-personal|-default)?", name):
+            if {"-p", "--print", "--bg", "--background"} & set(args):
+                found.append(("claude", flag(args, "--model")))
+        elif re.fullmatch(r"codex(-work|-personal|-default)?", name):
+            plain = [
+                a
+                for i, a in enumerate(args)
+                if not a.startswith("-") and (i == 0 or args[i - 1] not in CODEX_VALUE_FLAGS)
+            ]
+            if plain[:1] and plain[0] in ("exec", "e", "review") and plain[1:2] != ["help"]:
+                model = next((a[6:].strip("\"'") for a in args if a.startswith("model=")), None)
+                found.append(("codex", flag(args, "-m", "--model") or model))
+        elif name == "agent-run" and args[:1] == ["start"]:
+            agent = flag(args, "--agent")
+            if agent in ("claude", "codex"):
+                found.append((agent, flag(args, "--model")))
+    return found
+
+
+def judge(data, harness, policy, lp):
+    """(check, model, refusal or '') for each agent launch in one tool call."""
+    tool, args = str(data.get("tool_name") or ""), data.get("tool_input") or {}
+    nested = "a subagent may not start another agent. Do the work here or hand it back to the parent."
+    if tool in ("Agent", "Task") or tool.endswith("spawn_agent"):
+        model, parent = args.get("model"), data.get("model")
+        if tool.endswith("spawn_agent"):
+            fork = args.get("fork_turns") == "all" or args.get("fork_context") is True
+            hint = ' To fork instead, write fork_turns="all" (or fork_context=true).'
+        else:
+            fork, hint = args.get("subagent_type") == "fork", ""
+        why = ""
+        if data.get("agent_id"):
+            why = nested
+        elif fork and lp.blocked(policy, parent, child=True):
+            why = (
+                f"a fork runs on '{parent}', which is blocked for subagents. Start a new agent with a model."
+            )
+        elif lp.blocked(policy, model, child=True):
+            why = f"model '{model}' is blocked for subagents. Use one of: {lp.child_models(policy, harness)}."
+        elif not model and not fork and args.get("subagent_type") not in OWN_MODEL_TYPES:
+            why = f"name a model for the subagent: {lp.child_models(policy, harness)}.{hint}"
+        return [("subagent", parent if fork else model, why)]
+    command = args.get("command")
+    if tool not in ("Bash", "shell") or not isinstance(command, str):
+        return []
+    results = []
+    for target, model in launches(command):
+        models = lp.child_models(policy, target)
+        why = ""
+        if data.get("agent_id"):
+            why = nested
+        elif not model:
+            why = f"name a model in the command (--model): {models}."
+        elif lp.blocked(policy, model, child=True):
+            why = f"model '{model}' is blocked for agent launches. Use one of: {models}."
+        results.append(("shell", model, why))
+    return results
+
+
+def main():
+    harness = sys.argv[1] if len(sys.argv) > 1 else "claude"
+    try:
+        from eos_kb import launch_policy as lp
+
+        data = json.load(sys.stdin)
+        tool = str(data.get("tool_name") or "")
+        command = str((data.get("tool_input") or {}).get("command") or "")
+        # Most tool calls start no agent: leave before reading the policy.
+        if not (tool in ("Agent", "Task") or tool.endswith("spawn_agent")):
+            if not re.search(r"claude|codex|agent-run", command) or not launches(command):
+                return
+        policy, warning = lp.load(ROOT)
+        if policy is None:
+            if warning:
+                print(json.dumps({"systemMessage": warning}))
+            return
+        refusals = []
+        for check, model, why in judge(data, harness, policy, lp):
+            decision = "allow" if not why else "refuse" if policy["mode"] == "enforce" else "would_refuse"
+            session = data.get("session_id")
+            lp.log(
+                check=check,
+                harness=harness,
+                model=model,
+                decision=decision,
+                reason=why.split(". ")[0],
+                run_id=session,
+            )
+            if decision == "refuse":
+                refusals.append("Launch policy: " + why)
+        if refusals:
+            deny = {"hookEventName": "PreToolUse", "permissionDecision": "deny"}
+            deny["permissionDecisionReason"] = refusals[0]
+            print(json.dumps({"hookSpecificOutput": deny}))
+    except Exception as exc:  # noqa: BLE001 - a fault here must never stop work
+        try:
+            from eos_kb import launch_policy as lp
+
+            lp.log(check="hook", harness=harness, decision="allow", reason="hook_fault:" + type(exc).__name__)
+        except Exception:  # noqa: BLE001
+            pass
+        print(
+            json.dumps({"systemMessage": f"Launch policy hook failed, call allowed ({type(exc).__name__})"})
+        )
+
+
+if __name__ == "__main__":
+    main()

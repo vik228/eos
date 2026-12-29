@@ -1,0 +1,18 @@
+{
+  "$comment": "Copy to .agent-launch-policy.local.json (ignored by Git). See docs/LAUNCH_POLICY.md. mode: off, report or enforce. Each model entry is 'model [effort]'; the first one of a harness is its default.",
+  "mode": "enforce",
+  "rollover_tokens": 100000,
+  "blocked": ["astra"],
+  "blocked_subagent": ["fable"],
+  "types": {
+    "scheduled": {"claude": ["haiku", "sonnet"]},
+    "mechanical": {"claude": ["haiku"], "codex": ["gpt-6.1-terra low", "gpt-6-luna"]},
+    "read": {"claude": ["sonnet", "haiku"], "codex": ["gpt-6.1-terra medium"]},
+    "code": {"claude": ["sonnet", "opus"], "codex": ["gpt-6.1-sol medium"]},
+    "small-fix": {"codex": ["gpt-6.1-terra medium"], "claude": ["sonnet"]},
+    "review": {"claude": ["opus high", "sonnet"]},
+    "design": {"claude": ["opus"]},
+    "second-check": {"codex": ["gpt-6.1-sol high"]}
+  },
+  "jobs": {"*": "scheduled"}
+}

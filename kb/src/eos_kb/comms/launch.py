@@ -58,7 +58,7 @@ def make_default_launcher(environ: Mapping[str, str] | None = None) -> Launcher:
         meta = agents.start_remote_agent(
             request.profile, name=request.name, prompt=request.prompt, agent=request.agent,
             model=request.model, force_new=True, skip_git_repo_check=(request.agent == "codex"),
-            extra_args=request.extra_args, extra_env=request.extra_env,
+            extra_args=request.extra_args, extra_env=request.extra_env, job=request.job,
         )
         run_id = str(meta["run_id"])
         run_dir = agents._runs_root(request.profile) / run_id
