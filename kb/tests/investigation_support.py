@@ -7,7 +7,7 @@ import pytest
 
 from eos_kb.comms import investigation_policy
 
-POLICIES = json.loads((Path(__file__).parents[2] / 'configs/comms/investigation-policy.example.json').read_text())
+POLICIES = json.loads((Path(__file__).parent / 'fixtures/investigation-policy.json').read_text())
 READ_TOOLS = {s: e['tools'] for s, e in POLICIES['work']['servers'].items()}
 CALL_TOOL = 'sample_call'
 CALL_READ_REFS = tuple(POLICIES['work']['servers']['sample-gateway']['call_tools'][CALL_TOOL]['refs'])

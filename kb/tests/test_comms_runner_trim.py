@@ -72,10 +72,39 @@ def test_a_job_with_its_own_list_is_unchanged_and_other_jobs_keep_all():
     assert runner.effective_servers(cfg, replace(cfg.jobs["triage"], mcp_servers=None)) is None
 
 
-def test_no_kb_server_to_derive_keeps_every_server():  # fails on main
+def test_no_kb_server_to_derive_keeps_only_source_and_policy_servers():
     cfg = make_cfg()
     jobs = {n: replace(j, mcp_servers=None) for n, j in cfg.jobs.items()}
     assert set(runner.effective_servers(replace(cfg, jobs=jobs), jobs["card_research"])) == {"claude.ai Slack", "sample-gateway", "sample-logs"}
+
+
+def test_explicit_card_servers_report_dropped_count(conn, env, tmp_path):
+    cfg = make_cfg()
+    requested = ("claude.ai Slack", "claude.ai comms", "sample-logs", "extra-one", "extra-two")
+    job = replace(cfg.jobs["card_research"], mcp_servers=requested)
+    cfg = replace(cfg, jobs={**cfg.jobs, job.name: job})
+    _, fake = research(conn, env, tmp_path, cfg=cfg)
+    assert runner.effective_servers(cfg, job) == requested[:3]
+    assert "2 servers dropped: not a source, KB or policy server" in rows(conn)[0]["note"]
+    assert "extra-one" not in fake.requests[0].extra_args
+
+
+def test_missing_derived_kb_is_a_run_note(conn, env, tmp_path):
+    cfg = make_cfg()
+    cfg = replace(cfg, jobs={n: replace(j, mcp_servers=None) for n, j in cfg.jobs.items()})
+    research(conn, env, tmp_path, cfg=cfg)
+    assert "0 KB servers derived: no other job names a KB server" in rows(conn)[0]["note"]
+
+
+def test_normal_explicit_card_servers_all_kept_without_warning(conn, env, tmp_path):
+    cfg = make_cfg()
+    requested = ("claude.ai Slack", "claude.ai comms", "sample-gateway", "sample-logs")
+    job = replace(cfg.jobs["card_research"], mcp_servers=requested)
+    cfg = replace(cfg, jobs={**cfg.jobs, job.name: job})
+    research(conn, env, tmp_path, cfg=cfg)
+    assert runner.effective_servers(cfg, job) == requested
+    note = rows(conn)[0]["note"] or ""
+    assert "servers dropped" not in note and "KB servers derived" not in note
 
 
 def test_card_research_launch_denies_unlisted_known_servers(conn, env, tmp_path):  # fails on main

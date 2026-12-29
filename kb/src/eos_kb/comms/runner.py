@@ -417,8 +417,6 @@ def _describe(exc: BaseException, cfg: CommsConfig | None = None) -> str:
     return f"{name}: {detail}" if detail else name
 
 
-
-
 def _investigate() -> Any:
     """The investigation module, or None when this tree does not have it (the checks then stay as before)."""
     try:
@@ -433,21 +431,26 @@ def _investigation_servers(cfg: CommsConfig) -> tuple[str, ...]:
     return tuple(s for s in cfg.card.investigation_servers if s in allowed)
 
 
-def effective_servers(cfg: CommsConfig, job: JobConfig) -> tuple[str, ...] | None:
-    """The MCP servers a run keeps. A job's own list wins. card_research without one keeps the chat source
-    servers, the KB servers the other jobs name, and the investigation servers (when investigation is on).
+def effective_servers(cfg: CommsConfig, job: JobConfig, notes: list[str] | None = None) -> tuple[str, ...] | None:
+    """Keep card source, derived KB and policy servers, intersecting any explicit list.
 
-    When no other job names a KB server there is nothing to derive it from, so every server is kept: a card
-    run that cannot reach the KB is worse than one with extra connectors.
+    Missing KB derivation never opens extra servers; optional run notes report omissions.
+    Other jobs retain their configured list.
     """
     if job.name != "card_research":
         return job.mcp_servers
     sources = tuple(src.server for src in cfg.sources.values() if src.server)
     kb = [n for other in cfg.jobs.values() if other.name != job.name for n in other.mcp_servers or ()
           if n not in sources]
+    if not kb and notes is not None:
+        notes.append("0 KB servers derived: no other job names a KB server")
     if job.mcp_servers is not None:
         allowed = set(sources) | set(kb) | set(_investigation_servers(cfg))
-        return tuple(s for s in job.mcp_servers if s in allowed)
+        keep_explicit = tuple(s for s in job.mcp_servers if s in allowed)
+        dropped = len(job.mcp_servers) - len(keep_explicit)
+        if dropped and notes is not None:
+            notes.append(f"{dropped} servers dropped: not a source, KB or policy server")
+        return keep_explicit
     keep: list[str] = []
     investigating = getattr(cfg.card, "investigate_max_calls", 1) > 0
     for name in (*sources, *kb, *(_investigation_servers(cfg) if investigating else ())):
@@ -611,7 +614,9 @@ def _attempt(conn: sqlite3.Connection, cfg: CommsConfig, job: JobConfig, profile
     run_id = ledger.start_run(conn, job.name, pick.agent, pick.model, now=now, attempt=number)
     prompt = build_prompt(skill, _context(profile, job, cfg, now, {"comms_run_id": run_id, **extras}))
     codex_home = _codex_home(pick.agent, profile)
-    keep = effective_servers(cfg, job)
+    server_notes: list[str] = []
+    keep = effective_servers(cfg, job, server_notes)
+    pre_notes += tuple(server_notes)
     args, env = harness.launch_options(pick.agent, keep, cache,
                                        wait_seconds=cfg.harness.mcp_startup_wait_seconds,
                                        codex_home=codex_home, trim=True,

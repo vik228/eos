@@ -41,7 +41,7 @@ Agents should read the personal top-level index first for personal writing, lear
 
 EOS uses `eos-kb-capture` and `eos-kb-pending-reminder` as shared,
 profile-parameterized implementations for Claude and Codex. Compatibility
-wrappers and legacy `genesis-kb-*.sh` / `nova-kb-*.sh` paths route into these
+wrappers and legacy profile-specific capture paths route into these
 EOS-owned scripts. Capture routes each proposal by its target path, emits valid
 log frontmatter, and suppresses duplicate event captures. Reminders aggregate
 only the active profile's KB root, so work sessions never surface personal

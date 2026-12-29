@@ -35,7 +35,7 @@ def cfg_with(fn=None, **caps):
 
 
 def init(*tools, servers=((SLACK, "connected"), (COMMS, "connected"), ("claude.ai Gmail", "connected"),
-                          ("ctrlb", "failed"))) -> str:
+                          ("sample-logs", "failed"))) -> str:
     return json.dumps({"type": "system", "subtype": "init", "tools": list(tools),
                        "mcp_servers": [{"name": n, "status": s} for n, s in servers]})
 

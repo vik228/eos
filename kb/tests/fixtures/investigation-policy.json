@@ -1,0 +1,116 @@
+{
+  "work": {
+    "servers": {
+      "sample-gateway": {
+        "tools": [
+          "sample_search_resources",
+          "sample_describe_resource",
+          "sample_call",
+          "sample_whoami",
+          "list_catalog"
+        ],
+        "write_tools": [
+          "sample_upsert_provider",
+          "sample_remove_provider",
+          "sample_remove_provider_client",
+          "sample_bind_provider_agent",
+          "sample_unbind_provider_agent",
+          "sample_disconnect_provider",
+          "upsert_catalog",
+          "sample_dry_run"
+        ],
+        "kind": "any",
+        "call_tools": {
+          "sample_call": {
+            "arg_keys": [
+              "params",
+              "ref"
+            ],
+            "refs": {
+              "@sample_data.schema_change.list": "schema",
+              "@sample_data.schema_change.get": "schema",
+              "@sample_data.tool.sample_list_schema_changes": "schema",
+              "@sample_data.tool.sample_get_schema_change": "schema",
+              "@sample_data.tool.sample_cdc_get_health": "cdc",
+              "@sample_data.tool.sample_cdc_get_source_status": "cdc",
+              "@sample_data.tool.sample_cdc_get_source_freshness": "cdc",
+              "@sample_data.tool.sample_cdc_get_submission": "cdc",
+              "@sample_data.tool.sample_cdc_list_backfills": "cdc",
+              "@sample_data.tool.sample_cdc_list_sources": "cdc",
+              "@sample_data.tool.sample_cdc_list_tables": "cdc",
+              "@sample_data.tool.sample_cdc_read_sync": "cdc",
+              "@sample_data.tool.sample_cdc_count_exact": "cdc",
+              "@sample_data.tool.sample_cdc_check_schema_drift": "cdc",
+              "@sample_data.pipeline_admin.cdc-sources-read": "cdc",
+              "@sample_data.pipeline_admin.cdc-source-status": "cdc",
+              "@sample_data.pipeline_admin.cdc-source-freshness": "cdc",
+              "@sample_data.pipeline_admin.cdc-health-read": "cdc",
+              "@sample_data.pipeline_admin.cdc-tables-list": "cdc",
+              "@sample_data.pipeline_admin.cdc-backfills-list": "cdc",
+              "@sample_data.pipeline_admin.cdc-schema-check": "cdc",
+              "@sample_data.pipeline_admin.cdc-sync-read": "cdc",
+              "@sample_data.pipeline_admin.cdc-exact-counts": "cdc",
+              "@sample_data.pipeline_admin.cdc-submission-read": "cdc",
+              "@sample_data.pipeline.cdc-sources-read": "cdc",
+              "@sample_data.pipeline.cdc-source-status": "cdc",
+              "@sample_data.pipeline.cdc-source-freshness": "cdc",
+              "@sample_data.pipeline.cdc-health-read": "cdc",
+              "@sample_data.pipeline.cdc-tables-list": "cdc",
+              "@sample_data.pipeline.cdc-backfills-list": "cdc",
+              "@sample_data.pipeline.cdc-schema-check": "cdc",
+              "@sample_data.pipeline.cdc-sync-read": "cdc",
+              "@sample_data.pipeline.cdc-exact-counts": "cdc",
+              "@sample_data.pipeline.cdc-submission-read": "cdc"
+            }
+          }
+        }
+      },
+      "sample-logs": {
+        "tools": [
+          "search_logs",
+          "get_alerts_overview",
+          "list_alerts",
+          "get_alert",
+          "get_active_alerts_count",
+          "get_histogram",
+          "get_log_patterns",
+          "get_emerging_log_patterns",
+          "compare_windows",
+          "get_services",
+          "get_trace",
+          "list_datasets",
+          "get_dataset_attributes",
+          "get_field_values",
+          "query_metrics",
+          "get_surrounding_logs"
+        ],
+        "write_tools": [
+          "create_alert_rule",
+          "update_alert_rule",
+          "delete_alert_rule",
+          "set_alert_rule_state",
+          "create_dashboard",
+          "update_dashboard",
+          "delete_dashboard",
+          "suppress_insight",
+          "create_saved_view",
+          "post",
+          "claim",
+          "task",
+          "handoff",
+          "done",
+          "release",
+          "answer"
+        ],
+        "kind": "logs",
+        "call_tools": {}
+      }
+    },
+    "ask_types": {
+      "schema_change": "sample-gateway sample_call: @sample_data.schema_change.get or .list (status, ops summary, failure reason)",
+      "prod_issue": "sample-logs: get_alerts_overview, then search_logs in a narrow window",
+      "connection": "sample-gateway sample_call: a cdc read ref such as @sample_data.tool.sample_cdc_get_source_status",
+      "pr": "gh pr view and gh pr checks (read-only, as in Live state check)"
+    }
+  }
+}
