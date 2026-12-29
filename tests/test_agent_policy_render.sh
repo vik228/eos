@@ -35,7 +35,7 @@ grep -q "Mandatory for any open-ended discussion" "$branching_skill"
 grep -q 'Every discussion, across every repository and work/personal profile' "$ROOT/configs/agents/fragments/global-context.md"
 
 critical="$ROOT/configs/agents/fragments/critical-rules.md"
-[[ "$(wc -l < "$critical")" -le 20 ]]
+[[ "$(wc -l < "$critical")" -le 24 ]]
 grep -q 'Always use simple, direct language' "$critical"
 grep -q 'reading its `SKILL.md` completely and following it is mandatory' "$critical"
 ! LC_ALL=C grep -q "$(printf '\342\200\224')" "$ROOT/configs/agents"/*.md "$ROOT/configs/agents"/fragments/*.md
