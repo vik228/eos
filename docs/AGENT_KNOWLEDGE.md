@@ -35,7 +35,7 @@ For `$HOME/work/backend-project`, agents must also read repo-local rules before 
 - Root: `$HOME/personal/knowledge`
 - Top-level index: `$HOME/personal/knowledge/00-index.md`
 - Top-level pending updates: `$HOME/personal/knowledge/_pending-kb-updates.md`
-- Owner's agent profile: use the path configured in the active profile's local context.
+- Owner's agent profile: follow the owner's agent profile link in the active KB root index.
 
 Agents should read the personal top-level index first for personal writing, learning, research, tooling, and non-work coding tasks. The personal KB uses the same router pattern as the work KB: the root index points to project, area, and pattern indexes, while the root pending index points to project-specific or area-specific pending queues.
 

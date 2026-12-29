@@ -78,7 +78,7 @@ echo "agent policy render ok"
 
 # Public rules must leave the profile filename to local configuration.
 grep -q "owner's agent profile" "$ROOT/configs/agents/fragments/global-context.md"
-grep -q 'Resolve its path from the active profile configuration or local context' "$ROOT/configs/agents/fragments/global-context.md"
+grep -q 'The active KB root index links' "$ROOT/configs/agents/fragments/global-context.md"
 for adapter in AGENTS.md CLAUDE.md GEMINI.md; do
-  grep -q 'do not assume a fixed filename' "$ROOT/configs/agents/$adapter"
+  grep -q 'rather than assuming a fixed filename' "$ROOT/configs/agents/$adapter"
 done

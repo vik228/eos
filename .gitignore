@@ -19,3 +19,4 @@ __pycache__/
 configs/agents/Claude outputs/
 .agent-launch-policy.local.json
 .privacy-words.local
+configs/shell/aliases.local.zsh

@@ -2,7 +2,7 @@
 
 - Work KB: `$HOME/work/knowledge`; start with `00-index.md` and follow its project router.
 - Personal KB: `$HOME/personal/knowledge`; start with `00-index.md` for personal tasks.
-- Read the owner's agent profile for collaboration and reasoning context. Resolve its path from the active profile configuration or local context; do not assume a fixed filename.
+- Read the owner's agent profile for collaboration and reasoning context. The active KB root index links the owner's agent profile; follow that link rather than assuming a fixed filename.
 - Repository instructions are authoritative for the repository being changed.
 - Durable knowledge belongs in the shared KB, never private agent memory or scratchpads.
 - Review pending KB proposals with the user before applying stable changes.

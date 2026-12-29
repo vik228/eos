@@ -4,10 +4,14 @@ set -euo pipefail
 ROOT="${EOS_ROOT:-$HOME/personal/eos}"
 template="$ROOT/configs/launchd/org.eos.kb-audit.plist.in"
 destination="$HOME/Library/LaunchAgents/org.eos.kb-audit.plist"
-legacy="$HOME/Library/LaunchAgents/com.vikas.eos-kb-audit.plist"
-if [[ -f "$legacy" ]]; then
-  destination="$legacy"
-fi
+legacy=""
+for candidate in "$HOME"/Library/LaunchAgents/com.*.eos-kb-audit.plist; do
+  if [[ -f "$candidate" ]]; then
+    [[ -z "$legacy" ]] || { echo "multiple legacy audit plists; resolve manually" >&2; exit 1; }
+    legacy="$candidate"
+  fi
+done
+[[ -z "$legacy" ]] || destination="$legacy"
 log_root="${EOS_KB_LOG_ROOT:-$HOME/Library/Logs/eos-kb}"
 runner="$ROOT/scripts/kb-audit-all"
 mkdir -p "$(dirname "$destination")" "$log_root"

@@ -1,0 +1,2 @@
+# Copy to aliases.local.zsh and configure privately.
+alias example_server='ssh user@server.example'

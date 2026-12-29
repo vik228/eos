@@ -829,7 +829,7 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
             "properties": {
                 "name": {"type": "string", "description": "Logical session name (shown in Claude /resume)."},
                 "prompt": {"type": "string", "description": "Task or debugging prompt for the coding agent."},
-                "cwd": {"type": "string", "description": "Optional workspace directory (defaults to profile's main repo, e.g. nova-agent for work)."},
+                "cwd": {"type": "string", "description": "Optional workspace directory (defaults to profile's main repo, e.g. backend for work)."},
                 "session": {"type": "string", "description": "Optional existing run_id, session name, or native session ID (Claude UUID or Codex thread ID) to continue in."},
                 "force_new": {"type": "boolean", "description": "Set true to force a brand-new session even if a matching logical session exists.", "default": False},
                 "agent": {
