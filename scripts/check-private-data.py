@@ -24,6 +24,6 @@ for name in sys.argv[2:]:
     bad_email = any(not (m[1] in ('example.com', 'example.org', 'example.net') or m[1].endswith('.example'))
                     for m in email.finditer(text))
     if home.search(text) or bad_email or any(word in text.casefold() for word in words):
-        print('privacy check: identity data found in ' + str(Path(name).relative_to(root)), file=sys.stderr)
+        print('privacy check: identity data found (matched text omitted)', file=sys.stderr)
         failed = True
 sys.exit(int(failed))
