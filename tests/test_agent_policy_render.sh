@@ -75,3 +75,10 @@ if EOS_ROOT="$overlay_tmp" EOS_CHAT_RENDER_OUTPUT_DIR="$overlay_tmp/out" "$ROOT/
 fi
 grep -q "matched 0 lines" "$overlay_tmp/err"
 echo "agent policy render ok"
+
+# Public rules must leave the profile filename to local configuration.
+grep -q "owner's agent profile" "$ROOT/configs/agents/fragments/global-context.md"
+grep -q 'Resolve its path from the active profile configuration or local context' "$ROOT/configs/agents/fragments/global-context.md"
+for adapter in AGENTS.md CLAUDE.md GEMINI.md; do
+  grep -q 'do not assume a fixed filename' "$ROOT/configs/agents/$adapter"
+done
