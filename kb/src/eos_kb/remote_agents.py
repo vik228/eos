@@ -99,7 +99,7 @@ def _apply_launch_policy(
                     pass
     if policy["mode"] == "report":
         decision, chosen, effort = ("would_refuse" if reason else "allow"), model, None
-    launch_policy.log(**record, model=chosen or model, decision=decision, reason=reason.split(".")[0][:160])
+    launch_policy.log(**record, model=chosen or model, decision=decision, reason=reason.split(". ")[0][:160])
     if decision == "refuse":
         raise RemoteAgentError(reason)
     args: list[str] = []
