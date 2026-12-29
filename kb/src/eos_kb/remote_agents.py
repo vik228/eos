@@ -88,7 +88,12 @@ def _setup_args(profile: str, agent: str, setup: Mapping[str, Any]) -> list[str]
     if setup.get("no_mcp"):
         args.append("--strict-mcp-config")
     elif keep is not None:
-        args += ["--settings", json.dumps({"allowedMcpServers": [{"serverName": n} for n in keep]})]
+        from eos_kb.comms.harness import known_servers
+
+        denied = [{"serverName": n} for n in known_servers(_runs_root(profile) / "launch-mcp-servers.json")
+                  if n not in keep]
+        if denied:
+            args += ["--settings", json.dumps({"deniedMcpServers": denied})]
     return args
 
 
@@ -1489,6 +1494,11 @@ def _exec_run(run_dir: Path) -> int:
         if agent in {"codex", "opencode"}:
             meta["resume_command"] = _resume_command(str(meta.get("profile") or ""), agent, native_sid)
     if agent == "claude":
+        from eos_kb.comms.agent_log import parse_log
+        from eos_kb.comms.harness import remember_servers
+
+        remember_servers(_runs_root(str(meta["profile"])) / "launch-mcp-servers.json",
+                         parse_log(log_path).mcp_servers)
         _mark_session_resumable_in_picker(str(meta.get("profile") or ""), str(meta.get("session_id") or ""))
     elif agent == "codex":
         _mark_codex_session_resumable_in_picker(

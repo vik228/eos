@@ -280,8 +280,11 @@ def test_lean_start_keeps_named_mcp_servers(env: Path) -> None:
     types = json.loads(EXAMPLE.read_text())["types"]
     types["code"]["setup"] = {"mcp": ["alpha"]}
     edit_policy(env, types=types)
+    cache = remote_agents._runs_root("work") / "launch-mcp-servers.json"
+    cache.write_text(json.dumps(["alpha", "claude.ai Slack", "beta"]))
     claude = start(task_type="code")
-    assert json.loads(flag(claude, "--settings") or "") == {"allowedMcpServers": [{"serverName": "alpha"}]}
+    settings = json.loads(flag(claude, "--settings") or "")
+    assert {entry["serverName"] for entry in settings["deniedMcpServers"]} == {"beta", "claude.ai Slack"}
     assert lean_flags(start(task_type="code", agent="codex")) == ["mcp_servers.beta.enabled=false"]
 
 
@@ -482,3 +485,23 @@ def test_legacy_meta_does_not_use_the_lifetime_part(env, monkeypatch):
     remote_agents._continue_after_stop(run, meta)
     assert meta["status"] == "continued"
     assert started[0]["auto_parts"] == 2
+
+
+@pytest.mark.parametrize("content", [None, "broken", "{}", "[]"])
+def test_named_mcp_with_an_empty_or_bad_cache_passes_no_server_flag(env, content):
+    cache = remote_agents._runs_root("work") / "launch-mcp-servers.json"
+    if content is not None:
+        cache.write_text(content)
+    assert remote_agents._setup_args("work", "claude", {"mcp": ["claude.ai Slack"]}) == []
+
+
+def test_launch_remembers_the_init_server_names(env):
+    script = env / "eos/scripts/claude-work"
+    event = {"type": "system", "subtype": "init", "mcp_servers": [
+        {"name": "claude.ai Slack"}, {"name": "other"}]}
+    script.write_text("#!/bin/sh\nprintf '%s\\n' '" + json.dumps(event) + "'\n")
+    start(task_type="code")
+    cache = remote_agents._runs_root("work") / "launch-mcp-servers.json"
+    assert json.loads(cache.read_text()) == ["claude.ai Slack", "other"]
+    args = remote_agents._setup_args("work", "claude", {"mcp": ["claude.ai Slack"]})
+    assert json.loads(args[1]) == {"deniedMcpServers": [{"serverName": "other"}]}

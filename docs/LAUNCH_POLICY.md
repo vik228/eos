@@ -25,8 +25,10 @@ A task type may have a `setup`. `agent_start`, follow-ups and new parts use it i
 |---|---|---|
 | `tools`: built-in tool names | `--tools=...` | not applied |
 | `no_mcp`: true | `--strict-mcp-config` | every server in `config.toml` off |
-| `mcp`: server names to keep | `--settings` with `allowedMcpServers` | other servers in `config.toml` off |
+| `mcp`: server names to keep | `--settings` with `deniedMcpServers`: known servers minus names to keep; no server flag with an empty cache | other servers in `config.toml` off |
 | `no_edit`: true | `--disallowedTools=Edit,Write,NotebookEdit` | not applied |
+
+Claude launch runs cache server names from earlier `init` lines in `launch-mcp-servers.json` under the profile's remote-runs folder. Cache reads and writes are best effort.
 
 `no_edit` saves context and is not a sandbox: the shell can still write. Keep `Bash` or `Write` in `tools`, or the run cannot write its handoff.
 
