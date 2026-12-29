@@ -9,6 +9,7 @@ from datetime import datetime
 from pathlib import Path
 
 from eos_kb.governance import GovernanceError, load_proposal
+from eos_kb.indexer import is_generated_file
 
 from .casefile import KIND_RISK_ORDER, CaseFile, CaseFileError, new_subdecisions, parse_case
 from .errors import CommsError
@@ -52,6 +53,8 @@ def _json(values) -> str:
 def _read_confirmed(kb_root: Path, errors: dict[str, str]) -> dict[str, CaseFile]:
     confirmed: dict[str, CaseFile] = {}
     for path in sorted((kb_root / CASES_DIR).glob("*.md")):
+        if is_generated_file(path):  # the KB's generated router (index.md) is not a case
+            continue
         rel = path.relative_to(kb_root).as_posix()
         try:
             confirmed[path.stem] = parse_case(path.read_text(encoding="utf-8"), expected_id=path.stem)
