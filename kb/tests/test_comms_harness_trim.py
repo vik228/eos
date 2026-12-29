@@ -207,9 +207,17 @@ def test_hook_command_blocks_a_write_ref():
 
 
 def test_hook_command_allows_a_read_and_ignores_other_tools():
+    import shlex
     import sys
 
     command = _hook_command(sys.executable)
+    # The child needs its own synthetic policy; production has no path or trust override.
+    example = Path(__file__).parents[2] / "configs/comms/investigation-policy.example.json"
+    bootstrap = ("import json; from pathlib import Path; "
+                 "from eos_kb.comms import investigation_policy as p, investigate_hook as h; "
+                 f"p.load_policy = lambda: (json.loads(Path({str(example)!r}).read_text()), ''); "
+                 "raise SystemExit(h.main())")
+    command = command.replace("-m eos_kb.comms.investigate_hook", "-c " + shlex.quote(bootstrap), 1)
     read = _run_command(command, "mcp__sample-gateway__sample_call", {"ref": "@sample_data.schema_change.get", "params": {}})
     assert read.returncode == 0 and "deny" not in read.stdout
     other = _run_command(command, "Bash", {"command": "ls"})

@@ -992,6 +992,7 @@ def _next_batch_time(cfg: CommsConfig, started: datetime) -> datetime | None:
 # lazy import after that fails. Importing them all first keeps them in memory.
 PRELOAD_MODULES = (
     "eos_kb.comms.investigate",
+    "eos_kb.comms.investigation_policy",
     "eos_kb.comms.jev_gate",
     "eos_kb.comms.notify",
     "eos_kb.comms.kb_root",

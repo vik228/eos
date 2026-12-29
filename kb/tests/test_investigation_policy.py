@@ -40,6 +40,27 @@ def test_missing_untrusted_and_cached(policy_file):
     assert loader.load_policy(trust)[0] == {}
 
 
+def test_valid_policy_loads_and_is_cached(policy_file):
+    trust = lambda _: True
+    data, reason = loader.load_policy(trust)
+    assert data == POLICIES and reason == ''
+    policy_file.write_text('{}')
+    assert loader.load_policy(trust)[0] is data
+
+
+def test_mac_trust_checks_real_etc_and_every_parent(monkeypatch):
+    seen = []
+    def info(path):
+        seen.append(path)
+        mode = stat.S_IFREG | 0o644 if path.name == 'investigation-policy.json' else stat.S_IFDIR | 0o755
+        return SimpleNamespace(st_mode=mode, st_uid=0)
+    monkeypatch.setattr(loader.sys, 'platform', 'darwin')
+    monkeypatch.setattr(Path, 'lstat', info)
+    assert loader.trusted(Path('/etc/eos/investigation-policy.json'))
+    assert seen == [Path(p) for p in ('/private/etc/eos/investigation-policy.json',
+                                    '/private/etc/eos', '/private/etc', '/private', '/')]
+
+
 @pytest.mark.parametrize('bad_mode,bad_uid', [(stat.S_IFLNK | 0o755, 0), (stat.S_IFDIR | 0o777, 0),
                                            (stat.S_IFDIR | 0o755, 501)])
 def test_unsafe_parents_rejected(monkeypatch, bad_mode, bad_uid):
