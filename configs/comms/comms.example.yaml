@@ -82,6 +82,7 @@ harness:
 jobs:
   sync:           { schedule: "before_batch", runner: agent, size: small, skill: comms-sync,
                     requires: [chat.read], mcp_servers: ["claude.ai Slack", "claude.ai comms"] }
+  # light_check can use schedule: "every 15m 09:00-24:00" and cwd: "project-folder".
   light_check:    { schedule: "every 30m",    runner: agent, size: small, skill: comms-light-check,
                     requires: [chat.read], mcp_servers: ["claude.ai Slack", "claude.ai comms"] }
   triage:         { schedule: "before_batch", runner: agent, size: small, skill: comms-triage,

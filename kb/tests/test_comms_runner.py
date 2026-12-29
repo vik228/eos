@@ -704,3 +704,31 @@ def test_pre_batch_does_not_hold_the_shared_runtime_lock_while_it_sleeps(conn, e
     runner.run_pre_batch("work", cfg=make_cfg(), conn=conn, now=start, launcher=fake, clock=SleepClock(),
                          environ=env, online=lambda: True)
     assert seen == [0], "the shared lock must be released while sleeping"
+
+
+@pytest.mark.parametrize("cwd", [None, "project-folder"])
+def test_job_cwd_reaches_launch_request(conn, env, tmp_path, cwd):
+    cfg = make_cfg()
+    jobs = dict(cfg.jobs)
+    jobs["light_check"] = replace(jobs["light_check"], cwd=cwd)
+    result, fake = run(conn, env, tmp_path, "light_check", cfg=replace(cfg, jobs=jobs))
+    assert result.status == "ok" and fake.requests[0].cwd == cwd
+
+
+def test_default_launcher_forwards_cwd_to_the_workspace_gate(tmp_path, monkeypatch):
+    from eos_kb import remote_agents
+
+    def checked(profile, **kwargs):
+        assert kwargs["cwd"] == "../outside"
+        raise remote_agents.RemoteAgentError("outside workspace")
+
+    monkeypatch.setattr(remote_agents, "start_remote_agent", checked)
+    request = LaunchRequest("work", "light_check", "n", "p", "claude", "small", 10, 1, cwd="../outside")
+    with pytest.raises(remote_agents.RemoteAgentError, match="outside workspace"):
+        launch.make_default_launcher({})(request)
+
+
+def test_config_accepts_cwd_without_resolving_it():
+    data = yaml.safe_load((REPO / "configs/comms/comms.example.yaml").read_text())
+    data["jobs"]["light_check"]["cwd"] = "../checked-at-launch"
+    assert parse_config(data).jobs["light_check"].cwd == "../checked-at-launch"

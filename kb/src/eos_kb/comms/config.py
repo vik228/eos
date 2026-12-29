@@ -30,6 +30,7 @@ SITTING_DEFAULTS = {
 }
 _DAYS = "mon|tue|wed|thu|fri|sat|sun"
 _EVERY_RE = re.compile(r"^every (\d+)m$")
+_WINDOW_RE = re.compile(r"every (\d+)m (\d{2}:\d{2})-(\d{2}:\d{2})")
 _TIME_RE = re.compile(r"^([01]\d|2[0-3]):[0-5]\d$")
 _WEEKLY_RE = re.compile(rf"^weekly(?: ({_DAYS}) ([01]\d|2[0-3]):[0-5]\d)?$")
 _URL_RE = re.compile(r"^https://[A-Za-z0-9.-]+$")
@@ -199,6 +200,7 @@ class JobConfig:
     fallback: bool = True
     requires: tuple[str, ...] = ()  # `<source>.read` or `<source>.post`
     mcp_servers: tuple[str, ...] | None = None  # the only MCP servers the run keeps; None keeps all
+    cwd: str | None = None
 
 
 @dataclass(frozen=True)
@@ -425,6 +427,16 @@ def _parse_harness(value: object, profile: str) -> HarnessConfig:
 
 def _check_schedule(value: object, key: str) -> str:
     text = _string(value, key)
+    window = _WINDOW_RE.fullmatch(text)
+    if window:
+        step, start, end = window.groups()
+        if not int(step) or 60 % int(step):
+            raise _fail(key, "window interval N must divide 60")
+        if not _TIME_RE.fullmatch(start) or not (_TIME_RE.fullmatch(end) or end == "24:00"):
+            raise _fail(key, "window times must be HH:MM; only the end may be 24:00")
+        if start >= end:
+            raise _fail(key, "window start must be before its end")
+        return text
     match = _EVERY_RE.match(text)
     if match:
         if not 5 <= int(match.group(1)) <= 720:
@@ -440,7 +452,7 @@ def _check_schedule(value: object, key: str) -> str:
 def _parse_job(name: str, raw: object) -> JobConfig:
     key = f"jobs.{name}"
     data = _mapping(raw, key, ("schedule", "runner", "size", "skill", "harness", "post", "kb_write",
-                               "timeout_minutes", "fallback", "requires", "mcp_servers"), ("schedule", "runner"))
+                               "timeout_minutes", "fallback", "requires", "mcp_servers", "cwd"), ("schedule", "runner"))
     runner = _choice(data["runner"], f"{key}.runner", ("agent", "code"))
     size = _choice(data["size"], f"{key}.size", SIZES) if data.get("size") is not None else None
     skill = _string(data["skill"], f"{key}.skill") if data.get("skill") is not None else None
@@ -459,7 +471,7 @@ def _parse_job(name: str, raw: object) -> JobConfig:
         name=name, schedule=_check_schedule(data["schedule"], f"{key}.schedule"), runner=runner,
         size=size, skill=skill, harness=_choice(data.get("harness", "primary"), f"{key}.harness",
                                                 ("primary", "fallback")),
-        post=post, kb_write=kb_write,
+        post=post, kb_write=kb_write, cwd=_optional_string(data.get("cwd"), f"{key}.cwd"),
         timeout_minutes=_positive_int(data.get("timeout_minutes", 20), f"{key}.timeout_minutes"),
         fallback=fallback,
         requires=_string_list(data.get("requires", []), f"{key}.requires"),

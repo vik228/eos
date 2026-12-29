@@ -240,3 +240,36 @@ def test_pre_batch_jobs_with_custom_schedules_stay_separate(tmp_path):
     c = replace(c, jobs={**c.jobs, "triage": replace(c.jobs["triage"], schedule="hourly")})
     names = sorted(p.name for p in schedule.install(c, "darwin", env(tmp_path), UTC).written)
     assert "com.eos.comms.work.pre_batch.plist" not in names and "com.eos.comms.work.triage.plist" in names
+
+
+@pytest.mark.parametrize(("text", "expected"), [
+    ("every 15m 09:10-10:00", [(9, 10, None), (9, 25, None), (9, 40, None), (9, 55, None)]),
+    ("every 30m 23:00-24:00", [(23, 0, None), (23, 30, None)]),
+])
+def test_window_is_calendar_times_in_the_delivery_zone(text, expected, tmp_path):
+    from dataclasses import replace
+    from eos_kb.comms.config import _check_schedule
+
+    assert _check_schedule(text, "schedule") == text
+    item = job(text)
+    resolved = schedule.resolve_schedule(item, ())
+    assert times(text) == expected and resolved.interval_seconds is None
+    c = replace(cfg(), delivery=replace(cfg().delivery, timezone="Asia/Kolkata"))
+    plist = plistlib.loads(schedule.render_plist(c, item, resolved, env(tmp_path), UTC).encode())
+    local = [schedule.to_local(t, c.delivery.timezone, UTC) for t in resolved.calendar]
+    assert [(t["Hour"], t["Minute"]) for t in plist["StartCalendarInterval"]] == [
+        (t.hour, t.minute) for t in local]
+    _, timer = schedule.render_systemd(c, item, resolved, env(tmp_path))
+    assert timer.count("OnCalendar=") == len(expected)
+    assert "Asia/Kolkata" in timer and "OnUnitActiveSec" not in timer
+
+
+@pytest.mark.parametrize("text", ["every 7m 09:00-10:00", "every 0m 09:00-10:00",
+    "every 90m 09:00-10:00", "every 15m 24:00-24:00", "every 15m 09:00-24:01",
+    "every 15m 10:00-09:00", "every 15m 09:60-10:00", "every 15m 09:00-09:00"])
+def test_invalid_window_is_rejected_by_config(text):
+    from eos_kb.comms.config import _check_schedule
+    from eos_kb.comms.errors import CommsConfigError
+
+    with pytest.raises(CommsConfigError):
+        _check_schedule(text, "jobs.light_check.schedule")

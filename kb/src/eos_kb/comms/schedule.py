@@ -20,7 +20,7 @@ from zoneinfo import ZoneInfo
 
 from eos_kb.paths import eos_root
 
-from .config import BUILT_AGENT_JOBS, BUILT_CODE_JOBS, CommsConfig, JobConfig
+from .config import BUILT_AGENT_JOBS, BUILT_CODE_JOBS, CommsConfig, JobConfig, _WINDOW_RE
 
 # Minutes before each batch time. Order is sync -> triage -> card_research, so a new tag
 # reaches the next batch. Any other job with before_batch uses the default.
@@ -70,6 +70,12 @@ def resolve_schedule(job: JobConfig, batch_times: tuple[str, ...]) -> Schedule:
         return Schedule(calendar=tuple(CalendarTime(*_hhmm(item)) for item in batch_times))
     if text == "hourly":
         return Schedule(interval_seconds=3600)
+    window = _WINDOW_RE.fullmatch(text)
+    if window:
+        step, start, end = window.groups()
+        first, last = (h * 60 + m for h, m in (_hhmm(start), _hhmm(end)))
+        return Schedule(calendar=tuple(CalendarTime(t // 60, t % 60)
+                                       for t in range(first, last, int(step))))
     match = re.fullmatch(r"every (\d+)m", text)
     if match:
         return Schedule(interval_seconds=int(match.group(1)) * 60)

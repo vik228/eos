@@ -609,7 +609,7 @@ def _attempt(conn: sqlite3.Connection, cfg: CommsConfig, job: JobConfig, profile
         ledger.set_agent_run_id(conn, run_id, agent_run_id)
 
     request = LaunchRequest(profile, job.name, f"comms-{job.name}", prompt, pick.agent, pick.model,
-                            job.timeout_minutes * 60.0, run_id, tuple(args), env, on_started)
+                            job.timeout_minutes * 60.0, run_id, tuple(args), env, on_started, cwd=job.cwd)
     wall0, mono0 = clock.wall(), clock.mono()
     try:
         outcome = launcher(request)
