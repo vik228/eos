@@ -40,6 +40,10 @@ The runner marks its agent with `EOS_AGENT_RUN_DIR`. Your own terminal has no ma
 
 The part that was stopped gets status `continued` and `next_run_id`.
 
+## Report
+
+`scripts/eos-launch-report snapshot` adds one line of numbers for today to `~/.local/state/eos/usage-daily.jsonl`. `scripts/eos-launch-report week --baseline <summary.md>` prints the last 7 days. It reads local logs, calls no model and sends nothing. The Claude weekly percent is not in the logs, so only the Codex one is shown.
+
 Decisions are logged to `~/.local/state/eos/launch-policy.jsonl` (time, check, harness, type, model, decision, reason, run id). Prompt and command text are not logged.
 
 Not covered: your own terminal, the Claude `Workflow` tool, launches inside scripts that the agent only calls by name, and the KB capture hooks.
