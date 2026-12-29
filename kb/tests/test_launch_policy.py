@@ -456,3 +456,29 @@ def test_follow_up_of_a_continued_run_goes_to_its_last_part(
     again = followup_remote_agent("work", run_id=first["run_id"], prompt="more")
     wait(again)
     assert again["run_id"] == last["run_id"]
+
+
+@pytest.mark.parametrize("rollover", [False, True])
+def test_owner_followup_resets_the_automatic_chain(env, monkeypatch, rollover):
+    edit_policy(env, max_parts=2)
+    limited_stub(env, monkeypatch, "limit-stop", "continue")
+    first, last = chain(start(task_type="read"))
+    if rollover:
+        monkeypatch.setenv("EOS_REMOTE_AGENT_MAX_TURNS", "1")
+    again = followup_remote_agent("work", run_id=first["run_id"], prompt="more")
+    parts = chain(again)
+    assert [p["auto_parts"] for p in parts] == [1, 2]
+    assert parts[0]["part"] == last["part"] + int(rollover)
+    assert parts[-1]["status"] == "needs_input"
+
+
+def test_legacy_meta_does_not_use_the_lifetime_part(env, monkeypatch):
+    run = make_run(env, profile="work", part=21, status="completed")
+    (run / "limit-stop").touch()
+    meta = remote_agents._read_meta(run)
+    started = []
+    monkeypatch.setattr(remote_agents, "_start_next_part",
+                        lambda *a, **kw: started.append(kw) or {"run_id": "next"})
+    remote_agents._continue_after_stop(run, meta)
+    assert meta["status"] == "continued"
+    assert started[0]["auto_parts"] == 2

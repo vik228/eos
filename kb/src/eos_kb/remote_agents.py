@@ -1008,6 +1008,7 @@ def start_remote_agent(
     parent_run_id: str | None = None,
     logical_name: str | None = None,
     part: int = 1,
+    auto_parts: int = 1,
     command_override: list[str] | None = None,
     model: str | None = None,
     skip_git_repo_check: bool = False,
@@ -1095,6 +1096,7 @@ def start_remote_agent(
         "name": name_clean,
         "logical_name": base_logical,
         "part": part,
+        "auto_parts": auto_parts,
         "parent_run_id": parent_run_id,
         "session_id": session_id,
         "cwd": str(resolved_cwd),
@@ -1217,6 +1219,7 @@ def _start_next_part(
     model: str | None,
     inherited: bool,
     command_override: list[str] | None = None,
+    auto_parts: int = 1,
 ) -> dict[str, Any]:
     """A fresh session that goes on from the handoff of `meta`."""
     base_logical = str(meta.get("logical_name") or _PART_SUFFIX_RE.sub("", str(meta.get("name") or ""))).strip()
@@ -1233,6 +1236,7 @@ def _start_next_part(
         parent_run_id=run_dir.name,
         logical_name=base_logical,
         part=next_part,
+        auto_parts=auto_parts,
         command_override=command_override,
         model=model,
         skip_git_repo_check=bool(meta.get("skip_git_repo_check", False)),
@@ -1259,7 +1263,7 @@ def _continue_after_stop(run_dir: Path, meta: dict[str, Any]) -> None:
     if not policy or policy["mode"] != "enforce":
         return
     cap = policy.get("max_parts", DEFAULT_MAX_PARTS)
-    if int(meta.get("part", 1)) >= cap:
+    if int(meta.get("auto_parts", 1)) >= cap:
         meta.update(status="needs_input", note=f"Not finished after {cap} parts. Follow up to go on.")
         return
     prompt = "Go on with the next step of the handoff until the original goal is reached."
@@ -1272,6 +1276,7 @@ def _continue_after_stop(run_dir: Path, meta: dict[str, Any]) -> None:
             meta,
             prompt,
             "context limit",
+            auto_parts=int(meta.get("auto_parts", 1)) + 1,
             model=meta.get("model"),
             inherited=True,
         )
@@ -1372,6 +1377,7 @@ def followup_remote_agent(
     meta["status"] = "running"
     meta["ended_at"] = None
     meta["exit_code"] = None
+    meta["auto_parts"] = 1
     meta["turns"] = int(meta.get("turns", 1)) + 1
     meta["last_prompt"] = prompt_clean
     _write_meta(run_dir, meta)

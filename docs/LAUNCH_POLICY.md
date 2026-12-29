@@ -35,7 +35,7 @@ A task type may have a `setup`. `agent_start`, follow-ups and new parts use it i
 The runner marks its agent with `EOS_AGENT_RUN_DIR`. Your own terminal has no mark and is never limited. In mode `report`, and for scheduled jobs, the limits are only logged.
 
 - At `rollover_tokens` of context: one notice to finish the step and write the handoff. If the agent then ends with `"state": "continue"`, the next part starts by itself.
-- At `handoff_tokens`: every tool call is refused, except writing the handoff file. When the run ends and the handoff does not say `completed` or `needs_input`, the next part starts by itself. After `max_parts` parts (default 5) the run asks for input.
+- At `handoff_tokens`: every tool call is refused, except writing the handoff file. When the run ends and the handoff does not say `completed` or `needs_input`, the next part starts by itself. After `max_parts` parts since the last start or owner follow-up (default 5) the run asks for input.
 - `calls` of a type: tool calls over all parts. Passing it is only logged.
 
 Codex writes its token count after the tool call, so there both limits act one call later. The part that was stopped gets status `continued` and `next_run_id`.
