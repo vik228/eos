@@ -19,7 +19,7 @@ import uuid
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
-from eos_kb import launch_policy
+from eos_kb import launch_policy, run_limits
 
 ALLOWED_AGENTS_BY_PROFILE: dict[str, frozenset[str]] = {
     "work": frozenset({"claude", "codex"}),
@@ -28,6 +28,7 @@ ALLOWED_AGENTS_BY_PROFILE: dict[str, frozenset[str]] = {
 
 DEFAULT_MAX_TURNS = 8
 DEFAULT_MAX_TRANSCRIPT_BYTES = 900_000
+DEFAULT_MAX_PARTS = 5
 
 _SLUG_RE = re.compile(r"[^a-z0-9]+")
 _RUN_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
@@ -69,17 +70,47 @@ def _launch_policy() -> dict[str, Any] | None:
     return policy
 
 
+def _setup_args(profile: str, agent: str, setup: Mapping[str, Any]) -> list[str]:
+    """Lean start: harness flags for the "setup" of a task type. None of them turns hooks off.
+
+    Codex has a proven switch for MCP servers only, so "tools" and "no_edit" apply to Claude.
+    """
+    keep = [] if setup.get("no_mcp") else setup.get("mcp")
+    if agent == "codex":
+        if keep is None:
+            return []
+        from eos_kb.comms.harness import codex_disable_args
+
+        return codex_disable_args(keep, _codex_home(profile))
+    args = [f"--tools={','.join(setup['tools'])}"] if "tools" in setup else []
+    if setup.get("no_edit"):
+        args.append("--disallowedTools=Edit,Write,NotebookEdit")
+    if setup.get("no_mcp"):
+        args.append("--strict-mcp-config")
+    elif keep is not None:
+        args += ["--settings", json.dumps({"allowedMcpServers": [{"serverName": n} for n in keep]})]
+    return args
+
+
 def _apply_launch_policy(
-    agent: str, model: str | None, task_type: str | None, *, run_id: str, job: str | None, inherited: bool
-) -> tuple[str | None, list[str], str | None]:
-    """Model, effort arguments and task type for one launch.
+    profile: str,
+    agent: str,
+    model: str | None,
+    task_type: str | None,
+    *,
+    run_id: str,
+    job: str | None,
+    inherited: bool,
+    lean: bool = True,
+) -> tuple[str | None, list[str], list[str], str | None]:
+    """Model, effort arguments, setup arguments and task type for one launch.
 
     Jobs and inherited models never fail for being off the list: nobody is there to retry. Only a
     blocked model is replaced by the default of the type, or refused when there is none.
     """
     policy = _launch_policy() if agent in MODEL_AGENTS else None
     if policy is None:
-        return model, [], task_type
+        return model, [], [], task_type
     if job:
         task_type = next((t for p, t in policy["jobs"].items() if fnmatch.fnmatch(job, p)), task_type)
     record = {"check": "agent_start", "harness": agent, "type": task_type, "run_id": run_id}
@@ -105,7 +136,11 @@ def _apply_launch_policy(
     args: list[str] = []
     if effort:
         args = ["--effort", effort] if agent == "claude" else ["-c", f'model_reasoning_effort="{effort}"']
-    return chosen, args, task_type
+    setup: list[str] = []
+    # Scheduled jobs bring their own arguments.
+    if lean and not job and policy["mode"] == "enforce":
+        setup = _setup_args(profile, agent, policy["types"].get(task_type, {}).get("setup", {}))
+    return chosen, args, setup, task_type
 
 
 def _last_context_tokens(profile: str, meta: dict[str, Any]) -> int:
@@ -120,23 +155,7 @@ def _last_context_tokens(profile: str, meta: dict[str, Any]) -> int:
         path = _claude_transcript_path(profile, sid)
     if path is None:
         return 0
-    try:
-        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
-    except OSError:
-        return 0
-    for raw in reversed(lines):
-        try:
-            event = json.loads(raw)
-            if codex:
-                if event["payload"]["type"] == "token_count":
-                    return int(event["payload"]["info"]["last_token_usage"]["input_tokens"])
-            elif event["type"] == "assistant" and not event.get("isSidechain"):
-                usage = event["message"]["usage"]
-                keys = ("input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens")
-                return sum(int(usage.get(k) or 0) for k in keys)
-        except (ValueError, KeyError, TypeError, AttributeError):
-            continue
-    return 0
+    return run_limits.context_tokens(path, meta.get("agent"))
 
 
 def _profile_workspace_root(profile: str) -> Path:
@@ -510,6 +529,7 @@ def _compose_remote_prompt(user_prompt: str, handoff_path: Path, *, is_followup:
         f"  and end your turn so the user can reply and resume this exact session.\n"
         f"- If the task is complete, write `{handoff_path}` with:\n"
         f'  {{"state": "completed", "summary": "<final outcome>", "questions": [], "next_step": ""}}\n'
+        f'- In both cases also add "goal", "decisions" and "files" (changed or needed).\n'
     )
     return f"{header}\n{user_prompt}{contract}"
 
@@ -728,8 +748,11 @@ def _build_rollover_prompt(prev_run_dir: Path, prev_meta: dict[str, Any], new_pr
         f"[Context Rollover from Previous Session `{prev_meta['run_id']}` ({reason})]",
         f"- Logical session: {prev_meta.get('logical_name') or prev_meta.get('name')}",
         f"- Previous {prev_agent} session ID: {prev_meta.get('session_id')}",
-        f"- Original goal: {str(prev_meta.get('prompt') or '')[:400]}",
+        f"- Original goal: {prev_meta.get('goal') or prev_meta.get('prompt') or ''}",
     ]
+    for key in ("goal", "decisions", "files"):
+        if handoff.get(key):
+            lines.append(f"- Handoff {key}: {json.dumps(handoff[key], ensure_ascii=False)[:800]}")
     if summary:
         lines.append(f"- Progress summary so far: {summary[:800]}")
     elif last_result:
@@ -993,6 +1016,7 @@ def start_remote_agent(
     task_type: str | None = None,
     job: str | None = None,
     inherited: bool = False,
+    goal: str | None = None,
 ) -> dict[str, Any]:
     agent_clean = (agent or "claude").strip().lower()
     _ensure_agent_allowed(profile, agent_clean)
@@ -1020,14 +1044,19 @@ def start_remote_agent(
     session_id = str(uuid.uuid4())
     ts = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%d-%H%M%S")
     run_id = f"{ts}-{_slugify(name_clean)}-{session_id[:6]}"
-    model_clean, policy_args, task_type = _apply_launch_policy(
-        agent_clean, model_clean, task_type, run_id=run_id, job=job, inherited=inherited
+    model_clean, policy_args, setup_args, task_type = _apply_launch_policy(
+        profile, agent_clean, model_clean, task_type, run_id=run_id, job=job, inherited=inherited
     )
     run_dir = _runs_root(profile) / run_id
     run_dir.mkdir(parents=True, exist_ok=True)
 
     handoff_path = run_dir / "handoff.json"
     full_prompt = _compose_remote_prompt(prompt_clean, handoff_path, is_followup=False)
+    if setup_args:
+        full_prompt += (
+            "- This run starts with fewer tools. If you need a tool or MCP server that is missing, "
+            "stop and name it in the handoff questions.\n"
+        )
     if command_override is not None:
         cmd, extra_env, resume_cmd = command_override, {}, f"{agent_clean} --resume {session_id}"
     else:
@@ -1042,7 +1071,7 @@ def start_remote_agent(
             cwd=resolved_cwd,
             model=model_clean,
             skip_git_repo_check=skip_git_repo_check,
-            extra_args=[*extra_args, *policy_args],
+            extra_args=[*extra_args, *policy_args, *setup_args],
             added_env=extra_env,
         )
 
@@ -1072,6 +1101,8 @@ def start_remote_agent(
         "prompt": prompt_clean,
         "model": model_clean if agent_clean in MODEL_AGENTS else None,
         "task_type": task_type,
+        "job": job,
+        "goal": goal or prompt_clean,
         "skip_git_repo_check": bool(skip_git_repo_check),
         "status": "running",
         "pid": None,
@@ -1176,6 +1207,77 @@ def _spawn_detached_runner(run_dir: Path) -> subprocess.Popen[bytes]:
         runner_err.close()
 
 
+def _start_next_part(
+    profile: str,
+    run_dir: Path,
+    meta: dict[str, Any],
+    prompt: str,
+    reason: str,
+    *,
+    model: str | None,
+    inherited: bool,
+    command_override: list[str] | None = None,
+) -> dict[str, Any]:
+    """A fresh session that goes on from the handoff of `meta`."""
+    base_logical = str(meta.get("logical_name") or _PART_SUFFIX_RE.sub("", str(meta.get("name") or ""))).strip()
+    next_part = int(meta.get("part", 1)) + 1
+    new_meta = start_remote_agent(
+        profile,
+        name=f"{base_logical} (part {next_part})",
+        prompt=_build_rollover_prompt(run_dir, meta, prompt, reason),
+        cwd=meta["cwd"],
+        agent=str(meta.get("agent") or "claude"),
+        permission_mode=(meta.get("extra_env") or {}).get("CLAUDE_PERMISSION_MODE"),
+        tmux_profile=meta.get("tmux_session"),
+        force_new=True,
+        parent_run_id=run_dir.name,
+        logical_name=base_logical,
+        part=next_part,
+        command_override=command_override,
+        model=model,
+        skip_git_repo_check=bool(meta.get("skip_git_repo_check", False)),
+        task_type=meta.get("task_type"),
+        job=meta.get("job"),
+        inherited=inherited,
+        goal=meta.get("goal") or meta.get("prompt"),
+    )
+    new_meta["rolled_over_from"] = run_dir.name
+    new_meta["rollover_reason"] = reason
+    return new_meta
+
+
+def _continue_after_stop(run_dir: Path, meta: dict[str, Any]) -> None:
+    """After a stop at handoff_tokens, start the next part so that nobody has to come back."""
+    if meta.get("status") != "completed" or not (run_dir / "limit-stop").is_file():
+        return
+    if str((_read_handoff(run_dir) or {}).get("state") or "").lower() == "completed":
+        return
+    policy = _launch_policy()
+    if not policy or policy["mode"] != "enforce":
+        return
+    cap = policy.get("max_parts", DEFAULT_MAX_PARTS)
+    if int(meta.get("part", 1)) >= cap:
+        meta.update(status="needs_input", note=f"Not finished after {cap} parts. Follow up to go on.")
+        return
+    prompt = "Go on with the next step of the handoff until the original goal is reached."
+    if meta.get("last_prompt"):
+        prompt += f" The latest instruction was: {meta['last_prompt']}"
+    try:
+        new_meta = _start_next_part(
+            str(meta["profile"]),
+            run_dir,
+            meta,
+            prompt,
+            "stopped at handoff_tokens",
+            model=meta.get("model"),
+            inherited=True,
+        )
+    except Exception as exc:  # noqa: BLE001 - the finished part must still be recorded
+        meta.update(status="needs_input", note=f"The next part did not start: {exc}")
+        return
+    meta.update(status="continued", next_run_id=new_meta["run_id"])
+
+
 def followup_remote_agent(
     profile: str,
     *,
@@ -1191,6 +1293,10 @@ def followup_remote_agent(
     resolved_id = _resolve_run_id(profile, run_id)
     run_dir = _runs_root(profile) / resolved_id
     meta = _sync_live_state(run_dir)
+    while meta.get("next_run_id"):
+        resolved_id = str(meta["next_run_id"])
+        run_dir = _runs_root(profile) / resolved_id
+        meta = _sync_live_state(run_dir)
     agent = str(meta.get("agent") or "claude")
     if meta.get("status") == "running" and _pid_alive(meta.get("pid")):
         raise RemoteAgentError(f"Run '{resolved_id}' is still running; wait for it to finish or stop it first.")
@@ -1208,39 +1314,27 @@ def followup_remote_agent(
 
     should_rollover, rollover_reason = _needs_rollover(profile, meta)
     if should_rollover:
-        base_logical = str(meta.get("logical_name") or _PART_SUFFIX_RE.sub("", str(meta.get("name") or ""))).strip()
-        next_part = int(meta.get("part", 1)) + 1
-        next_name = f"{base_logical} (part {next_part})"
-        rollover_prompt = _build_rollover_prompt(run_dir, meta, prompt_clean, rollover_reason)
-        new_meta = start_remote_agent(
+        return _start_next_part(
             profile,
-            name=next_name,
-            prompt=rollover_prompt,
-            cwd=meta["cwd"],
-            agent=agent,
-            tmux_profile=meta.get("tmux_session"),
-            force_new=True,
-            parent_run_id=resolved_id,
-            logical_name=base_logical,
-            part=next_part,
-            command_override=command_override,
+            run_dir,
+            meta,
+            prompt_clean,
+            rollover_reason,
             model=effective_model,
-            skip_git_repo_check=skip_git,
-            task_type=meta.get("task_type"),
             inherited=not model_clean,
+            command_override=command_override,
         )
-        new_meta["rolled_over_from"] = resolved_id
-        new_meta["rollover_reason"] = rollover_reason
-        return new_meta
 
     task_type = meta.get("task_type")
-    effective_model, policy_args, _ = _apply_launch_policy(
+    effective_model, policy_args, setup_args, _ = _apply_launch_policy(
+        profile,
         agent,
         effective_model,
         task_type,
         run_id=resolved_id,
         job=None,
         inherited=not model_clean or not task_type,
+        lean=not meta.get("job"),
     )
 
     handoff_path = run_dir / "handoff.json"
@@ -1262,11 +1356,13 @@ def followup_remote_agent(
             cwd=run_cwd,
             model=effective_model,
             skip_git_repo_check=skip_git,
-            extra_args=policy_args,
+            extra_args=[*policy_args, *setup_args],
         )
 
     exit_file = run_dir / "exit_code"
-    exit_file.unlink(missing_ok=True)
+    for stale in (exit_file, run_dir / "limit-stop", run_dir / "limit-notice"):
+        stale.unlink(missing_ok=True)
+    meta.pop("note", None)
     meta["cmd"] = cmd
     meta["extra_env"] = extra_env
     meta["model"] = effective_model
@@ -1354,6 +1450,7 @@ def _exec_run(run_dir: Path) -> int:
     env = os.environ.copy()
     env.update({str(k): str(v) for k, v in (meta.get("extra_env") or {}).items()})
     env["EOS_AGENT_CWD"] = cwd
+    env["EOS_AGENT_RUN_DIR"] = str(run_dir)  # marks a run for the limits in the launch hook
     log_path = run_dir / "output.log"
     with log_path.open("ab") as out:
         proc = subprocess.Popen(
@@ -1390,6 +1487,7 @@ def _exec_run(run_dir: Path) -> int:
             str(meta.get("session_id") or ""),
             name=str(meta.get("name") or ""),
         )
+    _continue_after_stop(run_dir, meta)
     _write_meta(run_dir, meta)
     # Write exit_code last so pollers never observe completion before meta.json and picker promotion land.
     (run_dir / "exit_code").write_text(f"{code}\n", encoding="utf-8")

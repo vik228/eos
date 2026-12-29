@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""PreToolUse hook for Claude Code and Codex: an agent must name an allowed model when it starts another.
+"""PreToolUse hook for Claude Code and Codex: an agent must name an allowed model when it starts another,
+and a run of agent_start has limits on its context.
 
 Usage: eos-launch-hook claude|codex. Any fault of its own allows the call. See docs/LAUNCH_POLICY.md.
 """
@@ -7,6 +8,7 @@ Usage: eos-launch-hook claude|codex. Any fault of its own allows the call. See d
 from __future__ import annotations
 
 import json
+import os
 import re
 import shlex
 import sys
@@ -135,16 +137,28 @@ def main():
         data = json.load(sys.stdin)
         tool = str(data.get("tool_name") or "")
         command = str((data.get("tool_input") or {}).get("command") or "")
-        # Most tool calls start no agent: leave before reading the policy.
-        if not (tool in ("Agent", "Task") or tool.endswith("spawn_agent")):
-            if not re.search(r"claude|codex|agent-run", command) or not launches(command):
-                return
+        run_dir = os.environ.get("EOS_AGENT_RUN_DIR")
+        starts_agent = tool in ("Agent", "Task") or tool.endswith("spawn_agent")
+        if not starts_agent and re.search(r"claude|codex|agent-run", command):
+            starts_agent = bool(launches(command))
+        # Most tool calls outside a run start no agent: leave before reading the policy.
+        if not starts_agent and not run_dir:
+            return
         policy, warning = lp.load(ROOT)
         if policy is None:
             if warning:
                 print(json.dumps({"systemMessage": warning}))
             return
-        refusals = []
+        refusals, notice = [], ""
+        if run_dir:
+            try:
+                from eos_kb import run_limits
+
+                why, notice = run_limits.check(data, harness, policy, run_dir)
+                if why:
+                    refusals.append("Launch policy: " + why)
+            except Exception as exc:  # noqa: BLE001 - the launch check below still has to run
+                lp.log(check="limits", decision="allow", reason="hook_fault:" + type(exc).__name__)
         for check, model, why in judge(data, harness, policy, lp):
             decision = "allow" if not why else "refuse" if policy["mode"] == "enforce" else "would_refuse"
             session = data.get("session_id")
@@ -158,10 +172,14 @@ def main():
             )
             if decision == "refuse":
                 refusals.append("Launch policy: " + why)
+        out = {"hookEventName": "PreToolUse"}
         if refusals:
-            deny = {"hookEventName": "PreToolUse", "permissionDecision": "deny"}
-            deny["permissionDecisionReason"] = refusals[0]
-            print(json.dumps({"hookSpecificOutput": deny}))
+            out["permissionDecision"] = "deny"
+            out["permissionDecisionReason"] = refusals[0]
+        if notice:
+            out["additionalContext"] = notice
+        if len(out) > 1:
+            print(json.dumps({"hookSpecificOutput": out}))
     except Exception as exc:  # noqa: BLE001 - a fault here must never stop work
         try:
             from eos_kb import launch_policy as lp
