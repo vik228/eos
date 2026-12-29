@@ -1,0 +1,237 @@
+#!/usr/bin/env python3
+"""Agent usage in numbers, from local logs. No model, nothing is sent.
+Only `claude -p /usage` of `snapshot` goes online, to read the weekly limit of your own account.
+
+eos-launch-report snapshot [--day YYYY-MM-DD]   add or replace the line of one day (default: today, UTC)
+eos-launch-report week [--baseline FILE]        print the last 7 days
+"""
+
+from __future__ import annotations
+
+import argparse
+import collections
+import datetime as dt
+import json
+import os
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "kb/src"))
+from eos_kb import launch_policy
+
+HOME = Path.home()
+
+
+def rows(path):
+    with open(path, errors="replace") as log:
+        for line in log:
+            try:
+                yield json.loads(line)
+            except ValueError:
+                pass
+
+
+def recent(root, pattern, since):
+    """Session logs that changed in the period: older ones cannot hold its calls."""
+    start = dt.datetime.fromisoformat(since + "T00:00:00+00:00").timestamp()
+    return [p for p in root.glob(pattern) if p.stat().st_mtime >= start]
+
+
+def claude_calls(config, since, until):
+    """One record per model call. A call is written in several lines, so the largest numbers win."""
+    calls = {}
+    for path in recent(config / "projects", "**/*.jsonl", since):
+        parent = path.parts[path.parts.index("subagents") - 1] if "subagents" in path.parts else None
+        for row in rows(path):
+            msg = row.get("message") or {}
+            day = str(row.get("timestamp"))[:10]
+            if row.get("type") != "assistant" or msg.get("model") == "<synthetic>" or not msg.get("id"):
+                continue
+            if not since <= day <= until:
+                continue
+            usage = msg.get("usage") or {}
+            keys = ("input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens")
+            v = [usage.get(k) or 0 for k in (*keys, "output_tokens")]
+            spawn = [
+                (b.get("input") or {}).get("model") or "unset"
+                for b in msg.get("content") or []
+                if isinstance(b, dict) and b.get("type") == "tool_use" and b.get("name") in ("Task", "Agent")
+            ]
+            old = calls.get(msg["id"])
+            if old:
+                old["v"] = [max(a, b) for a, b in zip(old["v"], v)]
+                old["spawn"] += spawn
+            else:
+                sid = parent or path.stem
+                calls[msg["id"]] = {"s": sid, "m": msg.get("model"), "v": v, "spawn": spawn}
+    return list(calls.values())
+
+
+def codex_calls(home, since, until):
+    """(calls, weekly percent or None)."""
+    calls, weekly = [], ("", None)
+    for path in recent(home / "sessions", "**/*.jsonl", since):
+        sid, model, spawn = None, None, []
+        for row in rows(path):
+            load = row.get("payload") or {}
+            stamp = str(row.get("timestamp"))
+            if row.get("type") == "session_meta" and not sid:
+                sid = load.get("id")
+            if row.get("type") == "turn_context":
+                model = load.get("model") or model
+            if load.get("name") == "spawn_agent":
+                try:
+                    spawn.append(json.loads(load.get("arguments") or "{}").get("model") or "unset")
+                except (ValueError, AttributeError):
+                    spawn.append("unknown")
+            if load.get("type") != "token_count" or not since <= stamp[:10] <= until:
+                continue
+            last = (load.get("info") or {}).get("last_token_usage") or {}
+            for window in (load.get("rate_limits") or {}).values():
+                if isinstance(window, dict) and window.get("window_minutes") == 10080 and stamp > weekly[0]:
+                    weekly = (stamp, window.get("used_percent"))
+            keys = (("inp", "input_tokens"), ("cached", "cached_input_tokens"), ("out", "output_tokens"))
+            usage = {k: last.get(name) or 0 for k, name in keys}
+            calls.append({"s": sid, "m": model, "spawn": spawn, **usage})
+            spawn = []
+    return calls, weekly[1]
+
+
+def claude_weekly(config):
+    """Weekly percent as `claude -p /usage` prints it, None when it cannot be read."""
+    cmd = [os.environ.get("CLAUDE_BIN") or "claude", "-p", "/usage"]
+    env = {**os.environ, "CLAUDE_CONFIG_DIR": str(config)}
+    try:
+        out = subprocess.run(
+            cmd, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60, check=True
+        ).stdout
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+    found = re.search(r"Current week \(all models\)\D{0,80}?(\d+(?:\.\d+)?)% used", out)
+    return float(found[1]) if found else None
+
+
+def agent_runs(root, since, until):
+    runs = []
+    for path in root.glob("*/meta.json"):
+        day = f"{path.parent.name[:4]}-{path.parent.name[4:6]}-{path.parent.name[6:8]}"
+        if not since <= day <= until:
+            continue
+        try:
+            run = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        run["came_back"] = False
+        for handoff in path.parent.glob("handoff*.json"):
+            try:
+                data = json.loads(handoff.read_text(encoding="utf-8"))
+                run["came_back"] |= data.get("state") == "needs_input" or bool(data.get("questions"))
+            except (OSError, ValueError, AttributeError):
+                pass
+        runs.append(run)
+    return runs
+
+
+def units(call):
+    """Weighted tokens as in the baseline: cache write 1.25, cache read 0.1, output 5."""
+    if "v" in call:
+        v = call["v"]
+        return v[0] + 1.25 * v[1] + 0.1 * v[2] + 5 * v[3]
+    return call["inp"] - call["cached"] + 0.1 * call["cached"] + 5 * call["out"]
+
+
+def totals(args, since, until):
+    """Counters under the field names of the baseline, plus the raw calls and runs."""
+    claude = claude_calls(args.claude_dir, since, until)
+    codex, weekly = codex_calls(args.codex_home, since, until)
+    runs = agent_runs(args.runs_dir, since, until)
+    sums = collections.Counter()
+    for call in claude:
+        sums["claude calls"] += 1
+        sums["claude context tokens"] += sum(call["v"][:3])
+        sums[f"claude units {call['m']}"] += units(call)
+        sums["claude subagent launches"] += len(call["spawn"])
+        sums["claude launches without model"] += call["spawn"].count("unset")
+    for call in codex:
+        sums["codex calls"] += 1
+        sums["codex context tokens"] += call["inp"]
+        sums[f"codex input {call['m']}"] += call["inp"]
+        sums["codex launches without model"] += call["spawn"].count("unset")
+    sums["agent runs"] = len(runs)
+    sums["agent runs that came back to the owner"] = sum(r["came_back"] for r in runs)
+    numbers = {k: round(v) for k, v in sorted(sums.items())}
+    if weekly is not None:
+        numbers["codex weekly percent"] = weekly
+    return numbers, claude + codex, runs
+
+
+def snapshot(args):
+    day = args.day or dt.datetime.now(dt.timezone.utc).date().isoformat()
+    numbers = totals(args, day, day)[0]
+    weekly = None if args.day else claude_weekly(args.claude_dir)  # it only knows the current week
+    if weekly is not None:
+        numbers["claude weekly percent"] = weekly
+    args.out.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    lines = {r["day"]: r for r in rows(args.out)} if args.out.is_file() else {}
+    lines[day] = {"day": day, **numbers}
+    part = args.out.with_suffix(".part")
+    with os.fdopen(os.open(part, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as out:
+        out.writelines(json.dumps(lines[k]) + "\n" for k in sorted(lines))
+    os.replace(part, args.out)
+
+
+def week(args):
+    today = dt.datetime.now(dt.timezone.utc).date()
+    since = (today - dt.timedelta(days=6)).isoformat()
+    numbers, calls, runs = totals(args, since, today.isoformat())
+    print(f"Agent use {since} to {today}")
+    for key, value in numbers.items():
+        if key.startswith(("claude units ", "codex input ")):
+            print(f"  {key}: {value:,}")
+    if "codex weekly percent" in numbers:
+        print(f"  codex weekly percent: {numbers['codex weekly percent']}")
+    cost = collections.Counter()
+    for call in calls:
+        cost[call["s"]] += units(call)
+    print("Most expensive runs (units):")
+    for run in sorted(runs, key=lambda r: -cost[r.get("session_id")])[:5]:
+        print(f"  {cost[run.get('session_id')]:,.0f}  {run.get('model')}  {run.get('run_id')}")
+    log = launch_policy.log_path()
+    events = [r for r in rows(log) if str(r.get("ts"))[:10] >= since] if log.is_file() else []
+    refused = collections.Counter(r.get("decision") for r in events if r.get("check") != "handoff")
+    print(f"Launches refused: {refused['refuse']}, would refuse: {refused['would_refuse']}")
+    for harness in ("claude", "codex"):
+        unset = numbers.get(f"{harness} launches without model", 0)
+        print(f"  {harness} launches without model: {unset}")
+    over = sorted({str(r.get("run_id")) for r in events if r.get("check") == "calls"})
+    print(f"Runs over the call limit: {len(over)} {' '.join(over)}".rstrip())
+    base = args.baseline.read_text(encoding="utf-8") if args.baseline else ""
+    for harness in ("claude", "codex"):
+        key = f"{harness} context per call"
+        count = numbers.get(f"{harness} calls")
+        now = f"{numbers[f'{harness} context tokens'] / count:,.0f}" if count else "no calls"
+        then = re.findall(rf"^{key}: ([\d,]+)", base, re.MULTILINE)  # the last week in the file counts
+        print(f"{key}: {now}" + (f" (baseline {then[-1]})" if then else ""))
+    asked = [str(r.get("run_id")) for r in runs if r["came_back"]]
+    print(f"Runs that came back with a question: {len(asked)} {' '.join(asked)}".rstrip())
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawTextHelpFormatter)
+    parser.add_argument("command", choices=("snapshot", "week"))
+    env = os.environ.get
+    parser.add_argument("--claude-dir", type=Path, default=env("CLAUDE_CONFIG_DIR", HOME / ".claude-work"))
+    parser.add_argument("--codex-home", type=Path, default=env("CODEX_HOME", HOME / ".codex-work"))
+    runs = env("EOS_REMOTE_AGENTS_DIR", HOME / ".local/share/eos/kb/remote-agents")
+    parser.add_argument("--runs-dir", type=Path, default=Path(runs) / "work")
+    parser.add_argument("--out", type=Path, default=HOME / ".local/state/eos/usage-daily.jsonl")
+    parser.add_argument("--day")
+    parser.add_argument("--baseline", type=Path)
+    args = parser.parse_args()
+    snapshot(args) if args.command == "snapshot" else week(args)
+
+
+if __name__ == "__main__":
+    main()
