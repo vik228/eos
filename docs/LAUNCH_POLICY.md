@@ -25,8 +25,10 @@ A task type may have a `setup`. `agent_start`, follow-ups and new parts use it i
 |---|---|---|
 | `tools`: built-in tool names | `--tools=...` | not applied |
 | `no_mcp`: true | `--strict-mcp-config` | every server in `config.toml` off |
-| `mcp`: server names to keep | `--settings` with `allowedMcpServers` | other servers in `config.toml` off |
+| `mcp`: server names to keep | `--settings` with `deniedMcpServers`: known servers minus names to keep; no server flag with an empty cache | other servers in `config.toml` off |
 | `no_edit`: true | `--disallowedTools=Edit,Write,NotebookEdit` | not applied |
+
+Claude launch runs cache server names from earlier `init` lines in `launch-mcp-servers.json` under the profile's remote-runs folder. Cache reads and writes are best effort.
 
 `no_edit` saves context and is not a sandbox: the shell can still write. Keep `Bash` or `Write` in `tools`, or the run cannot write its handoff.
 
@@ -35,7 +37,7 @@ A task type may have a `setup`. `agent_start`, follow-ups and new parts use it i
 The runner marks its agent with `EOS_AGENT_RUN_DIR`. Your own terminal has no mark and is never limited. In mode `report`, and for scheduled jobs, the limits are only logged.
 
 - At `rollover_tokens` of context: one notice to finish the step and write the handoff. If the agent then ends with `"state": "continue"`, the next part starts by itself.
-- At `handoff_tokens`: every tool call is refused, except writing the handoff file. When the run ends and the handoff does not say `completed` or `needs_input`, the next part starts by itself. After `max_parts` parts (default 5) the run asks for input.
+- At `handoff_tokens`: every tool call is refused, except writing the handoff file. When the run ends and the handoff does not say `completed` or `needs_input`, the next part starts by itself. After `max_parts` parts since the last start or owner follow-up (default 5) the run asks for input.
 - `calls` of a type: tool calls over all parts. Passing it is only logged.
 
 Codex writes its token count after the tool call, so there both limits act one call later. The part that was stopped gets status `continued` and `next_run_id`.
@@ -43,6 +45,12 @@ Codex writes its token count after the tool call, so there both limits act one c
 ## Report
 
 `scripts/eos-launch-report snapshot` adds one line of numbers for today to `~/.local/state/eos/usage-daily.jsonl`. `scripts/eos-launch-report week --baseline <summary.md>` prints the last 7 days. It reads local logs, calls no model and sends nothing. The Codex weekly percent comes from the logs. The Claude one is added by `snapshot` from `claude -p /usage` when that prints it, and is left out otherwise.
+
+Optional comms jobs `usage_snapshot` (code, daily) and `usage_report` (one small agent,
+Friday 09:00 in the delivery time zone) use the existing scheduler and install command.
+Both are off until named in the comms config. See the commented example for the job
+keys and optional `baseline` file. The script prepares the report; the agent only posts
+it unchanged to the self channel, with the same post guard as `batch_notify`.
 
 Decisions are logged to `~/.local/state/eos/launch-policy.jsonl` (time, check, harness, type, model, decision, reason, run id). Prompt and command text are not logged.
 

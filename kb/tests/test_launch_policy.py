@@ -280,8 +280,11 @@ def test_lean_start_keeps_named_mcp_servers(env: Path) -> None:
     types = json.loads(EXAMPLE.read_text())["types"]
     types["code"]["setup"] = {"mcp": ["alpha"]}
     edit_policy(env, types=types)
+    cache = remote_agents._runs_root("work") / "launch-mcp-servers.json"
+    cache.write_text(json.dumps(["alpha", "claude.ai Slack", "beta"]))
     claude = start(task_type="code")
-    assert json.loads(flag(claude, "--settings") or "") == {"allowedMcpServers": [{"serverName": "alpha"}]}
+    settings = json.loads(flag(claude, "--settings") or "")
+    assert {entry["serverName"] for entry in settings["deniedMcpServers"]} == {"beta", "claude.ai Slack"}
     assert lean_flags(start(task_type="code", agent="codex")) == ["mcp_servers.beta.enabled=false"]
 
 
@@ -456,3 +459,49 @@ def test_follow_up_of_a_continued_run_goes_to_its_last_part(
     again = followup_remote_agent("work", run_id=first["run_id"], prompt="more")
     wait(again)
     assert again["run_id"] == last["run_id"]
+
+
+@pytest.mark.parametrize("rollover", [False, True])
+def test_owner_followup_resets_the_automatic_chain(env, monkeypatch, rollover):
+    edit_policy(env, max_parts=2)
+    limited_stub(env, monkeypatch, "limit-stop", "continue")
+    first, last = chain(start(task_type="read"))
+    if rollover:
+        monkeypatch.setenv("EOS_REMOTE_AGENT_MAX_TURNS", "1")
+    again = followup_remote_agent("work", run_id=first["run_id"], prompt="more")
+    parts = chain(again)
+    assert [p["auto_parts"] for p in parts] == [1, 2]
+    assert parts[0]["part"] == last["part"] + int(rollover)
+    assert parts[-1]["status"] == "needs_input"
+
+
+def test_legacy_meta_does_not_use_the_lifetime_part(env, monkeypatch):
+    run = make_run(env, profile="work", part=21, status="completed")
+    (run / "limit-stop").touch()
+    meta = remote_agents._read_meta(run)
+    started = []
+    monkeypatch.setattr(remote_agents, "_start_next_part",
+                        lambda *a, **kw: started.append(kw) or {"run_id": "next"})
+    remote_agents._continue_after_stop(run, meta)
+    assert meta["status"] == "continued"
+    assert started[0]["auto_parts"] == 2
+
+
+@pytest.mark.parametrize("content", [None, "broken", "{}", "[]"])
+def test_named_mcp_with_an_empty_or_bad_cache_passes_no_server_flag(env, content):
+    cache = remote_agents._runs_root("work") / "launch-mcp-servers.json"
+    if content is not None:
+        cache.write_text(content)
+    assert remote_agents._setup_args("work", "claude", {"mcp": ["claude.ai Slack"]}) == []
+
+
+def test_launch_remembers_the_init_server_names(env):
+    script = env / "eos/scripts/claude-work"
+    event = {"type": "system", "subtype": "init", "mcp_servers": [
+        {"name": "claude.ai Slack"}, {"name": "other"}]}
+    script.write_text("#!/bin/sh\nprintf '%s\\n' '" + json.dumps(event) + "'\n")
+    start(task_type="code")
+    cache = remote_agents._runs_root("work") / "launch-mcp-servers.json"
+    assert json.loads(cache.read_text()) == ["claude.ai Slack", "other"]
+    args = remote_agents._setup_args("work", "claude", {"mcp": ["claude.ai Slack"]})
+    assert json.loads(args[1]) == {"deniedMcpServers": [{"serverName": "other"}]}

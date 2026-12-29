@@ -33,13 +33,49 @@ def fails(data, key):
 def test_valid_fixture_loads(tmp_path):
     cfg = load_config("work", path=FIXTURE, environ={"EOS_ROOT": str(tmp_path)})
     assert cfg.profile == "work" and cfg.self_channel == "self-dm"
-    assert set(cfg.jobs) == set(KNOWN_JOBS)
+    assert set(cfg.jobs) == set(KNOWN_JOBS) - {"usage_snapshot", "usage_report"}
     assert cfg.jobs["light_check"].post == "self_channel_only"
     assert cfg.jobs["sync"].post == "none" and cfg.jobs["case_extract"].kb_write == "propose"
     assert cfg.harness.model_for("primary", "mid") == "mid-model"
     assert cfg.harness.model_for("fallback", "small") is None
     assert cfg.sources["email"].mode == "trigger_only" and cfg.sources["chat"].jev == "never"
     assert cfg.path == FIXTURE
+
+
+def usage_jobs():
+    data = base()
+    data["sources"]["chat"].update(server="chat", post_tool="send")
+    data["jobs"]["usage_snapshot"] = {"schedule": "daily 23:55", "runner": "code"}
+    data["jobs"]["usage_report"] = {
+        "schedule": "weekly fri 09:00", "runner": "agent", "size": "small",
+        "skill": "comms-usage-report", "post": "self_channel_only", "fallback": False,
+        "requires": ["chat.post"], "baseline": "~/baseline.md"}
+    return data
+
+
+def test_optional_usage_jobs():
+    cfg = parse_config(usage_jobs())
+    assert cfg.jobs["usage_snapshot"].runner == "code"
+    assert cfg.jobs["usage_report"].baseline == "~/baseline.md"
+    assert "usage_report" not in parse_config(base()).jobs
+
+
+@pytest.mark.parametrize("change", [
+    {"size": "mid"}, {"fallback": True}, {"post": "none"}, {"kb_write": "propose"},
+    {"skill": "comms-notify"}, {"requires": []}, {"requires": ["chat.read"]},
+])
+def test_usage_report_requires_one_small_guarded_posting_run(change):
+    data = usage_jobs()
+    data["sources"]["chat"]["read_tool"] = "read"
+    data["jobs"]["usage_report"].update(change)
+    with pytest.raises(CommsConfigError):
+        parse_config(data)
+
+
+def test_usage_snapshot_cannot_launch_an_agent():
+    data = usage_jobs()
+    data["jobs"]["usage_snapshot"].update(runner="agent", size="small", skill="comms-sync")
+    fails(data, "jobs.usage_snapshot")
 
 
 def test_never_store_accepts_terms_mapping():

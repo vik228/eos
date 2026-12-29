@@ -9,6 +9,8 @@ import os
 import re
 import socket
 import sqlite3
+import subprocess
+import sys
 import time
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
@@ -159,6 +161,21 @@ def _fallback_pick(conn: sqlite3.Connection, cfg: CommsConfig, job: JobConfig, n
     if not job.fallback or spec is None or _at_cap(conn, cfg, spec.agent, now):
         return None
     return Pick("fallback", spec.agent, cfg.harness.model_for("fallback", job.size))
+
+
+def _usage_output(job: JobConfig, profile: str, environ: Mapping[str, str]) -> str:
+    from eos_kb import remote_agents
+
+    root = Path(environ["EOS_ROOT"]).expanduser() if environ.get("EOS_ROOT") else eos_root()
+    command = [sys.executable, str(root / "scripts/eos-launch-report"),
+               "snapshot" if job.name == "usage_snapshot" else "week",
+               "--claude-dir", str(_claude_config_dir(profile, environ)),
+               "--codex-home", str(remote_agents._codex_home(profile)),
+               "--runs-dir", str(remote_agents._runs_root(profile))]
+    if job.baseline and job.name == "usage_report":
+        command += ["--baseline", str(Path(job.baseline).expanduser())]
+    return subprocess.run(command, env={**os.environ, **environ}, capture_output=True, text=True,
+                          timeout=job.timeout_minutes * 60, check=True).stdout
 
 
 def _skill_text(job: JobConfig, environ: Mapping[str, str]) -> str:
@@ -609,7 +626,7 @@ def _attempt(conn: sqlite3.Connection, cfg: CommsConfig, job: JobConfig, profile
         ledger.set_agent_run_id(conn, run_id, agent_run_id)
 
     request = LaunchRequest(profile, job.name, f"comms-{job.name}", prompt, pick.agent, pick.model,
-                            job.timeout_minutes * 60.0, run_id, tuple(args), env, on_started)
+                            job.timeout_minutes * 60.0, run_id, tuple(args), env, on_started, cwd=job.cwd)
     wall0, mono0 = clock.wall(), clock.mono()
     try:
         outcome = launcher(request)
@@ -749,8 +766,17 @@ def _run_agent(conn: sqlite3.Connection, cfg: CommsConfig, job: JobConfig, profi
         run_id = ledger.record_outcome(conn, job.name, "skipped_cap", now=now,
                                        note="harness at daily cap, no fallback available")
         return RunResult(job.name, "skipped_cap", "harness at daily cap", [run_id])
+    if job.name == "usage_report":
+        try:
+            report = _usage_output(job, profile, environ)
+        except (OSError, subprocess.SubprocessError) as exc:
+            note = _describe(exc, cfg)
+            run_id = ledger.record_outcome(conn, job.name, "failed", now=now, note=note)
+            return RunResult(job.name, "failed", note, [run_id])
     skill = _skill_text(job, environ)
     extras = _extras(conn, cfg, job, profile, now, environ, batch, gh_check)
+    if job.name == "usage_report":
+        extras["report_text"] = report
     run = launcher or make_default_launcher(environ)
     before_id = _last_notification_id(conn)
     ledger.mark_stale_running(conn, job.name, job.timeout_minutes, now=now)
@@ -808,6 +834,16 @@ def _run_sitting_prep(conn: sqlite3.Connection, cfg: CommsConfig, job: JobConfig
 
 def _run_code(conn: sqlite3.Connection, cfg: CommsConfig, job: JobConfig, now: datetime,
               profile: str = "", environ: Mapping[str, str] | None = None) -> RunResult:
+    if job.name == "usage_snapshot":
+        run_id = ledger.start_run(conn, job.name, None, None, now=now)
+        try:
+            _usage_output(job, profile, os.environ if environ is None else environ)
+        except (OSError, subprocess.SubprocessError) as exc:
+            status, note = "failed", _describe(exc, cfg)
+        else:
+            status, note = "ok", None
+        ledger.finish_run(conn, run_id, status, now=now, note=note)
+        return RunResult(job.name, status, note, [run_id])
     if job.name == "text_expiry":
         return _run_text_expiry(conn, cfg, job, now)
     if job.name == "sitting_prep":
@@ -920,7 +956,7 @@ def _run_job_locked(profile: str, job: JobConfig, *, cfg: CommsConfig, conn: sql
             return RunResult(job_name, "not_built", "not built yet", [run_id])
         result = _run_agent(conn, cfg, job, profile, when, launcher, clock or SystemClock(), env, check,
                             gh_check)
-    if catch_up and job_name != "batch_notify" and result.status not in ("skipped_offline", "violated"):
+    if catch_up and job_name not in ("batch_notify", "usage_report") and result.status not in ("skipped_offline", "violated"):
         late = _catch_up_batch(conn, cfg, profile, now or utc_now(), launcher, clock or SystemClock(), env, check)
         if late is not None:
             result.note = "; ".join(filter(None, [result.note, f"late batch: {late.status}"]))

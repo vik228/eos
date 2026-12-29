@@ -82,6 +82,7 @@ harness:
 jobs:
   sync:           { schedule: "before_batch", runner: agent, size: small, skill: comms-sync,
                     requires: [chat.read], mcp_servers: ["claude.ai Slack", "claude.ai comms"] }
+  # light_check can use schedule: "every 15m 09:00-24:00" and cwd: "project-folder".
   light_check:    { schedule: "every 30m",    runner: agent, size: small, skill: comms-light-check,
                     requires: [chat.read], mcp_servers: ["claude.ai Slack", "claude.ai comms"] }
   triage:         { schedule: "before_batch", runner: agent, size: small, skill: comms-triage,
@@ -96,3 +97,10 @@ jobs:
   text_expiry:    { schedule: "daily 03:00",  runner: code }
   store_check:    { schedule: "daily 03:30",  runner: agent, size: small, skill: comms-store-check,
                     harness: fallback }
+
+  # Optional usage jobs. Add them to enable; times use delivery.timezone.
+  # usage_snapshot: { schedule: "daily 23:55", runner: code }
+  # usage_report: { schedule: "weekly fri 09:00", runner: agent, size: small,
+  #                 skill: comms-usage-report, post: self_channel_only, fallback: false,
+  #                 requires: [chat.post], mcp_servers: ["claude.ai Slack"] }
+  # usage_report also accepts baseline: "~/usage-baseline.md".

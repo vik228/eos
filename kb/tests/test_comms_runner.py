@@ -14,7 +14,7 @@ import pytest
 import yaml
 
 from eos_kb.comms import jev_gate, launch, ledger, runner, store
-from eos_kb.comms.config import parse_config
+from eos_kb.comms.config import JobConfig, parse_config
 from eos_kb.comms.launch import LaunchOutcome, LaunchRequest
 
 REPO = Path(__file__).resolve().parents[2]
@@ -142,6 +142,74 @@ def run(conn, env, tmp_path, job, *steps, cfg=None, **kwargs):
 
 def rows(conn):
     return conn.execute("SELECT * FROM runs ORDER BY id").fetchall()
+
+
+def usage_cfg():
+    cfg = make_cfg()
+    return replace(cfg, jobs={**cfg.jobs,
+        "usage_snapshot": JobConfig("usage_snapshot", "daily 23:55", "code"),
+        "usage_report": JobConfig("usage_report", "weekly fri 09:00", "agent", size="small",
+                                  skill="comms-usage-report", post="self_channel_only",
+                                  requires=("chat.post",), fallback=False)})
+
+
+def test_usage_snapshot_runs_script_without_an_agent(conn, env, tmp_path, monkeypatch):
+    calls = []
+    monkeypatch.setattr(runner, "_usage_output", lambda *args: calls.append(args) or "")
+    result, fake = run(conn, env, tmp_path, "usage_snapshot", cfg=usage_cfg())
+    assert result.status == "ok" and not fake.requests and len(calls) == 1
+    assert rows(conn)[0]["harness"] is None
+
+
+@pytest.mark.parametrize("name", ["usage_snapshot", "usage_report"])
+@pytest.mark.parametrize("failure", [OSError(), runner.subprocess.CalledProcessError(1, ["report"]),
+                                    runner.subprocess.TimeoutExpired(["report"], 1)])
+def test_usage_script_failure_is_recorded_without_launch(conn, env, tmp_path, monkeypatch, name, failure):
+    def fail(*args):
+        raise failure
+    monkeypatch.setattr(runner, "_usage_output", fail)
+    result, fake = run(conn, env, tmp_path, name, cfg=usage_cfg())
+    assert result.status == "failed" and not fake.requests
+    assert len(rows(conn)) == 1 and rows(conn)[0]["status"] == "failed"
+
+
+@pytest.mark.parametrize("channel,status", [(SELF, "ok"), (OTHER, "violated")])
+def test_usage_report_passes_prepared_text_to_one_guarded_run(conn, env, tmp_path, monkeypatch, channel, status):
+    text = "Agent use\n  model units: 123\n"
+    monkeypatch.setattr(runner, "_usage_output", lambda *args: text)
+    log = claude_log((CHAT_TOOLS[-1], {"channel_id": channel, "text": text}))
+    result, fake = run(conn, env, tmp_path, "usage_report", {"log": log}, cfg=usage_cfg())
+    assert result.status == status and len(fake.requests) == 1
+    context = json.loads(fake.requests[0].prompt.split("```json\n")[1].split("\n```")[0])
+    assert context["report_text"] == text and context["post"] == "self_channel_only"
+    assert fake.requests[0].model == "small-model"
+
+
+def test_usage_report_rate_limit_never_retries(conn, env, tmp_path, monkeypatch):
+    monkeypatch.setattr(runner, "_usage_output", lambda *args: "prepared")
+    result, fake = run(conn, env, tmp_path, "usage_report",
+                       {"log": claude_log(error="rate limit"), "exit": 1}, cfg=usage_cfg())
+    assert result.status == "failed" and len(fake.requests) == len(rows(conn)) == 1
+
+
+@pytest.mark.parametrize("name,command", [("usage_snapshot", "snapshot"), ("usage_report", "week")])
+def test_usage_script_arguments(env, tmp_path, monkeypatch, name, command):
+    from eos_kb import remote_agents
+
+    calls = []
+    monkeypatch.setattr(remote_agents, "_codex_home", lambda profile: tmp_path / "codex")
+    monkeypatch.setattr(remote_agents, "_runs_root", lambda profile: tmp_path / "runs")
+    monkeypatch.setattr(runner.subprocess, "run", lambda args, **kw:
+                        calls.append((args, kw)) or types.SimpleNamespace(stdout="prepared"))
+    job = replace(usage_cfg().jobs[name], baseline=str(tmp_path / "baseline.md"))
+    assert runner._usage_output(job, "work", env) == "prepared"
+    args, options = calls[0]
+    assert args[:3] == [sys.executable, str(REPO / "scripts/eos-launch-report"), command]
+    assert args[args.index("--claude-dir") + 1] == str(Path(env["HOME"]) / ".claude-work")
+    assert args[args.index("--codex-home") + 1] == str(tmp_path / "codex")
+    assert args[args.index("--runs-dir") + 1] == str(tmp_path / "runs")
+    assert ("--baseline" in args) == (name == "usage_report")
+    assert options["check"] is True and options["timeout"] == 1200
 
 
 def test_ok_run_writes_ledger_row_with_tokens_and_prompt(conn, env, tmp_path):
@@ -704,3 +772,31 @@ def test_pre_batch_does_not_hold_the_shared_runtime_lock_while_it_sleeps(conn, e
     runner.run_pre_batch("work", cfg=make_cfg(), conn=conn, now=start, launcher=fake, clock=SleepClock(),
                          environ=env, online=lambda: True)
     assert seen == [0], "the shared lock must be released while sleeping"
+
+
+@pytest.mark.parametrize("cwd", [None, "project-folder"])
+def test_job_cwd_reaches_launch_request(conn, env, tmp_path, cwd):
+    cfg = make_cfg()
+    jobs = dict(cfg.jobs)
+    jobs["light_check"] = replace(jobs["light_check"], cwd=cwd)
+    result, fake = run(conn, env, tmp_path, "light_check", cfg=replace(cfg, jobs=jobs))
+    assert result.status == "ok" and fake.requests[0].cwd == cwd
+
+
+def test_default_launcher_forwards_cwd_to_the_workspace_gate(tmp_path, monkeypatch):
+    from eos_kb import remote_agents
+
+    def checked(profile, **kwargs):
+        assert kwargs["cwd"] == "../outside"
+        raise remote_agents.RemoteAgentError("outside workspace")
+
+    monkeypatch.setattr(remote_agents, "start_remote_agent", checked)
+    request = LaunchRequest("work", "light_check", "n", "p", "claude", "small", 10, 1, cwd="../outside")
+    with pytest.raises(remote_agents.RemoteAgentError, match="outside workspace"):
+        launch.make_default_launcher({})(request)
+
+
+def test_config_accepts_cwd_without_resolving_it():
+    data = yaml.safe_load((REPO / "configs/comms/comms.example.yaml").read_text())
+    data["jobs"]["light_check"]["cwd"] = "../checked-at-launch"
+    assert parse_config(data).jobs["light_check"].cwd == "../checked-at-launch"
