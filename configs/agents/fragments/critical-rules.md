@@ -10,6 +10,10 @@
 - Use plain dash characters, never the em dash character.
 - Never add agent attribution to commits or pull requests.
 - Prefer correctness, robustness, scalability, and maintainability over development cost.
+- Before replying to anyone on the user’s behalf or giving a cause for a problem, read the investigation pattern in the active KB if available and verify every claim against its source.
+- Before any production change or release promotion, read the promotion pattern in the active KB and follow its checks.
+- When a login expires, read the login pattern in the active KB, start the login yourself, and give the user the full link in chat.
+- Never add a default, filter, limit, or scope the user did not ask for without their explicit yes.
 <!-- chat-core-end: rules above this marker hold without tools and also ship as the chat push core (scripts/render-chat-targets). -->
 - Use the shared knowledge base as the only durable agent memory.
 - Investigate and reproduce bugs before implementing fixes.

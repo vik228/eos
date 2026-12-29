@@ -29,3 +29,9 @@ This file is the shared global instruction source for local coding agents.
   maintainability over development cost.
 - Reproduce bugs through the user-visible E2E path before implementing fixes.
 - Treat UI quality, lint failures, test failures, and flakiness as real defects.
+- Local tests: CI runs the full suite and integration; do not run them locally.
+  Per slice: run CI's exact lint, format and type commands; run the changed
+  files' own tests plus every test file that references a changed function or
+  model (grep); run time-dependent tests with `TZ=UTC`. Read results by the
+  failed/error lines. Push only after the previous CI run ends. When CI fails,
+  re-run only the failing tests locally.
