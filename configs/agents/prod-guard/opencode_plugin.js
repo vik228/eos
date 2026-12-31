@@ -16,8 +16,8 @@ const judged = shared.judged;
 
 const ask = payload => new Promise((resolve, reject) => {
   const fail = why => reject(new Error(`PROD WRITE GUARD: ${why}; failing closed`));
-  const child = spawn(HOOK, ["--harness", "opencode"], {
-    stdio: ["pipe", "pipe", "pipe"], env: { ...process.env, EOS_AGENT_PROFILE_NAME: shared.profile || process.env.EOS_AGENT_PROFILE_NAME || "default" } });
+  const child = spawn(HOOK, ["--harness", "opencode", ...(shared.profile ? ["--profile", shared.profile] : [])], {
+    stdio: ["pipe", "pipe", "pipe"] });
   let out = "", err = "";
   child.stdout.on("data", part => { out += part; });
   child.stderr.on("data", part => { err += part; });

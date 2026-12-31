@@ -11,7 +11,8 @@ The engine decides; this file only maps the result:
 allow            -> exit 0 with no output (normal permission rules still apply)
 approved once    -> exit 0 with a systemMessage noting the approval was used
 deny             -> permissionDecision deny
-An approvable call waits here for the phone, so the agent continues by itself
+A call the static rules flag first goes to the verdict agent (guard_verdict); a
+verified read is allowed with no output. An approvable call waits here for the phone, so the agent continues by itself
 after an approval. Without a delivered notification it is denied at once with
 the approval link.
 `--self-check` prints the install status for a human and exits 0 or 2.
@@ -101,6 +102,8 @@ def self_check() -> None:
     if cfg.approval:
         print(f"approval origin: {cfg.approval.origin} (notifier {cfg.approval.notifier.kind})")
     print(f"passkey: {passkey.fingerprint + ' for ' + passkey.rp_id if passkey else 'MISSING'}")
+    from guard_verdict import status_line
+    print(f"verdict: {status_line(cfg)}")
     sys.exit(0 if passkey and cfg.approval and not cfg.strict else 2)
 
 
@@ -115,18 +118,27 @@ def main() -> None:
         from guard_config import config_path, load_config, passkey_path
         from guard_engine import gate, load_passkey, make_context
         from guard_harness import HARNESSES, WAITS, answer, normalize
+        from guard_profile import resolve_profile
         from guard_resume import resume_info
+        from guard_verdict import make_judge
 
+        baked = ""
         if sys.argv[1:2] == ["--harness"]:
             harness = sys.argv[2]
             if harness not in HARNESSES:
                 raise ValueError(f"unknown harness {harness}")
+            if sys.argv[3:4] == ["--profile"]:
+                baked = sys.argv[4]  # what the installer registered for this config folder
         cfg = load_config(config_path(os.environ))
-        call = normalize(harness, json.load(sys.stdin), cfg)
+        data = json.load(sys.stdin)
+        call = normalize(harness, data, cfg)
+        ctx = make_context(call["cwd"])
+        profile = resolve_profile(harness, os.environ, baked, data.get("transcript_path"))
         decision = gate(call["tool_name"], call["tool_input"], cfg,
-                        make_context(call["cwd"]), load_passkey(passkey_path(os.environ)),
+                        ctx, load_passkey(passkey_path(os.environ)),
                         source=request_source(HARNESSES[harness], call), wait=harness in WAITS,
-                        resume=resume_info(harness, call["session"], call["cwd"], os.environ))
+                        resume=resume_info(harness, call["session"], call["cwd"], os.environ, profile),
+                        judge=make_judge(cfg, ctx.cwd, profile, os.environ))
     except SystemExit:
         raise
     except Exception as exc:  # fail closed on any guard error: exit 2 blocks the call

@@ -3,8 +3,9 @@
 `evaluate(tool_name, tool_input, cfg, ctx)` returns a Decision:
 
 - allow: the call is not a guarded write.
-- needs_approval: a guarded write; allowed once only with a valid phone
-  passkey approval for this exact call.
+- needs_approval: looks like a guarded write. `gate` lets the verdict agent
+  check it first (guard_verdict); unless that proves a read, it is allowed once
+  only with a valid phone passkey approval for this exact call.
 - deny: never allowed, not even with approval (touches the approval state,
   the passkey staging file, the guard config, or the install/registration
   commands).
@@ -34,7 +35,9 @@ from guard_approval import (action_id, approval_ttl, consume, log_event, mark_no
 from guard_config import (DEFAULT_CONFIG_NAME, GuardConfig, config_path, is_installed, load_config,  # noqa: E402
                           passkey_path)
 from guard_mcp import mcp_reason  # noqa: E402
+from guard_profile import resolve_profile  # noqa: E402
 from guard_shell import ShellAnalyzer, ShellContext, HumanOnlyInvocation, InteractiveShellDenied  # noqa: E402
+from guard_verdict import VERDICT_ENV, Verdict, make_judge  # noqa: E402
 from guard_webauthn import Passkey, WebAuthnError, parse_passkey  # noqa: E402
 
 PATH_FIELDS = ("file_path", "path", "notebook_path", "pattern")
@@ -55,6 +58,7 @@ class Decision:
     approval_url: str = ""
     expires_at: int = 0
     waited: bool = False  # the hook waited for the phone and got no usable approval
+    protected: bool = False  # touches the guard's own config: only the phone may allow it
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -123,13 +127,13 @@ def evaluate(tool_name: str, tool_input: object, cfg: GuardConfig, ctx: ShellCon
             return Decision("deny", "the call edits the prod guard config")
         return Decision("allow")
 
-    reason = None
+    reason, protected = None, False
     if tool_name in SHELL_TOOLS:
         command = _command_text(tool_input)
         if not command.strip() and tool_input.get('tty'):
             return Decision('deny', 'bare interactive shell with tty')
         if any(name in command for name in config_names):
-            reason = "the command touches the prod guard config"
+            reason, protected = "the command touches the prod guard config", True
         else:
             try:
                 reason = ShellAnalyzer(cfg, replace(ctx, tty=bool(tool_input.get('tty')))).analyze(command)
@@ -147,7 +151,7 @@ def evaluate(tool_name: str, tool_input: object, cfg: GuardConfig, ctx: ShellCon
         return Decision("allow")
     if cfg.strict:
         reason = f"{reason} [failing closed: {cfg.error}]"
-    return Decision("needs_approval", reason, action_id(tool_name, tool_input))
+    return Decision("needs_approval", reason, action_id(tool_name, tool_input), protected=protected)
 
 
 def _same_path(raw: str, config: Path, cwd: Path) -> bool:
@@ -172,14 +176,34 @@ def default_notify(cfg: GuardConfig, url: str, short: str, reason: str) -> bool:
     return send(cfg.approval.notifier, url, short, reason)
 
 
+def judged(judge: Callable, state: Path, tool_name: str, tool_input: object, decision: Decision) -> Verdict:
+    """The verdict, written to the audit log. A read that cannot be logged does not count."""
+    started = time.monotonic()
+    try:
+        verdict = judge(tool_name, tool_input, decision.reason)
+        kind = verdict.kind
+    except Exception as exc:
+        verdict, kind = Verdict("unsure", "failed", type(exc).__name__), "unsure"
+    try:
+        log_event(state, "verdict", action_id=decision.action_id, tool_name=tool_name, static=decision.reason,
+                  verdict=kind, note=verdict.note, why=verdict.reason, seconds=round(time.monotonic() - started, 1))
+    except OSError:
+        return Verdict("unsure", "not logged") if kind == "read" else verdict
+    return verdict
+
+
 def gate(tool_name: str, tool_input: object, cfg: GuardConfig, ctx: ShellContext,
          passkey: Optional[Passkey], env=None, notify: Callable = default_notify,
          now: Optional[float] = None, source: Optional[dict] = None, wait: bool = False,
-         clock: Callable = time.time, sleep: Callable = time.sleep, resume: Optional[dict] = None) -> Decision:
+         clock: Callable = time.time, sleep: Callable = time.sleep, resume: Optional[dict] = None,
+         judge: Optional[Callable] = None) -> Decision:
     """Evaluate and apply the approval step. Returns allow or deny only.
 
     A needs_approval call is allowed once when a valid passkey assertion for
-    this exact call exists (reason starts with "approved:"). Otherwise a
+    this exact call exists (reason starts with "approved:"). Otherwise `judge`
+    (guard_verdict) looks at it: only its `read` allows the call (reason starts
+    with "verified read:"). It is not asked about calls that are allowed or
+    denied outright, or that touch the guard's own config. After that a
     pending request is recorded, a notification is sent the first time, and
     the call is denied with the approval URL.
 
@@ -189,20 +213,31 @@ def gate(tool_name: str, tool_input: object, cfg: GuardConfig, ctx: ShellContext
     approval page; it is shown as unverified and never signed. `resume` is what
     guard_resume needs to reopen the session if it closes before the approval.
     """
-    now = clock() if now is None else now
+    fixed_now, now = now, clock() if now is None else now
     decision = evaluate(tool_name, tool_input, cfg, ctx)
     if decision.kind != "needs_approval":
         return decision
-    state = state_dir(os.environ if env is None else env)
+    env = os.environ if env is None else env
+    state = state_dir(env)
     aid = decision.action_id
+    if env.get(VERDICT_ENV):  # the verdict agent itself, or someone posing as it: no approval, request or agent
+        return Decision("deny", f"{decision.reason}; not available inside a verdict check")
+    paired = (cfg.approval is not None and passkey is not None
+              and (passkey.rp_id, passkey.origin) == (cfg.approval.rp_id, cfg.approval.origin))
+    status = consume(state, tool_name, tool_input, passkey, now) if paired else "none"
+    if status == "approved":
+        return Decision("allow", f"approved: {decision.reason}", aid)
+    if judge is not None and not decision.protected and not cfg.strict:
+        verdict = judged(judge, state, tool_name, tool_input, decision)
+        if verdict.kind == "read":
+            return Decision("allow", f"verified read: {decision.reason}", aid)
+        decision = replace(decision, reason=f"{decision.reason} [verdict agent: {verdict.note}]")
+        now = clock() if fixed_now is None else fixed_now  # the request's lifetime starts after the check
     if cfg.approval is None or passkey is None:
         missing = "approval settings" if cfg.approval is None else "registered passkey"
         return Decision("deny", f"{decision.reason}; phone approval is unavailable (no {missing})", aid)
-    if passkey.rp_id != cfg.approval.rp_id or passkey.origin != cfg.approval.origin:
+    if not paired:
         return Decision("deny", f"{decision.reason}; the passkey was registered for another origin", aid)
-    status = consume(state, tool_name, tool_input, passkey, now)
-    if status == "approved":
-        return Decision("allow", f"approved: {decision.reason}", aid)
     entry, created = request_approval(state, tool_name, tool_input, decision.reason,
                                       approval_ttl(cfg.approval.ttl_seconds, tool_name, tool_input), now, source, resume)
     url = f"{cfg.approval.origin}/r/{entry['nonce']}"
@@ -243,7 +278,8 @@ def main(argv: list) -> int:
     ctx = make_context(data.get("cwd"))
     name, tool_input = data.get("tool_name", ""), data.get("tool_input") or {}
     if gating:
-        decision = gate(name, tool_input, cfg, ctx, load_passkey(passkey_path(os.environ)))
+        judge = make_judge(cfg, ctx.cwd, resolve_profile("", os.environ), os.environ)
+        decision = gate(name, tool_input, cfg, ctx, load_passkey(passkey_path(os.environ)), judge=judge)
     else:
         decision = evaluate(name, tool_input, cfg, ctx)
     print(json.dumps(decision.to_dict()))

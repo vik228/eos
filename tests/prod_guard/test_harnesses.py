@@ -230,8 +230,8 @@ class OpencodePlugin(unittest.TestCase):
                     self.assertIn(expected, result)
 
     def test_two_copies_ask_once_and_know_the_profile(self):
-        results, seen = self.run_plugin("echo \"$EOS_AGENT_PROFILE_NAME\" >&2; "
-                                        "[ \"$EOS_AGENT_PROFILE_NAME\" = personal ] && echo '{}'")
+        results, seen = self.run_plugin("[ \"$1 $2 $3 $4\" = '--harness opencode --profile personal' ] "
+                                        "&& echo '{}'")
         self.assertEqual(results, ["ran", "ran"])
         self.assertEqual(json.loads(seen), {"tool": "shell", "input": {"command": "x"}, "session": "ses_1", "cwd": "/session"})
 
