@@ -21,5 +21,9 @@
     "listen_port": 8765,
     "ttl_seconds": 900,
     "notifier": {"kind": "ntfy", "url": "https://ntfy.sh/replace-with-a-long-random-topic", "include_reason": false}
+  },
+  "verdict": {
+    "timeout_seconds": 45,
+    "profiles": {"work": {"model": "sonnet"}, "personal": {"model": "sonnet"}}
   }
 }

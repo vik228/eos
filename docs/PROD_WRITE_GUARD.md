@@ -17,8 +17,9 @@ What it is and is not:
 - The **guard** is an accident guard with a strong approval step. The approval
   cannot be forged by an agent (it is a passkey signature checked against a
   public key), and the guard code cannot be edited by an agent (it runs from a
-  root-owned copy). The classification of commands is static and can be evaded
-  by an agent that is trying to hide what it does.
+  root-owned copy). The classification of commands is a static scan plus a
+  model's check of what the scan flags. An agent that is trying to hide what it
+  does can evade the first and may fool the second.
 - The **hard boundary** is credentials. Keep admin credentials away from your
   user and issue them only through the passkey-gated broker described in
   [ADR 0008](../adr/0008-phone-approval-for-prod-writes.md). The guard is the
@@ -29,10 +30,10 @@ What it is and is not:
 | Decision | Meaning |
 |---|---|
 | `allow` | Not a guarded write. Normal agent permissions still apply. |
-| `needs_approval` | A guarded write. Denied unless you approved this exact call on your phone. |
+| `needs_approval` | Flagged by the static rules. The verdict agent checks it first; unless it verifies a read, the call is denied until you approve it on your phone. |
 | `deny` | Never allowed: the call touches the approval state, the passkey staging file, the guard config, or the human-only commands (`eos-prod-guard-install`, `eos-prod-guard-server`). |
 
-What needs approval:
+What the static rules flag (each goes to the verdict agent, then to your phone):
 
 - **AWS CLI**: any operation outside the read-only allowlist, on any profile.
   Global flags are parsed wherever they appear. Read-only means `get-*`,
@@ -83,9 +84,62 @@ outside your home directory, a fake `kubectl` on `PATH` that reports a dev
 context). These rules catch mistakes and lazy bypasses. Use the credential
 broker for the real boundary.
 
+## The verdict agent
+
+The static rules flag many harmless reads: a script that mentions an admin
+profile, a query wrapped in a helper. So a flagged call first goes to a small
+Claude agent (`guard_verdict.py`) that reads the scripts and decides.
+
+| Case | What happens |
+|---|---|
+| The static rules see a clear read | Runs. The agent is not asked. |
+| The call is `deny` (protected paths, human-only commands) | Blocked. The agent is not asked. |
+| The call mentions the guard's own config | Straight to your phone. The agent is not asked. |
+| You already approved this exact call | Runs once. The agent is not asked. |
+| Flagged, agent says `read` | Runs silently. No request is created. |
+| Flagged, agent says `write` or `unsure` | Blocked, review request on your phone. |
+| Timeout, error, invalid answer, no clear profile, Claude copy missing | Same as `unsure`. |
+
+The page and the deny message show only the fixed outcome, such as
+`[verdict agent: write]`. The model's own words go to `audit.log` (event
+`verdict`, field `why`), because it has read files an agent can write. A `read`
+that cannot be logged does not count.
+
+**What the agent can do.** Read, Grep and Glob only, confined to the session
+folder, `cd` targets and the folders of local files named in the call. Your home
+folder itself, folders above it, and folders such as `~/.ssh` and `~/.aws` are
+never opened to it. If any file it asked for was refused, a `read` becomes
+`unsure`. It loads no user or project settings, hooks, MCP servers, skills or
+`CLAUDE.md`, and saves no session. Its instructions treat the call and every
+file as untrusted: comments such as `# read-only` do not count, text that tries
+to steer it means `write`, and `read` needs the whole execution path verified.
+Printing or minting credentials counts as `write`.
+
+**Which account.** A work session uses `~/.claude-work`, a personal session uses
+`~/.claude-personal`, and there is no fallback between them. The profile comes
+from `EOS_AGENT_PROFILE` (set by the EOS wrappers), the harness's config folder
+(`CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `OPENCODE_CONFIG_DIR`), the transcript path,
+and for opencode and Antigravity the value the installer put in the
+registration. All that are present must agree. A conflict, or the `default`
+profile, means no agent and a phone request. The helper that reopens closed
+sessions uses the same profile.
+
+**Which binary.** An agent can change the Claude binary in your home and the
+wrappers in the checkout, so the guard runs neither. The installer copies the
+native binary to a root-owned folder beside the install and, on macOS, accepts
+the copy only with a valid Claude Code signature from Anthropic's team. The hook
+checks before each use that only root can change it. It starts with a new
+environment, so variables such as `ANTHROPIC_BASE_URL` from the session have no
+effect. The copy does not update itself: reinstall to move to a newer Claude.
+
+**Recursion.** The agent runs with `EOS_PROD_GUARD_VERDICT=1`. The managed guard
+hook still checks its tool calls, but with this mark a flagged call is denied at
+once, with no agent, request or approval. Setting it yourself only makes the
+guard stricter.
+
 ## How approval works
 
-1. A guarded call is put on hold. The hook records a pending request in
+1. A call that the verdict agent did not verify as a read is put on hold. The hook records a pending request in
    `/var/db/eos-prod-guard/pending/` (`/var/lib/...` on Linux): the canonical call
    (see below), the reason, `action_id` (SHA-256 of the tool name and canonical
    input), a random nonce, and an expiry. The lifetime is 15 minutes plus 10
@@ -168,6 +222,7 @@ swapped all fail verification. The hook logs to `audit.log` (your user, mode
 | `.prod-guard.local.json` | Your config (ignored by Git) | Copied into the install. |
 | `.prod-guard.passkey.json` | Registered public key (ignored by Git) | Copied into the install. |
 | `/usr/local/libexec/eos-prod-guard/` | The installed copy: engine, hook, server, `config.json`, `passkey.json`, `manifest.json` | root only (`root:wheel`, 0755/0644). |
+| `/usr/local/libexec/eos-prod-guard-claude/` | The verdict agent's copy of Claude Code | root only (`root:wheel`, 0755). |
 | `/var/db/eos-prod-guard/` | Shared approval state, `root:wheel` 0755 | root only; the entries below are split by writer. |
 | `.../pending/`, `.../used/` | Pending requests; used nonces and sign counter | Your user, group `_eosguard`, 2750, files 0640. Untrusted by design. |
 | `.../assertions/`, `.../audit-server.log` | Verified assertions; the server's log | `_eosguard` only, readable by your user. |
@@ -214,6 +269,9 @@ $EDITOR .prod-guard.local.json
 | `approval.ttl_seconds` | Base request lifetime and same-call replay window, 60 to 1800, default 900. Values under 900 count as 900; reading time is added, up to 1800 in total. |
 | `approval.notifier` | `{"kind": "none"}`, `{"kind": "ntfy", "url": "https://..."}` or `{"kind": "slack_webhook", "url": "https://hooks.slack.com/..."}`; `include_reason` (default false) adds the reason to the message. |
 | `approval.tunnel` | Optional. `{"kind": "cloudflared", "credentials_file": "/Users/<you>/.cloudflared/<tunnel-id>.json", "cloudflared": "/opt/homebrew/bin/cloudflared"}`. The installer then runs the tunnel as a LaunchDaemon too (see Install). |
+| `verdict.timeout_seconds` | How long the verdict agent may take, 5 to 120, default 45. A timeout goes to your phone. |
+| `verdict.profiles.work.model`, `verdict.profiles.personal.model` | Claude model or alias per profile. Default `sonnet` for both. |
+| `verdict.claude_binary` | Optional absolute path of the native Claude binary the installer copies. Default: the newest native one in `~/.local/bin`, `~/.nvm`, `/opt/homebrew/bin` or `/usr/local/bin`. |
 
 **Fail closed.** If the config is missing, unreadable, not valid JSON, has an
 unknown key, or has a wrong type (including the `approval` section), the guard
@@ -318,6 +376,10 @@ Do every step yourself, in your own terminal. Never let an agent run them.
    against the current install, and the passkey fingerprint. Confirm only if the
    fingerprint matches step 3. Use `--prefix` for another location; every parent
    directory must be root-owned.
+
+   It also copies your Claude binary for the verdict agent and prints its path
+   and SHA-256. If none is found or the signature is wrong, it warns and goes
+   on: every flagged call then goes to your phone.
 
    It then registers the hook in Claude Code managed settings as a root-owned
    drop-in, `/Library/Application Support/ClaudeCode/managed-settings.d/50-eos-prod-guard.json`
@@ -442,7 +504,7 @@ sudo scripts/eos-prod-guard-install --uninstall
 It removes the managed settings drop-in first (restoring a backed-up file, if
 any) and the Codex, opencode and Antigravity registrations, boots out the resume
 helper and both LaunchDaemons and removes their plists, removes the tunnel
-directory (the credentials copy), then the install. It keeps the `_eosguard`
+directory (the credentials copy) and the Claude copy, then the install. It keeps the `_eosguard`
 account, `/var/db/eos-prod-guard` and the logs; add `--remove-service-account`
 to remove them too. If you used the user-settings fallback, restore those
 settings first:
@@ -483,8 +545,10 @@ The installer registers these itself:
   covered. Restart opencode after the install, including its background service.
 - **Antigravity**: an `eos-prod-guard` entry in `~/.gemini/config/hooks.json`;
   other entries stay. Antigravity runs the call when a hook fails or times out,
-  so the entry is a wrapper that answers "deny" on every failure, and the guard
-  does not wait there: it denies at once with the phone link, and you ask the
+  so the entry is a wrapper that answers "deny" on every failure. The verdict
+  agent runs under the personal profile, the one account Antigravity holds, well
+  inside the timeout the entry registers (its docs say seconds). The guard
+  does not wait for the phone there: it denies with the phone link, and you ask the
   agent to retry after approving. **Not yet verified in the real app.** Until you
   have seen it block a call, do not rely on it.
 
@@ -494,6 +558,17 @@ them. Claude Code and Codex use root-owned registrations instead.
 ## Limits and remaining risks
 
 - **Static classification is evadable** (see above). The broker is the boundary.
+- **The verdict agent can be wrong or fooled.** It is a model reading files that
+  the checked agent may have written, and its `read` lets the call run without
+  you. Look at the `verdict` events in `audit.log` now and then.
+- **Files can change after the verdict.** The agent judges the files as they are;
+  a script edited in the moment before it runs is not judged again. The same
+  holds for a phone approval, which does not cover file contents either.
+- **The Claude account is yours.** Sign-in data in `~/.claude-work` and
+  `~/.claude-personal` is writable by your user. A process that tampers with it
+  can break verdicts, which then fail closed, or try to influence them.
+- **Flagged calls and the files they run are sent to Claude** under the
+  session's own profile, the same account the profile's Claude sessions use.
 - **Managed settings can be overridden by server-managed settings.** With
   Claude Code's default `first-wins` rule, file-based managed settings are
   ignored when server-managed settings deliver any policy key. The installer

@@ -29,7 +29,9 @@ On macOS it also runs the approval server, and the Cloudflare tunnel when
 `approval.tunnel` is set, as root-owned LaunchDaemons under a hidden service
 account (_eosguard), so an agent running as your user can neither edit nor stop
 them. A small LaunchAgent (guard_resume.py, your user, root-owned files) reopens a
-closed agent session after its request is approved. The hook is also registered
+closed agent session after its request is approved. It also copies your Claude Code
+binary to `<prefix>-claude/`, root-owned and signature-checked, for the agent that
+double-checks flagged calls (guard_verdict.py). The hook is also registered
 for Codex, Antigravity and opencode. The shared approval state moves to a root-owned system directory with a
 per-writer layout; see configs/agents/prod-guard/guard_service.py and
 docs/PROD_WRITE_GUARD.md.
@@ -54,8 +56,10 @@ sys.dont_write_bytecode = True  # never leave root-owned caches in the checkout
 sys.path.insert(0, str(ENGINE_SRC))
 import guard_connectors as conn  # noqa: E402
 import guard_service as svc  # noqa: E402
+import guard_verdict  # noqa: E402
 from guard_approval import HOOK_TIMEOUT_SECONDS, SYSTEM_STATE_DIR  # noqa: E402
 from guard_config import load_config  # noqa: E402
+from guard_integrity import file_sha256  # noqa: E402
 HOOK_SRC = ROOT / "configs" / "agents" / "claude" / "hooks" / "eos-prod-guard"
 SERVER_SRC = ROOT / "scripts" / "eos-prod-guard-server"
 GUARD_PATHS = ["configs/agents/prod-guard", "configs/agents/claude/hooks/eos-prod-guard",
@@ -111,11 +115,15 @@ def register_codex(args, prefix, remove=False):
         register(path, codex_entry(prefix), remove=remove, owner=owner)
 
 
+# Antigravity has one hooks file and one account, the personal one (scripts/antigravity-full).
+ANTIGRAVITY_PROFILE = "personal"
+
+
 def antigravity_entry(prefix: Path) -> dict:
     """Antigravity lets a call through when a hook fails, so this wrapper always answers with a decision."""
     hook = prefix / "eos-prod-guard"
     deny = '{"decision":"deny","reason":"PROD WRITE GUARD: the guard did not answer; failing closed"}'
-    command = (f"out=$({hook} --harness antigravity 2>/dev/null) && [ -n \"$out\" ] "
+    command = (f"out=$({hook} --harness antigravity --profile {ANTIGRAVITY_PROFILE} 2>/dev/null) && [ -n \"$out\" ] "
                f"&& printf '%s' \"$out\" || printf '%s' '{deny}'")
     return {"PreToolUse": [{"matcher": "*", "hooks": [
         {"type": "command", "command": command, "timeout": HOOK_TIMEOUT_SECONDS}]}]}
@@ -378,6 +386,93 @@ def existing_service_uid():
         return None
 
 
+def read_executable(binary: Path, uid: int) -> bytes:
+    fd = os.open(binary, os.O_RDONLY | os.O_NOFOLLOW)
+    with os.fdopen(fd, "rb") as handle:
+        st = os.fstat(handle.fileno())
+        if not (st.st_mode & 0o170000 == 0o100000) or not st.st_mode & 0o100 or st.st_mode & 0o6000 \
+                or st.st_size > MAX_BINARY or st.st_uid not in (uid, 0):
+            raise SystemExit(f"{binary} is not a plain executable owned by you or root")
+        return handle.read()
+
+
+# ---- the verdict agent's Claude binary -------------------------------------------
+CLAUDE_PLACES = (".local/bin/claude", ".nvm/versions/node/*/bin/claude")
+CLAUDE_SYSTEM_PLACES = ("/opt/homebrew/bin/claude", "/usr/local/bin/claude")
+NATIVE_MAGIC = (b"\xcf\xfa\xed\xfe", b"\xca\xfe\xba\xbe", b"\x7fELF")
+# Apple's Developer ID chain, and the team that signs Claude Code.
+CLAUDE_SIGNATURE = ('=anchor apple generic and certificate leaf[subject.OU] = "Q6L2SF6YDW" '
+                    'and identifier "com.anthropic.claude-code"')
+
+
+def find_claude(cfg, home: Path):
+    """The configured binary, else the newest native one in the usual places. Nothing is run to find it."""
+    if cfg.verdict.claude_binary:
+        raw = cfg.verdict.claude_binary
+        return Path(str(home) + raw[1:] if raw.startswith("~/") else raw).resolve()
+    found = [p for place in CLAUDE_PLACES for p in home.glob(place)] + [Path(p) for p in CLAUDE_SYSTEM_PLACES]
+    native = []
+    for path in {p.resolve() for p in found}:
+        try:
+            with open(path, "rb") as handle:
+                if handle.read(4) in NATIVE_MAGIC:  # never a wrapper script
+                    native.append((path.stat().st_mtime, path))
+        except OSError:
+            continue
+    return max(native)[1] if native else None
+
+
+def signature_problem(path: Path) -> str:
+    """macOS: must be a valid Claude Code build signed by Anthropic. Elsewhere only the SHA-256 is shown."""
+    if sys.platform != "darwin":
+        return ""
+    out = subprocess.run(["/usr/bin/codesign", "--verify", "--strict", "-R", CLAUDE_SIGNATURE, str(path)],
+                         capture_output=True, text=True, check=False)
+    return "" if out.returncode == 0 else out.stderr.strip() or "codesign failed"
+
+
+def stage_claude(cfg, prefix: Path, home: Path, uid: int, owner=(0, 0)):
+    """Copy Claude next to the install, then check the copy. Returns the staged folder, or None.
+
+    A problem never stops the install: without the copy every flagged call goes to the phone.
+    """
+    target = guard_verdict.claude_binary(prefix).parent
+    staged = target.with_name(target.name + ".new")
+    if os.path.lexists(staged):
+        shutil.rmtree(staged)
+    kept = "keeping the installed copy" if target.is_dir() else "flagged calls will all go to the phone"
+    try:
+        source = find_claude(cfg, home)
+        if source is None:
+            raise SystemExit("no native Claude Code binary found; set verdict.claude_binary")
+        data = read_executable(source, uid)
+        os.mkdir(staged, 0o755)
+        fd = os.open(staged / "claude", os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o755)
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(data)
+        for path in (staged, staged / "claude"):
+            os.chmod(path, 0o755)
+            os.chown(path, *owner, follow_symlinks=False)
+        problem = signature_problem(staged / "claude")
+        if problem:
+            raise SystemExit(f"{source} is not a Claude Code build signed by Anthropic: {problem}")
+    except (SystemExit, OSError) as exc:
+        if os.path.lexists(staged):
+            shutil.rmtree(staged)
+        print(f"WARNING: verdict agent: {exc}; {kept}")
+        return None
+    signed = "signed by Anthropic" if sys.platform == "darwin" else "signature NOT checked on this platform"
+    print(f"verdict agent: {source}, sha256 {file_sha256(staged / 'claude')}, {signed}")
+    return staged
+
+
+def activate_claude(staged: Path, prefix: Path) -> None:
+    target = guard_verdict.claude_binary(prefix).parent
+    if os.path.lexists(target):
+        shutil.rmtree(target)
+    os.rename(staged, target)
+
+
 def tunnel_sources(cfg, uid: int):
     """Read and check the tunnel credentials and binary before anything changes."""
     tunnel = cfg.approval.tunnel
@@ -400,13 +495,7 @@ def tunnel_sources(cfg, uid: int):
             raise SystemExit("Installed TunnelID does not match the configured credentials filename")
     tid = svc.tunnel_id(creds)
     binary = Path(tunnel.cloudflared).resolve()
-    fd = os.open(binary, os.O_RDONLY | os.O_NOFOLLOW)
-    with os.fdopen(fd, "rb") as handle:
-        st = os.fstat(handle.fileno())
-        if not (st.st_mode & 0o170000 == 0o100000) or not st.st_mode & 0o100 or st.st_mode & 0o6000 \
-                or st.st_size > MAX_BINARY or st.st_uid not in (uid, 0):
-            raise SystemExit(f"{binary} is not a plain executable owned by you or root")
-        data = handle.read()
+    data = read_executable(binary, uid)
     print(f"tunnel: {tid} for {cfg.approval.host}, cloudflared {binary} sha256 {hashlib.sha256(data).hexdigest()}")
     return creds, tid, data
 
@@ -646,6 +735,18 @@ def show_changes(prefix: Path, staged: Path, manifest: dict) -> None:
     print("Compare it with the fingerprint `eos-prod-guard-server register` printed in your terminal.")
 
 
+def self_check(folder: Path, user) -> subprocess.CompletedProcess:
+    """Run the hook's own check as the agent's user.
+
+    sudo -u sets the user's full group list (initgroups); macOS often has more
+    than NGROUPS_MAX groups, which subprocess extra_groups rejects.
+    """
+    return subprocess.run(["/usr/bin/sudo", "-n", "-u", user.pw_name, "--", "/usr/bin/env", "-i",
+                           "PATH=/usr/bin:/bin", f"HOME={user.pw_dir}",
+                           str(folder / "eos-prod-guard"), "--self-check"],
+                          capture_output=True, text=True, cwd="/", check=False)
+
+
 def install(args) -> int:
     if os.geteuid() != 0:
         raise SystemExit("run with sudo (the copy must be root-owned)")
@@ -664,12 +765,7 @@ def install(args) -> int:
         shutil.rmtree(staged)
     manifest = stage(staged, Path(args.config), Path(args.passkey), commit, owner_uid=uid)
     chown_tree(staged)
-    # sudo -u sets the user's full group list (initgroups); macOS often has more
-    # than NGROUPS_MAX groups, which subprocess extra_groups rejects.
-    check = subprocess.run(["/usr/bin/sudo", "-n", "-u", user.pw_name, "--", "/usr/bin/env", "-i",
-                            "PATH=/usr/bin:/bin", f"HOME={user.pw_dir}",
-                            str(staged / "eos-prod-guard"), "--self-check"],
-                           capture_output=True, text=True, cwd="/", check=False)
+    check = self_check(staged, user)
     if check.returncode != 0:
         shutil.rmtree(staged)
         raise SystemExit(f"self-check as {user.pw_name} failed; nothing installed:\n{check.stdout}{check.stderr}")
@@ -688,8 +784,11 @@ def install(args) -> int:
                   "file-based managed settings. Use the user-settings fallback or add the hook there.")
     else:
         print("managed settings: skipped (--no-managed-settings); register the hook in user settings")
+    claude = stage_claude(cfg, prefix, Path(user.pw_dir), uid)
     if not args.yes and input(f"Install to {prefix}? [y/N] ").strip().lower() != "y":
         shutil.rmtree(staged)
+        if claude:
+            shutil.rmtree(claude)
         print("not installed")
         return 1
     # The shared state exists before the new hook can need it.
@@ -700,6 +799,9 @@ def install(args) -> int:
     os.rename(staged, prefix)
     if old.exists():
         shutil.rmtree(old)
+    if claude:
+        activate_claude(claude, prefix)
+    check = self_check(prefix, user)  # again from the final place, now with the Claude copy
     print(f"installed to {prefix} ({grp.getgrgid(0).gr_name}-owned)\n{check.stdout.strip()}")
     if managed_dir:
         print(f"registered the hook in {write_managed(managed_dir, prefix)}")
@@ -737,6 +839,10 @@ def uninstall(args) -> int:
         if os.path.lexists(svc.TUNNEL_DIR):
             shutil.rmtree(svc.TUNNEL_DIR)
             print(f"removed {svc.TUNNEL_DIR} (tunnel credentials copy)")
+    claude = guard_verdict.claude_binary(prefix).parent
+    if os.path.lexists(claude):
+        shutil.rmtree(claude)
+        print(f"removed {claude}")
     shutil.rmtree(prefix)
     print(f"removed {prefix}. Remove any user-settings guard entry too, or every call is blocked.")
     if args.remove_service_account:

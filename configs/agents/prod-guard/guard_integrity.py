@@ -67,6 +67,24 @@ def changeable_paths(paths: Iterable[Path], uid: Optional[int] = None,
     return problems
 
 
+def binary_problems(path: Path, uid: Optional[int] = None,
+                    writable: Optional[Callable[[Path], bool]] = None) -> List[str]:
+    """Why a program outside the manifest must not be run. Used for the verdict agent's Claude copy.
+
+    Ownership is the check, as for the install itself. The file is too large to
+    hash on every use, and only root can replace it when this returns nothing.
+    """
+    try:
+        st = os.lstat(str(path))
+    except OSError as exc:
+        return [f"{path}: {exc.strerror}"]
+    if not stat.S_ISREG(st.st_mode) or not st.st_mode & 0o111:
+        return [f"{path} is not a regular executable file"]
+    if st.st_uid != 0:
+        return [f"{path} is not owned by root"]
+    return changeable_paths([path], uid, writable)
+
+
 def file_sha256(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 

@@ -111,6 +111,8 @@ def self_check() -> None:
     if cfg.approval:
         print(f"approval origin: {cfg.approval.origin} (notifier {cfg.approval.notifier.kind})")
     print(f"passkey: {passkey.fingerprint + ' for ' + passkey.rp_id if passkey else 'MISSING'}")
+    from guard_verdict import status_line
+    print(f"verdict: {status_line(cfg)}")
     sys.exit(0 if passkey and cfg.approval and not cfg.strict else 2)
 
 
@@ -123,14 +125,19 @@ def main() -> None:
             fail_closed(problems)
         from guard_config import config_path, load_config, passkey_path
         from guard_engine import gate, load_passkey, make_context
+        from guard_profile import resolve_profile
         from guard_resume import resume_info
+        from guard_verdict import make_judge
 
         data = json.load(sys.stdin)
         cfg = load_config(config_path(os.environ))
+        ctx = make_context(data.get("cwd"))
+        profile = resolve_profile("codex", os.environ, transcript=data.get("transcript_path"))
         decision = gate(data.get("tool_name", ""), data.get("tool_input") or {}, cfg,
-                        make_context(data.get("cwd")), load_passkey(passkey_path(os.environ)),
+                        ctx, load_passkey(passkey_path(os.environ)),
                         source=request_source(data), wait=True,
-                        resume=resume_info("codex", data.get("session_id"), data.get("cwd"), os.environ))
+                        resume=resume_info("codex", data.get("session_id"), data.get("cwd"), os.environ, profile),
+                        judge=make_judge(cfg, ctx.cwd, profile, os.environ))
     except SystemExit:
         raise
     except Exception as exc:  # fail closed on any guard error: exit 2 blocks the call

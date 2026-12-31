@@ -19,7 +19,7 @@ import ipaddress
 import json
 import os
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Mapping, Optional
 from urllib.parse import urlsplit
@@ -31,6 +31,9 @@ MANIFEST_NAME = "manifest.json"
 DEFAULT_AWS_MCP_SERVERS = ("aws-mcp", "aws_mcp")
 LOOPBACK_HOSTS = {"127.0.0.1", "::1", "localhost"}
 HOST_RE = re.compile(r"^(?=.{1,253}$)[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)*$")
+MODEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._\[\]-]{0,79}$")
+VERDICT_PROFILES = ("work", "personal")
+DEFAULT_VERDICT_MODEL = "sonnet"
 NOTIFIER_KINDS = {"none", "ntfy", "slack_webhook"}
 
 LIST_KEYS = (
@@ -47,6 +50,7 @@ KNOWN_KEYS = set(LIST_KEYS) | {
     "mcp_write_tools",
     "mcp_sql_tools",
     "approval",
+    "verdict",
     "$comment",
 }
 
@@ -98,6 +102,14 @@ class ApprovalConfig:
 
 
 @dataclass(frozen=True)
+class VerdictConfig:
+    """The agent that double-checks flagged calls (guard_verdict)."""
+    timeout_seconds: int = 45
+    models: Mapping[str, str] = field(default_factory=lambda: dict.fromkeys(VERDICT_PROFILES, DEFAULT_VERDICT_MODEL))
+    claude_binary: str = ""  # only the installer reads it: what to copy
+
+
+@dataclass(frozen=True)
 class GuardConfig:
     admin_aws_profiles: frozenset = frozenset()
     readonly_aws_profiles: frozenset = frozenset()
@@ -109,6 +121,7 @@ class GuardConfig:
     mcp_write_tools: tuple = ()
     mcp_sql_tools: tuple = ()
     approval: Optional[ApprovalConfig] = None
+    verdict: VerdictConfig = VerdictConfig()
     path: Optional[Path] = None
     strict: bool = False
     error: str = ""
@@ -166,7 +179,7 @@ def passkey_path(env: Mapping[str, str], engine_dir: Path = ENGINE_DIR) -> Path:
 
 def _int_in(value: object, key: str, low: int, high: int) -> int:
     if not isinstance(value, int) or isinstance(value, bool) or not low <= value <= high:
-        raise ConfigError(f"approval.{key} must be an integer from {low} to {high}")
+        raise ConfigError(f"{key} must be an integer from {low} to {high}")
     return value
 
 
@@ -203,8 +216,8 @@ def parse_approval(data: object) -> ApprovalConfig:
         raise ConfigError("approval.notifier.include_reason must be true or false")
     return ApprovalConfig(
         rp_id=rp_id, origin=origin.rstrip("/"), listen_host=listen_host,
-        listen_port=_int_in(data.get("listen_port", 8765), "listen_port", 1024, 65535),
-        ttl_seconds=_int_in(data.get("ttl_seconds", 900), "ttl_seconds", 60, 1800),
+        listen_port=_int_in(data.get("listen_port", 8765), "approval.listen_port", 1024, 65535),
+        ttl_seconds=_int_in(data.get("ttl_seconds", 900), "approval.ttl_seconds", 60, 1800),
         notifier=Notifier(notifier["kind"], url if notifier["kind"] != "none" else "", include_reason),
         tunnel=parse_tunnel(data["tunnel"]) if "tunnel" in data else None,
     )
@@ -222,6 +235,26 @@ def parse_tunnel(data: object) -> TunnelConfig:
             raise ConfigError(f"approval.tunnel.{key} must be an absolute path")
         paths[key] = value
     return TunnelConfig("cloudflared", **paths)
+
+
+def parse_verdict(data: object) -> VerdictConfig:
+    if not isinstance(data, dict) or set(data) - {"timeout_seconds", "profiles", "claude_binary", "$comment"}:
+        raise ConfigError("verdict takes only timeout_seconds, profiles and claude_binary")
+    profiles = data.get("profiles", {})
+    if not isinstance(profiles, dict) or set(profiles) - set(VERDICT_PROFILES):
+        raise ConfigError("verdict.profiles takes only work and personal")
+    models = dict(VerdictConfig().models)
+    for name, options in profiles.items():
+        if not isinstance(options, dict) or set(options) - {"model"}:
+            raise ConfigError(f"verdict.profiles.{name} takes only a model")
+        model = options.get("model", DEFAULT_VERDICT_MODEL)
+        if not isinstance(model, str) or not MODEL_RE.match(model):
+            raise ConfigError(f"verdict.profiles.{name}.model must be a Claude model name or alias")
+        models[name] = model
+    binary = data.get("claude_binary", "")
+    if not isinstance(binary, str) or (binary and not os.path.isabs(os.path.expanduser(binary))):
+        raise ConfigError("verdict.claude_binary must be an absolute path")
+    return VerdictConfig(_int_in(data.get("timeout_seconds", 45), "verdict.timeout_seconds", 5, 120), models, binary)
 
 
 def _is_ip(text: str) -> bool:
@@ -285,6 +318,7 @@ def parse_config(data: object, path: Optional[Path] = None) -> GuardConfig:
         mcp_write_tools=tuple(write_rules),
         mcp_sql_tools=tuple(sql_rules),
         approval=parse_approval(data["approval"]) if "approval" in data else None,
+        verdict=parse_verdict(data.get("verdict", {})),
         path=path,
     )
 

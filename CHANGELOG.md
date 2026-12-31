@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+- Prod write guard: a call the static rules flag now goes to a read-only Claude
+  agent before it reaches the phone. A verified read runs silently; `write`,
+  `unsure`, a timeout or any error raises the review request as before. The
+  agent runs from a root-owned, signature-checked copy of Claude Code, under the
+  session's own profile (`~/.claude-work` or `~/.claude-personal`). Model and
+  timeout are set in the new `verdict` config section (default `sonnet`, 45s).
+  Reinstall to use it.
+- Prod write guard: the session's profile now comes from `EOS_AGENT_PROFILE` and
+  the harness's config folder. It was read from `EOS_AGENT_PROFILE_NAME`, which
+  holds the owner's display name, so closed Claude, Codex and Antigravity
+  sessions could not be reopened after an approval.
 - Prod write guard: an approval now binds the canonical call, so a Claude Code
   `Bash` retry with a new `description` or `timeout` uses the approval instead
   of creating a new request. `Bash` binds `command`, `run_in_background` and

@@ -29,10 +29,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from guard_approval import (SHARED_FILE_MODE, _exists, log_event, read_json, renew, renewal_asked, short_id,  # noqa: E402
                             someone_waits, state_dir, valid_request, write_private)
+from guard_profile import PROFILES  # noqa: E402
 
 POLL_SECONDS = 2.0
 SESSION_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{7,79}$")
-PROFILES = {"default", "personal", "work"}
 WRAPPERS = {"claude": "claude-{}", "codex": "codex-{}", "opencode": "opencode-{}", "antigravity": "antigravity-full"}
 # Processes between the hook and the agent itself.
 BETWEEN = re.compile(r"^-?(sh|bash|zsh|dash|env|sudo|python[0-9.]*|Python)$")
@@ -65,9 +65,10 @@ def agent_process(pid: int) -> dict:
     return {}
 
 
-def resume_info(agent: str, session: object, cwd: object, env: Mapping[str, str]) -> dict:
+def resume_info(agent: str, session: object, cwd: object, env: Mapping[str, str], profile: str) -> dict:
+    """`profile` is guard_profile.resolve_profile's answer, the same one the verdict agent uses."""
     return {"agent": agent, "session": str(session or ""), "cwd": str(cwd or ""),
-            "profile": env.get("EOS_AGENT_PROFILE_NAME", ""), "tmux": env.get("TMUX", "").split(",")[0],
+            "profile": profile, "tmux": env.get("TMUX", "").split(",")[0],
             **agent_process(os.getppid())}
 
 

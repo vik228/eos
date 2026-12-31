@@ -25,6 +25,16 @@ three fail-open gaps, each reproduced against the engine CLI:
 
 The user wants to approve from their phone.
 
+## Amendment: verdict agent before the phone
+
+The static rules flag many reads, and a phone request for each one trains the
+user to approve without looking. A flagged call now goes to a read-only Claude
+agent first; only its verified `read` runs without the user, and every other
+outcome raises the request described below. This accepts that a model can be
+fooled, in exchange for requests that are worth reading. The phone approval
+itself, and the credential broker as the hard boundary, are unchanged. Details:
+"The verdict agent" in `docs/PROD_WRITE_GUARD.md`.
+
 ## Requirements
 
 - Completed only by the human, on their phone. No agent tool (shell, MCP,
